@@ -28,6 +28,7 @@ Changed packages:
 
 ### Changed
 
+- Reorganized the Tasks guide to put subtask authoring and continuation near the basic workflow, group task metadata by purpose, and place retry, verification, dry-run, and result-format details in the advanced sections. Refs: #202
 - Moved the single-task walkthrough and basic result inspection next to the task-definition examples in the Tasks guide. Refs: #202
 - Organized execution-policy design records under `docs/design/` as local-preview draft pages, with a contributor reference to the proposed ordered-root failure policy. Refs: #194
 - Genja now rejects task-declared and invocation `task_timeout` values on blocking Rust and Python tasks before connection setup. Runner timeout defaults are ignored for blocking tasks, allowing mixed task lists; configure timeouts in the connection plugin for blocking work. Refs: #174
