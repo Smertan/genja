@@ -111,6 +111,9 @@ the current host and a runtime context, then returns a host-level result.
 Tasks can also define sub-tasks. Sub-tasks let you model a small execution tree,
 such as deploy, validate, then collect logs.
 
+An [ordered task list](task-lists.md) runs several root task trees in sequence;
+each root can have its own sub-tasks.
+
 A task result is host-scoped. The parent task can pass for one host and fail or
 skip for another. Sub-task results are stored below the task that declared them,
 so the final result has the same shape as the task tree.
@@ -132,9 +135,10 @@ runner:
   max_task_depth: 10
 ```
 
-`max_task_depth` controls how far sub-tasks are followed. Use `0` to execute
-only the root task, `1` to include direct children, and higher values for deeper
-task trees.
+`max_task_depth` is a safety bound on recursive sub-task execution. The root
+is depth `0`, direct children are depth `1`, and each further generation adds
+one. A task node beyond the limit records a failed host result instead of
+running.
 
 ## Plugins
 

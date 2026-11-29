@@ -24,8 +24,8 @@ in `genja-core/src/task.rs`.
 
 This section records a design decision for [#194](https://github.com/Smertan/genja/issues/194).
 The Rust list scheduler and recovery marker and the corresponding Python API
-are implemented. Current user-facing behavior is documented in [Tasks](../tasks.md)
-and [Runners](../runners.md).
+are implemented. Current user-facing behavior is documented in
+[Task Lists](../task-lists.md) and [Runners](../runners.md).
 
 ### Public API and defaults
 
