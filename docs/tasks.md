@@ -131,7 +131,103 @@ For an ordered list of tasks and a recovery step after a host failure, see
             )
     ```
 
-### Task Metadata
+## Run A Task
+
+Use the `CollectFacts` task defined above. The examples load the inventory and
+runner from `settings.yaml`, then run the task against the selected hosts.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    use genja::Genja;
+
+    fn main() -> Result<(), genja::GenjaError> {
+        let genja = Genja::from_settings_file("settings.yaml")?;
+        let results = genja.run_task(CollectFacts, 1)?;
+
+        let output = results.to_pretty_json_string().map_err(|err| {
+            genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
+        })?;
+        println!("{output}");
+
+        Ok(())
+    }
+    ```
+
+    ### Async Variant
+
+    ```rust
+    use genja::Genja;
+
+    #[tokio::main]
+    async fn main() -> Result<(), genja::GenjaError> {
+        let genja = Genja::from_settings_file("settings.yaml")?;
+        let results = genja
+            .run_task_async(CollectFacts, 1)
+            .await?;
+
+        let output = results.to_pretty_json_string().map_err(|err| {
+            genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
+        })?;
+        println!("{output}");
+
+        Ok(())
+    }
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    import genja as genja_lib
+
+    genja = genja_lib.Genja.from_settings_file("settings.yaml")
+    results = genja.run_task(
+        CollectFacts,
+        run_options=genja_lib.TaskRunOptions(max_depth=1),
+    )
+
+    print(results.to_json(pretty=True))
+    ```
+
+The maximum depth controls nested sub-task execution. Use `0` when only the
+top-level task should run, and a higher value when sub-tasks are expected.
+
+## Inspect Results
+
+`run_task(...)` returns a task result tree. Check the host summary before
+assuming the task succeeded for every host.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    let summary = results.task_summary();
+    let hosts = summary.hosts();
+
+    println!(
+        "passed={} failed={} skipped={}",
+        hosts.passed(),
+        hosts.failed(),
+        hosts.skipped(),
+    );
+
+    for host_id in results.failed_hosts() {
+        println!("failed host: {host_id}");
+    }
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    print(results.host_summary())
+
+    for host_id in results.failed_hosts:
+        print(f"failed host: {host_id}")
+    ```
+
+Use `task_summary()` when you need recursive counts for a task tree with
+sub-tasks. See [Result Formats](#result-formats) for normalized and raw output.
+
+## Task Metadata
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -275,14 +371,18 @@ For an ordered list of tasks and a recovery step after a host failure, see
 
 ### Subtask Continuation
 
-Subtasks run on each host only after their parent's final result is `Passed`
-or `PassedWithWarnings`. A final `Failed` or `Skipped` result records a
-`Skipped` result for each omitted subtask on that host, without calling its
-execution or start hooks. The decision repeats at each depth; ordered root
-tasks have separate continuation rules. To keep the previous behavior, select
-`Always` explicitly for the invocation.
-
 === ":fontawesome-brands-rust: Rust"
+
+    **Default: `SubtaskContinuation::OnParentSuccess`.** Genja runs a subtask
+    on a host only when its parent's final result is `Passed` or
+    `PassedWithWarnings`. If the parent is `Failed` or `Skipped`, Genja records
+    `Skipped` for the omitted subtask without calling its execution or start
+    hooks. This decision repeats at each depth; callers do not need to set the
+    default explicitly.
+
+    Select `SubtaskContinuation::Always` to allow subtasks after a failed or
+    skipped parent when execution can continue. Depth limits and timeout
+    safety stops still apply. Ordered root lists use separate controls.
 
     ```rust
     use genja::{SubtaskContinuation, TaskRunOptions};
@@ -293,6 +393,17 @@ tasks have separate continuation rules. To keep the previous behavior, select
     ```
 
 === ":fontawesome-brands-python: Python"
+
+    **Default: `genja.SubtaskContinuation.ON_PARENT_SUCCESS`.** Genja runs a
+    subtask on a host only when its parent's final result is `Passed` or
+    `PassedWithWarnings`. If the parent is `Failed` or `Skipped`, Genja records
+    `Skipped` for the omitted subtask without calling its execution or start
+    hooks. This decision repeats at each depth; callers do not need to set the
+    default explicitly.
+
+    Select `genja.SubtaskContinuation.ALWAYS` to allow subtasks after a failed
+    or skipped parent when execution can continue. Depth limits and timeout
+    safety stops still apply. Ordered root lists use separate controls.
 
     ```python
     import genja
@@ -525,11 +636,11 @@ failure states that the change may already have been applied and that automatic
 rollback is unavailable. Other hosts continue according to normal runner
 behavior.
 
-When `IdempotencyMode::CheckAndVerify` or
-`IdempotencyMode.CHECK_AND_VERIFY` is also enabled, Genja replaces the
-connection before running the post-application idempotency check. That post
-check therefore runs through the replacement session. With idempotency disabled,
-successful replacement session establishment is the verification.
+When the task also enables the idempotency post-check, Genja replaces the
+connection before running it. The post-check therefore runs through the
+replacement session. With idempotency disabled, successful replacement session
+establishment is the verification. See [Idempotency Checks](#idempotency-checks)
+for the Rust and Python mode names.
 
 ## Task Inputs
 
@@ -648,20 +759,15 @@ controls such as dry-run, deadlines, or subtask continuation.
 `TaskRuntimeContext` is passed into every task entrypoint call by the runtime.
 It describes the current execution state for that specific host run.
 
-The public Python task-facing context surface is intentionally narrow. Use it
-when the task needs access to the current retry attempt or resolved host
-connection.
-
-In Python, `TaskRuntimeContext` exposes:
-
-- `current_attempt`: the 1-based attempt currently running
-- `connection()`: returns the resolved connection object or `None`
-- `has_connection()`: returns `True` when a connection was resolved
-
-Depth bookkeeping stays internal to the runtime. The first execution has
-`current_attempt == 1`, the first retry has `current_attempt == 2`, and so on.
+The first execution has attempt `1`, the first retry has attempt `2`, and so on.
 
 === ":fontawesome-brands-rust: Rust"
+
+    Use the context to inspect the current attempt or resolved connection:
+
+    - `current_attempt()`: the 1-based attempt currently running
+    - `connection()`: returns the resolved connection, if any
+    - `has_connection()`: reports whether a connection was resolved
 
     ```rust
     async fn start(
@@ -679,6 +785,15 @@ Depth bookkeeping stays internal to the runtime. The first execution has
     ```
 
 === ":fontawesome-brands-python: Python"
+
+    Use the task-facing context to inspect the current attempt or resolved
+    connection:
+
+    - `current_attempt`: the 1-based attempt currently running
+    - `connection()`: returns the resolved connection object or `None`
+    - `has_connection()`: returns `True` when a connection was resolved
+
+    Depth bookkeeping stays internal to the runtime.
 
     ```python
     from genja.task import Host, TaskInfo, TaskRuntimeContext, TaskSuccessResult
@@ -700,21 +815,100 @@ Depth bookkeeping stays internal to the runtime. The first execution has
 
 ## Result Types
 
-Tasks return one result per host.
+A task returns one outcome per host: passed, failed, or skipped. The examples
+below show how task authors construct each outcome. To read the results after
+execution, see [Inspect Results](#inspect-results).
+
+### Passed: Successful Output
+
+A passed result can carry structured output in its optional `result` payload.
+It can also include a summary, change status, a diff, warnings, messages, and
+metadata. A success with important non-fatal warnings may be
+`PassedWithWarnings`; it still counts as passed in host summaries.
 
 === ":fontawesome-brands-rust: Rust"
 
     ```rust
-    use genja::genja_core::task::{
-        HostTaskResult, TaskFailure, TaskFailureKind, TaskSkip, TaskSuccess,
-    };
+    use genja::genja_core::task::{HostTaskResult, TaskSuccess};
 
-    let passed = HostTaskResult::passed(TaskSuccess::new().with_summary("ok"));
+    let passed = HostTaskResult::passed(
+        TaskSuccess::new()
+            .with_summary("ok")
+            .with_result(serde_json::json!({"facts_collected": true})),
+    );
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    from genja.task import TaskSuccessResult
+
+    passed = TaskSuccessResult(
+        summary="ok",
+        result={"facts_collected": True},
+    )
+    ```
+
+    Python result models validate task-authored payloads and provide defaults.
+
+### Failed: Failure Outcome
+
+A failed result describes what went wrong. It can include a message, failure
+kind, retryability, details, warnings, and messages. Mark a failure retryable
+only when another attempt is safe. Genja does not infer whether a task is safe
+to repeat or idempotent; retry policy and the failure's retryability decide
+whether another attempt runs.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    use genja::genja_core::task::{HostTaskResult, TaskFailure, TaskFailureKind};
 
     let failed = HostTaskResult::failed(
-        TaskFailure::new(std::io::Error::other("connection failed"))
-            .with_kind(TaskFailureKind::Connection),
+        TaskFailure::new(std::io::Error::other("temporary connection failure"))
+            .with_kind(TaskFailureKind::Connection)
+            .with_retryable(true),
     );
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    from genja.task import TaskFailureKind, TaskFailureResult
+
+    failed = TaskFailureResult(
+        message="temporary connection failure",
+        kind=TaskFailureKind.CONNECTION,
+        retryable=True,
+    )
+    ```
+
+    For an enum-valued field such as `TaskFailureResult.kind`, pass the enum
+    member `TaskFailureKind.CONNECTION`, not the string `"connection"`.
+    Successful results do not need a failure kind.
+
+#### Failure Kinds
+
+Failure kinds classify the cause. Their serialized values are:
+
+- `connection`
+- `authentication`
+- `validation`
+- `timeout`
+- `command`
+- `unsupported`
+- `internal`
+- `external`
+
+### Skipped: Work Not Applied
+
+A skipped result records why the task did not apply to a host. Give it a
+machine-readable reason and a human-readable message.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    use genja::genja_core::task::{HostTaskResult, TaskSkip};
 
     let skipped = HostTaskResult::skipped_with_detail(
         TaskSkip::new()
@@ -726,23 +920,7 @@ Tasks return one result per host.
 === ":fontawesome-brands-python: Python"
 
     ```python
-    from genja.task import (
-        Host,
-        TaskInfo,
-        TaskFailureKind,
-        TaskFailureResult,
-        TaskRuntimeContext,
-        TaskSkipResult,
-        TaskSuccessResult,
-    )
-
-    passed = TaskSuccessResult(summary="ok")
-
-    failed = TaskFailureResult(
-        message="connection failed",
-        kind=TaskFailureKind.CONNECTION,
-        retryable=True,
-    )
+    from genja.task import TaskSkipResult
 
     skipped = TaskSkipResult(
         reason="unsupported_platform",
@@ -750,59 +928,9 @@ Tasks return one result per host.
     )
     ```
 
-    Python task result models require task enum instances such as
-    `TaskFailureKind.CONNECTION`; raw string values such as `"connection"` are
-    not accepted.
-
-Success results can include result payloads, change status, diffs, summaries,
-warnings, messages, and metadata. Warning-bearing successes may be represented
-as `PassedWithWarnings` when the desired state is satisfied but important
-non-fatal warnings should be visible in the top-level outcome; these still count
-as passed hosts in summaries and `passed_hosts()`. Failure results include a
-message, failure kind, retryability, details, warnings, and messages. Skip
-results include a machine-readable reason and human-readable message. Per-host
-timing and retry data are reported on `HostTaskResult.execution_metadata`, not
-inside success or failure payloads.
-
-Python task result helpers validate task-authored payloads, provide defaults,
-and expose `to_dict()` for the JSON-compatible form consumed by the runtime.
-
-For Rust consumers, a good pattern is:
-
-```rust
-if let Some(failure) = host_result.failure() {
-    println!("failed: {}", failure.message());
-}
-
-if let Some(duration) = host_result.execution_metadata().duration_display() {
-    println!("duration: {duration}");
-}
-```
-
-Prefer returning an explicit failure or skip result when the task can classify
-the outcome. Reserve raised errors for unexpected internal errors that should be
-treated as task execution failures by the runtime.
-
-When task retries are enabled by runner settings or task metadata, Genja only
-retries failures explicitly marked as retryable. Return a failed host result
-with `retryable=true` when the failure is transient and safe to retry.
-Genja does not infer whether a task is mutable, safe to repeat, or idempotent;
-retry behavior is always controlled by explicit policy plus the returned
-failure classification.
-
-## Failure Kinds
-
-Use failure kinds to make task failures easier to classify. Their serialized
-values are:
-
-- `connection`
-- `authentication`
-- `validation`
-- `timeout`
-- `command`
-- `unsupported`
-- `internal`
-- `external`
+Return a classified failed or skipped result when the task knows the outcome.
+Reserve raised errors for unexpected internal errors; see
+[Error Behavior](#error-behavior).
 
 ## Error Behavior
 
@@ -812,13 +940,18 @@ A task can finish a host in three normal states:
 - failed: the task ran and determined that the host failed
 - skipped: the task intentionally did not apply to that host
 
-Rust task entrypoints return `Result<HostTaskResult, TaskError>`. Returning
-`Ok(HostTaskResult::failed(...))` records a classified host failure. Returning
-`Err(TaskError)` reports an execution error from the task implementation.
+=== ":fontawesome-brands-rust: Rust"
 
-Python task entrypoints return `TaskSuccessResult`, `TaskFailureResult`, or
-`TaskSkipResult`. If the method raises an exception, the runtime records it as
-a failed task execution for that host.
+    Task entrypoints return `Result<HostTaskResult, TaskError>`. Returning
+    `Ok(HostTaskResult::failed(...))` records a classified host failure.
+    Returning `Err(TaskError)` reports an execution error from the task
+    implementation.
+
+=== ":fontawesome-brands-python: Python"
+
+    Task entrypoints return `TaskSuccessResult`, `TaskFailureResult`, or
+    `TaskSkipResult`. If the method raises an exception, the runtime records it
+    as a failed task execution for that host.
 
 The `core.raise_on_error` setting is not currently used as a task execution
 policy. Task failures and task entrypoint errors are recorded in the result tree
@@ -827,64 +960,6 @@ regardless of that setting.
 Sub-tasks run after their parent task for the same host. The runner enforces
 the configured maximum depth, so a task tree can be defined once and run with
 different depth limits depending on the workflow.
-
-## Run A Task
-
-=== ":fontawesome-brands-rust: Rust"
-
-    ```rust
-    use genja::Genja;
-
-    fn main() -> Result<(), genja::GenjaError> {
-        let genja = Genja::from_settings_file("settings.yaml")?;
-        let results = genja.run_task(CollectFacts, 1)?;
-
-        let output = results.to_pretty_json_string().map_err(|err| {
-            genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
-        })?;
-        println!("{output}");
-
-        Ok(())
-    }
-    ```
-
-    ### Async Variant
-
-    ```rust
-    use genja::Genja;
-
-    #[tokio::main]
-    async fn main() -> Result<(), genja::GenjaError> {
-        let genja = Genja::from_settings_file("settings.yaml")?;
-        let results = genja
-            .run_task_async(CollectFacts, 1)
-            .await?;
-
-        let output = results.to_pretty_json_string().map_err(|err| {
-            genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
-        })?;
-        println!("{output}");
-
-        Ok(())
-    }
-    ```
-
-=== ":fontawesome-brands-python: Python"
-
-    ```python
-    import genja as genja_lib
-
-    genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
-        CollectFacts,
-        run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
-
-    print(results.to_json(pretty=True))
-    ```
-
-The maximum depth controls nested sub-task execution. Use `0` when only the
-top-level task should run, and a higher value when sub-tasks are expected.
 
 ## Runtime Invocation Options
 
@@ -1442,40 +1517,7 @@ new-session access. Idempotency does not prove that a new management session can
 connect. Session verification does not rerun task application. Dry-run reports
 planned behavior and does not trigger post-change checks.
 
-## Inspect Results
-
-`run_task(...)` returns a task result tree. Check the host summary before
-assuming the task succeeded for every host.
-
-=== ":fontawesome-brands-rust: Rust"
-
-    ```rust
-    let summary = results.task_summary();
-    let hosts = summary.hosts();
-
-    println!(
-        "passed={} failed={} skipped={}",
-        hosts.passed(),
-        hosts.failed(),
-        hosts.skipped(),
-    );
-
-    for host_id in results.failed_hosts() {
-        println!("failed host: {host_id}");
-    }
-    ```
-
-=== ":fontawesome-brands-python: Python"
-
-    ```python
-    print(results.host_summary())
-
-    for host_id in results.failed_hosts:
-        print(f"failed host: {host_id}")
-    ```
-
-Use `task_summary()` when you need recursive counts for a task tree with
-sub-tasks.
+## Result Formats
 
 Full results have two useful output shapes:
 
@@ -1496,6 +1538,20 @@ Full results have two useful output shapes:
     println!("{raw_json}");
     ```
 
+    Per-host timing and retry data are on
+    `HostTaskResult.execution_metadata`, outside success and failure payloads.
+    For example:
+
+    ```rust
+    if let Some(failure) = host_result.failure() {
+        println!("failed: {}", failure.message());
+    }
+
+    if let Some(duration) = host_result.execution_metadata().duration_display() {
+        println!("duration: {duration}");
+    }
+    ```
+
 === ":fontawesome-brands-python: Python"
 
     ```python
@@ -1505,6 +1561,9 @@ Full results have two useful output shapes:
     print(results.to_json(raw=True, pretty=True))
     raw = results.to_dict(raw=True)
     ```
+
+    Python result helpers expose `to_dict()` for the JSON-compatible form
+    consumed by the runtime.
 
 Normalized output stores each host result with fields such as `status`,
 `summary`, `metadata`, and `messages`:
