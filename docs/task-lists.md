@@ -12,7 +12,8 @@ Each entry in a `Tasks` list is a **root**. A root may define its own nested
 [Sub-Tasks](tasks.md#sub-tasks) run within that root's tree. A root-list policy
 decides whether a later root is eligible on a host. The separate
 [Subtask Continuation](tasks.md#subtask-continuation) setting decides whether
-children run after their parent within one tree.
+children run after their parent within one tree. A root is **ordinary** unless
+it is explicitly designated for [recovery](#recovery-eligibility).
 
 ## Build and Run a List
 
@@ -147,6 +148,15 @@ healthy hosts as well as hosts blocked by an earlier failure, so its task
 should handle hosts that need no repair. After a deadline expiry, it may run
 only when timeout cleanup is confirmed. Unconfirmed timeout cleanup prevents
 recovery work, regardless of list-control settings.
+
+With the default list controls, later roots are eligible as follows:
+
+| Host state after an earlier root | Later ordinary root | Recovery root |
+| --- | --- | --- |
+| Healthy | Runs | Runs |
+| Blocked by a failure | Skipped | Runs |
+| Blocked by a timeout with confirmed cleanup | Skipped | Runs |
+| Timeout cleanup unconfirmed | Skipped | Skipped |
 
 Recovery is ordinary task logic: Genja does not repair the host itself. A
 recovery root uses the same passed, failed, or skipped outcomes as any other
@@ -379,11 +389,10 @@ Unconfirmed timeout cleanup still prevents recovery work.
 ## Allow Later Roots to Continue
 
 To run later ordinary roots after failures or deadlines, set **both** list
-controls to Continue. Setting only
-timeout control to Continue is insufficient for a timeout, because a timeout
-also produces a failed result. Unconfirmed timeout cleanup still prevents
-further work on that host. With neither control blocking the host, a recovery
-marker has no scheduling effect.
+controls to Continue. Setting only timeout control to Continue is insufficient
+for a timeout, because a timeout also produces a failed result. Unconfirmed
+timeout cleanup still prevents further work on that host. With neither control
+blocking the host, a recovery marker has no scheduling effect.
 
 === ":fontawesome-brands-rust: Rust"
 

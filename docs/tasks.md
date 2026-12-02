@@ -134,7 +134,8 @@ ordered results, host-specific blocking, and recovery.
 ## Run A Task
 
 Use the `CollectFacts` task defined above. The examples load the inventory and
-runner from `settings.yaml`, then run the task against the selected hosts.
+runner from `settings.yaml` (see [Create Settings](quickstart.md#create-settings)),
+then run the task against the selected hosts.
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -902,8 +903,9 @@ For normal execution, Genja composes these controls in a fixed order:
 4. Retry only when retry policy allows it and the task result is retryable.
 5. If session verification is enabled and the application result is passed with
    `changed=true`, replace the task connection.
-6. If `CheckAndVerify` is enabled, run the post-check. When session verification
-   is also enabled, this post-check runs through the replacement session.
+6. If idempotency post-check verification is enabled, run the post-check. When
+   session verification is also enabled, this post-check runs through the
+   replacement session.
 
 Dry-run uses a different lifecycle:
 
