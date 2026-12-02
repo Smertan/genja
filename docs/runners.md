@@ -259,8 +259,10 @@ When running a task directly, the call may also provide a maximum depth.
     )
     ```
 
-Use `0` for only the top-level task. Use a higher value when sub-tasks should
-run.
+The depth limits recursive sub-task execution: the root is depth `0`, direct
+children are depth `1`, and a deeper task node records a failed host result
+instead of running. Use `0` for tasks without sub-tasks, or a higher value
+when sub-tasks should run.
 
 Rust `run_task(...)` and `run_tasks(...)` require the depth argument. Python
 uses `run_options=TaskRunOptions(...)` for runtime execution controls; when
@@ -271,6 +273,8 @@ uses `runner.max_task_depth` from settings.
 
 When running an ordered task list, root tasks are executed in list order. The
 runner controls host execution for each root task.
+See [Task Lists](task-lists.md) for list construction, ordered results, and
+host-specific recovery.
 
 - `serial`: each root task runs host-by-host before the next root task starts.
 - `threaded`: each root task runs selected hosts concurrently before the next
@@ -381,8 +385,9 @@ remote work. Inspect timeout results before starting another task on that host.
 
 ### List failure and timeout controls
 
-The [Tasks guide control table](tasks.md#runtime-invocation-options) lists both
-options for each control and their combined effect on ordinary roots.
+The [Task Lists guide](task-lists.md#per-host-defaults) explains the default
+failure and timeout controls. It also shows how to select
+[`Continue` for both controls](task-lists.md#allow-later-roots-to-continue).
 
 Timeout control defaults to `SkipRemainingForHost`: a deadline expiry skips
 later ordinary roots on that host. A recovery root can still run after timeout

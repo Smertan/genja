@@ -198,6 +198,8 @@ assert_eq!(data_center.host_ids()[0].as_str(), "router1");
 Tasks are defined in `genja_core::task`. A single root task tree is executed
 through `Genja::run_task` or `Genja::run_task_async`; an ordered list of root
 task trees is executed through `Genja::run_tasks` or `Genja::run_tasks_async`.
+See [Task Lists](docs/task-lists.md) for ordered results, host-specific
+failure controls, and recovery roots.
 The recommended pattern for a single task is:
 
 1. Define a struct for the task.
@@ -271,7 +273,7 @@ called from an active Tokio runtime. Use `run_task_async(...)` and
 
 Notes:
 
-- `max_depth` limits recursive sub-task execution. A task with no sub-tasks can use a small value like `1`.
+- `max_depth` bounds recursive sub-task execution. The root is depth `0`; a task node beyond the limit records a failed host result.
 - `#[genja_task(...)]` owns static task metadata like name, processors, and connection plugin selection.
 - Tasks can opt into dry-run support and idempotency checks through
   `#[genja_task(...)]` metadata and matching task hooks.
@@ -357,9 +359,9 @@ pub fn create_plugins() -> Vec<Plugins> {
 - The parent host result is recorded before sub-task execution starts.
 - Sub-tasks run in the order returned by `sub_tasks()`.
 - Sub-task results are stored under `results.sub_task("<name>")` and grouped by sub-task name across hosts.
-- Sub-tasks are not automatically skipped when a parent fails or is skipped. If you need that behavior, encode it in the task and return a skipped result explicitly.
+- By default, a failed or skipped parent records skipped results for its subtasks on that host. See [Subtask Continuation](docs/tasks.md#subtask-continuation) for the optional `Always` mode.
 - Depth is zero-based. The root task runs at depth `0`, its direct children at depth `1`, and so on.
-- Because the limit check is inclusive of the current depth, `max_depth = 0` allows only the root task, while `max_depth = 1` allows one level of sub-tasks.
+- `max_depth = 0` allows the root task and `max_depth = 1` allows one level of sub-tasks. A deeper declared sub-task records a failed host result instead of running.
 
 ### Sub-Tasks
 

@@ -14,11 +14,10 @@ nav = [
   {"Concepts" = "concepts.md"},
   {"Settings" = "settings.md"},
   {"API Surface" = "api-surface.md"},
-  {"CLI (Command Line)" = "cli.md"},
-  {"TUI (Terminal UI)" = "tui.md"},
   {"Inventory" = "inventory.md"},
   {"Tasks" = [
     "tasks.md",
+    {"Task Lists" = "task-lists.md"},
     {"Task Registration" = "task-registration.md"},
   ]},
   {"Runners" = "runners.md"},
@@ -30,6 +29,8 @@ nav = [
     {"Transforms" = "transforms.md"},
   ]},
   {"Examples" = "examples.md"},
+  {"CLI (Command Line)" = "cli.md"},
+  {"TUI (Terminal UI)" = "tui.md"},
   {"Versions And Compatibility" = "version-compatibility.md"},
   {"Logging And Troubleshooting" = "logging-troubleshooting.md"},
   {"Development" = [

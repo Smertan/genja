@@ -11,6 +11,7 @@ Changed packages:
 
 ### Added
 
+- Added a Task Lists guide for ordered results, host-specific failure and timeout controls, recovery roots, and `Continue` options in Rust and Python. Refs: #202
 - **Breaking:** Rust and Python ordered task lists now skip later ordinary roots on a host after any root or descendant fails or reaches its deadline there. To retain the previous behavior, select `Continue` for both failure and timeout controls in list options. Designate recovery roots with `Tasks::add_recovery_task(...)` or, in Rust, `TaskDefinition::with_recovery_root()`; after confirmed timeout cleanup, a passing recovery tree restores the host for later ordinary roots. Custom Rust runners that need their `run_tasks` override must also select `Continue` for both controls. Refs: #194
 - **Breaking:** Subtasks now run on a host only when their parent's final result is `Passed` or `PassedWithWarnings`. Failed or skipped parents produce structured skipped results for omitted descendants without running their execution or start hooks. To retain the previous continuation behavior, select `SubtaskContinuation::Always` in Rust or `genja.SubtaskContinuation.ALWAYS` in Python invocation options. Refs: #176
 - **Breaking:** Rust and Python task descriptors now include task-authored `idempotency` and `session_verification` fields. Add these fields to Rust `TaskDescriptor` and `TaskDescriptorMetadata` struct literals; consumers with strict serialized schemas should accept the new fields. Older serialized descriptors default to disabled idempotency and no session verification when read. Refs: #175
@@ -27,6 +28,8 @@ Changed packages:
 
 ### Changed
 
+- Reorganized the Tasks guide to put subtask authoring and continuation near the basic workflow, group task metadata by purpose, and place retry, verification, dry-run, and result-format details in the advanced sections. Refs: #202
+- Moved the single-task walkthrough and basic result inspection next to the task-definition examples in the Tasks guide. Refs: #202
 - Organized execution-policy design records under `docs/design/` as local-preview draft pages, with a contributor reference to the proposed ordered-root failure policy. Refs: #194
 - Genja now rejects task-declared and invocation `task_timeout` values on blocking Rust and Python tasks before connection setup. Runner timeout defaults are ignored for blocking tasks, allowing mixed task lists; configure timeouts in the connection plugin for blocking work. Refs: #174
 - Moved runner plugin authoring guidance into the Plugins section, with links from the Tasks and Runners guides. Refs: #172

@@ -3,8 +3,8 @@
 These notes preserve the decisions and reasoning behind core architecture and
 execution policies.
 They may include historical proposals or work that is not implemented yet.
-For current runtime behavior, use the [Tasks](../tasks.md) and
-[Runners](../runners.md) guides.
+For current runtime behavior, use the [Tasks](../tasks.md),
+[Task Lists](../task-lists.md), and [Runners](../runners.md) guides.
 
 - [Execution policy baseline](execution-policy-baseline.md): original retry,
   deadline, verification, and validation design, with later revisions and the
