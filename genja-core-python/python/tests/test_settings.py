@@ -4,6 +4,13 @@ import genja
 import pytest
 
 
+def test_runner_rejects_zero_connection_attempts():
+    with pytest.raises(
+        ValueError, match="max_connection_attempts must be greater than zero"
+    ):
+        genja.RunnerConfig(max_connection_attempts=0)
+
+
 def test_settings_from_file_loads_yaml():
     settings_file = Path(__file__).parent / "fixtures" / "settings.yaml"
     settings = genja.Settings.from_file(str(settings_file))

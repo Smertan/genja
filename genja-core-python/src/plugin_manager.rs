@@ -1314,8 +1314,14 @@ impl PluginConnection for PyConnectionPlugin {
     ///
     /// Always returns `Err` with a message indicating that factory instances cannot
     /// be opened directly.
-    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
-        Err("connection plugin factory instances cannot be opened directly".to_string())
+    async fn open(
+        &mut self,
+        _params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
+        Err(genja_core::inventory::ConnectionOpenError::new(
+            genja_core::inventory::ConnectionFailureKind::Permanent,
+            "connection plugin factory instances cannot be opened directly",
+        ))
     }
 
     /// Closes the factory instance and returns a minimal connection key.
@@ -1718,8 +1724,8 @@ impl PluginConnection for PyConnectionInstance {
     ///
     /// # Returns
     ///
-    /// Returns `Ok(())` if the connection was successfully opened. Returns `Err(String)`
-    /// containing an error message if:
+    /// Returns `Ok(())` if the connection was successfully opened. Returns an
+    /// unclassified `ConnectionOpenError` containing a diagnostic if:
     /// - The connection instance was not successfully created (has a creation error)
     /// - The connection object is missing from the instance
     /// - The Python connection's `open()` method raises an exception
@@ -1731,14 +1737,17 @@ impl PluginConnection for PyConnectionInstance {
     /// This function will return an error if the connection instance is invalid, if the
     /// Python `open()` method fails, or if any cross-language conversion fails during
     /// the opening process.
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(
+        &mut self,
+        params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         if let Some(error) = self.create_error.as_ref() {
-            return Err(format!(
-                "failed to create python connection plugin instance: {error}"
-            ));
+            return Err(
+                format!("failed to create python connection plugin instance: {error}").into(),
+            );
         }
         let Some(connection) = self.connection.as_ref() else {
-            return Err("python connection plugin instance is missing a connection".to_string());
+            return Err("python connection plugin instance is missing a connection".into());
         };
 
         let result = Python::attach(|py| {

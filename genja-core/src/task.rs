@@ -5662,12 +5662,13 @@ pub trait TaskConnectionResolver: Send + Sync {
     ///
     /// Implementations should return `Ok(None)` when the task does not declare a
     /// connection. When a connection is declared, the returned connection should be
-    /// ready for the task runtime context to use.
+    /// ready for the task runtime context to use. Preserve backend failure
+    /// classification; use `ConnectionOpenError::from(message)` when unknown.
     async fn resolve_task_connection(
         &self,
         task: &dyn Task,
         hostname: &str,
-    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError>;
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>;
 
     /// Replace the connection required by `task` for `hostname`.
     ///
@@ -7067,7 +7068,10 @@ mod tests {
             self.alive
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), crate::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -7092,7 +7096,10 @@ mod tests {
             self.alive
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), crate::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -7115,7 +7122,10 @@ mod tests {
             &self,
             _task: &dyn Task,
             _hostname: &str,
-        ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError> {
+        ) -> Result<
+            Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+            crate::inventory::ConnectionOpenError,
+        > {
             Ok(None)
         }
     }
@@ -7126,7 +7136,10 @@ mod tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError> {
+        ) -> Result<
+            Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+            crate::inventory::ConnectionOpenError,
+        > {
             self.resolve_calls.fetch_add(1, Ordering::SeqCst);
             let Some(key) = task.get_connection_key(hostname) else {
                 return Ok(None);
@@ -7165,7 +7178,10 @@ mod tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError> {
+        ) -> Result<
+            Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+            crate::inventory::ConnectionOpenError,
+        > {
             let Some(key) = task.get_connection_key(hostname) else {
                 return Ok(None);
             };
@@ -8325,12 +8341,14 @@ mod tests {
                 &self,
                 task: &dyn Task,
                 _hostname: &str,
-            ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError>
-            {
+            ) -> Result<
+                Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+                crate::inventory::ConnectionOpenError,
+            > {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if task.name() == "parent" {
-                    Err(crate::GenjaError::Message(
-                        "initial connection failed".into(),
+                    Err(crate::inventory::ConnectionOpenError::from(
+                        "initial connection failed",
                     ))
                 } else {
                     Ok(None)
@@ -8470,8 +8488,10 @@ mod tests {
                 &self,
                 _task: &dyn Task,
                 _hostname: &str,
-            ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError>
-            {
+            ) -> Result<
+                Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+                crate::inventory::ConnectionOpenError,
+            > {
                 self.unavailable.store(1, Ordering::SeqCst);
                 Ok(None)
             }
@@ -10925,7 +10945,10 @@ mod deadline_tests {
         fn is_alive(&self) -> bool {
             true
         }
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), crate::inventory::ConnectionOpenError> {
             Ok(())
         }
         fn close(&mut self) -> ConnectionKey {
@@ -10952,7 +10975,8 @@ mod deadline_tests {
             &self,
             _task: &dyn Task,
             _hostname: &str,
-        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError> {
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
             panic!("blocking task timeout must be rejected before connection setup")
         }
     }
@@ -10963,7 +10987,8 @@ mod deadline_tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError> {
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
             Ok(task.get_connection_key(hostname).map(|key| {
                 Arc::new(Mutex::new(TimedConnection {
                     key,
@@ -10991,7 +11016,8 @@ mod deadline_tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError> {
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
             sleep(self.initial_delay).await;
             Ok(task.get_connection_key(hostname).map(|key| {
                 Arc::new(Mutex::new(TimedConnection {

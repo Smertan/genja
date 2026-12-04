@@ -164,7 +164,7 @@ class RunnerConfig:
             worker_count: Optional maximum worker count for runners that support
                 parallelism.
             max_task_depth: Optional maximum nested sub-task depth.
-            max_connection_attempts: Optional maximum connection attempts per host.
+            max_connection_attempts: Optional positive total connection attempt limit per host.
             task_retry: Optional default retry behavior for task execution.
             task_timeout: Optional per-task, per-host timeout in seconds.
         """
@@ -187,7 +187,7 @@ class RunnerConfig:
 
     @property
     def max_connection_attempts(self) -> int:
-        """Maximum connection attempts per host."""
+        """Positive total initial connection attempt limit; retries are not yet enforced."""
         ...
 
     @property

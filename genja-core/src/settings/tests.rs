@@ -302,6 +302,57 @@ fn runner_task_timeout_round_trips_in_seconds() {
 }
 
 #[test]
+fn runner_connection_settings_validate_and_round_trip() {
+    use std::time::Duration;
+    let default = RunnerConfig::default();
+    assert_eq!(default.connection_timeout(), None);
+    assert_eq!(default.max_connection_attempts(), 3);
+    assert!(
+        serde_json::to_value(default)
+            .unwrap()
+            .get("connection_timeout")
+            .is_none()
+    );
+    let runner = RunnerConfig::builder()
+        .connection_timeout(Duration::from_millis(1500))
+        .build();
+    let value = serde_json::to_value(runner).unwrap();
+    assert_eq!(value["connection_timeout"], 1.5);
+    let restored: RunnerConfig = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        restored.connection_timeout(),
+        Some(Duration::from_millis(1500))
+    );
+    let yaml: RunnerConfig =
+        serde_yaml::from_str("connection_timeout: 0.25\nmax_connection_attempts: 1").unwrap();
+    assert_eq!(yaml.connection_timeout(), Some(Duration::from_millis(250)));
+    assert_eq!(yaml.max_connection_attempts(), 1);
+    for invalid in ["0", "-1", ".nan", ".inf", "1e100", "1e-100"] {
+        assert!(
+            serde_yaml::from_str::<RunnerConfig>(&format!("connection_timeout: {invalid}"))
+                .is_err(),
+            "accepted {invalid}"
+        );
+    }
+    assert!(serde_json::from_value::<RunnerConfig>(json!({"max_connection_attempts": 0})).is_err());
+    assert_eq!(
+        serde_json::from_value::<RunnerConfig>(json!({"connection_timeout": null}))
+            .unwrap()
+            .connection_timeout(),
+        None
+    );
+    assert!(
+        std::panic::catch_unwind(|| RunnerConfig::builder().max_connection_attempts(0)).is_err()
+    );
+    for invalid in [Duration::ZERO, Duration::MAX] {
+        assert!(
+            std::panic::catch_unwind(|| RunnerConfig::builder().connection_timeout(invalid))
+                .is_err()
+        );
+    }
+}
+
+#[test]
 fn runner_task_timeout_rejects_non_positive_seconds() {
     for value in [json!({"task_timeout": 0}), json!({"task_timeout": -1})] {
         assert!(serde_json::from_value::<RunnerConfig>(value).is_err());

@@ -44,7 +44,7 @@ field, expected fields, and a close-match suggestion:
 unknown settings field
   section: `runner`
   field: `worker_counts`
-  expected fields: `plugin`, `options`, `worker_count`, `max_task_depth`, `max_connection_attempts`, `task_timeout`, `task_retry`
+  expected fields: `plugin`, `options`, `worker_count`, `max_task_depth`, `max_connection_attempts`, `connection_timeout`, `task_timeout`, `task_retry`
   suggestion: did you mean `worker_count`?
 ```
 
@@ -454,7 +454,8 @@ runner:
 | `options` | object | `{}` | none |
 | `worker_count` | number or null | `null` | none |
 | `max_task_depth` | number | `10` | none |
-| `max_connection_attempts` | number | `3` | none |
+| `max_connection_attempts` | positive integer | `3` | none |
+| `connection_timeout` | positive finite seconds or null (reserved) | `null` | none |
 | `task_timeout` | positive seconds or null | `null` | none |
 | `task_retry.allow` | boolean | `false` | none |
 | `task_retry.max_attempts` | number | `1` | none |
@@ -478,8 +479,16 @@ does not receive an explicit depth. Rust task execution APIs currently require
 an explicit depth argument. Python task execution APIs can omit `max_depth` to
 use this setting.
 
-`max_connection_attempts` is part of shared runner configuration. Connection
-plugins or connection layers are responsible for interpreting retry behavior.
+`max_connection_attempts` must be at least one and represents a total initial
+opening-attempt limit, including the first. Automatic initial connection retries
+are not implemented yet; execution currently makes one resolver call.
+
+`connection_timeout` is accepted in settings files and the Rust `RunnerConfig`
+builder/getter, but is **not yet enforced**. It is reserved for per-attempt
+connection deadlines. Omit it unless preparing configuration for that upcoming
+support. Values must be positive, finite seconds representable by the runtime
+clock; fractional values are accepted. Python constructor/getter support will
+follow with the Python API phase. Switching runners preserves this setting.
 
 `task_timeout` sets the runner default for one task on one host. A task's
 declared timeout takes precedence, followed by the invocation value and then

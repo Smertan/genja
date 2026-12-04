@@ -173,8 +173,10 @@ timeout diagnostics when no relevant interruption occurred.
 
 ## Initial connection attempt contract for #177
 
-Status: phase-one design for [#177](https://github.com/Smertan/genja/issues/177);
-not implemented. This section supersedes the historical single-resolution
+Status: phase-two configuration and typed failure APIs for
+[#177](https://github.com/Smertan/genja/issues/177) are implemented; retries,
+connection timeout enforcement, and result diagnostics are not implemented.
+This section supersedes the historical single-resolution
 description below only when the implementation lands. Current execution still
 calls the initial resolver once. The #174 task deadline and #194 host eligibility
 contracts continue to apply. Connection attempts never retry a failed task
@@ -192,11 +194,14 @@ inputs before connection work. Reject durations that cannot be represented by
 the runtime clock. This phase adds no task-authored or invocation override and
 no connection delay/backoff setting. Retries start immediately once safe.
 
-An attempt begins immediately before invoking the initial connection resolver.
-Its budget includes parameter resolution, lifecycle and connection lock waits,
-factory creation, cache inspection, and opening/authentication. A resolver call
-returning a live cached connection counts as one attempt, but diagnostics must
-not describe it as a new physical connection. A task without a declared
+An opening attempt and its connection timer begin after acquiring shared
+lifecycle/connection access and finding that opening is necessary, before factory
+creation and opening/authentication. Lock waits and live cache reuse consume no
+opening attempts or connection timeout budget. Parameter validation precedes the
+attempt. The overall async task deadline still covers setup and lock waits;
+ordinary ordered roots and subtasks start sequentially with fresh deadlines,
+so waiting for an earlier task to finish does not consume the next task's budget.
+A task without a declared
 connection makes no attempt. Failure during preflight validation or an already
 expired overall deadline also records zero connection attempts. A declared
 connection that cannot be supplied is a permanent failure, not successful setup.
@@ -221,9 +226,27 @@ Carry typed classification across the backend, manager, and resolver boundaries:
 | Unconfirmed termination or cleanup | No; retain host-unavailable protection. |
 
 Backend adapters classify only failures they can establish; preserve the original
-diagnostic without exposing credentials. Prefer additive capability/classification
-hooks with conservative defaults for existing connection and resolver implementors.
-Exact Rust type and method names belong to phase two.
+diagnostic without exposing credentials. Phase two provides `ConnectionFailureKind`
+and `ConnectionOpenError`. `Connection::open`, `PluginConnection::open`,
+`ConnectionManager::open_connection`, and
+`TaskConnectionResolver::resolve_task_connection` return typed opening failures
+directly. The runtime preserves classification through initial resolution.
+
+This is an intentional breaking change during development, with no deprecation
+bridge or `*_classified` methods. Existing authors migrate opening signatures
+and use `ConnectionOpenError::from(message)` for unclassified failures or
+`ConnectionOpenError::new(kind, message)` for backend-established classification.
+Command execution and session-verification retry policy remain separate.
+
+Python enum/exception exposure belongs to phase five. Provide
+`genja.connection.ConnectionFailureKind` with `TRANSIENT`, `PERMANENT`, and
+`UNCLASSIFIED`, and `ConnectionOpenError(message, *, kind=UNCLASSIFIED)` as an
+exception with a validated enum-valued `kind`. Inspect that exception type and
+enum before rendering its diagnostic, for both synchronous and awaited failures.
+Other exceptions map to unclassified errors. Keep Python `open()` returning
+`None` (or an awaitable of `None`) and raising on failure. Until phase five,
+ordinary Python hook exceptions cross the Rust bridge as unclassified errors;
+there is no Python classification API yet.
 
 Timeout support requires bounded observation and evidence of the relevant local
 work's completion. An async signature alone does not establish support: synchronous
@@ -291,7 +314,7 @@ separate from initial connection diagnostics.
 | Transient failure then success | Two connection attempts, one task attempt after task execution, recovered failure remains inspectable. |
 | Eligible failures reach limit | Exactly the configured total attempts, connection exhaustion, zero task attempts. |
 | Permanent or unclassified failure | One connection attempt, no exhaustion-driven retry, zero task attempts. |
-| No connection / cached live connection | Zero / one resolver attempts respectively; cache reuse does not call backend open. |
+| No connection / cached live connection | Zero opening attempts; cache reuse does not call backend open. |
 | Attempt expires before task deadline | Explicit connection timeout; retry only after confirmed termination and cleanup. |
 | Task deadline expires first or ties | Task timeout, no next attempt or task body. |
 | Task deadline expires during cleanup | Finish bounded observation, no next attempt or task body. |

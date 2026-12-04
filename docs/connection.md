@@ -50,6 +50,36 @@ changed result and confirms that a new authenticated session can be established.
 See [Session Verification](tasks.md#session-verification) for the task metadata,
 execution conditions, and failure behavior.
 
+## Rust Opening Errors
+
+Rust `Connection::open` and `PluginConnection::open` return
+`Result<(), ConnectionOpenError>`. The manager's `open_connection` and the task
+resolver's `resolve_task_connection` preserve that type. Existing plugin authors
+must update their signatures and error handling, then rebuild their plugins.
+
+For an error whose retry eligibility is unknown, use
+`ConnectionOpenError::from(message)` or convert a `String` with `.into()`.
+For backend-established classifications, use:
+
+```rust
+use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+
+let error = ConnectionOpenError::new(
+    ConnectionFailureKind::Transient,
+    "Connection service temporarily unavailable",
+);
+```
+
+The classifications are `Transient`, `Permanent`, and `Unclassified`. Do not
+infer classification from message text or include credentials in diagnostics.
+Transient classification alone does not establish safe cleanup or termination.
+Command execution errors and session-verification retry settings are unchanged.
+
+Automatic initial connection retries and per-attempt timeout enforcement are
+not implemented yet. Python connection methods continue returning `None` on
+success and raising exceptions on failure. Their exceptions currently map to
+unclassified errors; Python enum/exception support will follow in a later phase.
+
 ## Inventory Connection Options
 
 Hosts, groups, and defaults may define `connection_options`. Genja merges these
@@ -129,7 +159,7 @@ impl PluginConnection for SshPlugin {
         Box::new(SshConnection::new(key.clone()))
     }
 
-    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         panic!("open() should not be called on factory")
     }
 
@@ -171,7 +201,7 @@ impl PluginConnection for SshConnection {
         panic!("create() should not be called on connection instance")
     }
 
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         // Actual SSH connection logic would go here
         self.alive = true;
         Ok(())

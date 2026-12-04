@@ -41,7 +41,7 @@ Runner settings:
 - `options`: plugin-specific JSON object. Defaults to `{}`.
 - `worker_count`: optional concurrency limit for runners that support it.
 - `max_task_depth`: maximum nested task depth. Defaults to `10`.
-- `max_connection_attempts`: maximum connection attempts. Defaults to `3`.
+- `max_connection_attempts`: positive total initial connection attempt limit, including the first. Defaults to `3`; automatic retries are not yet implemented.
 - `task_timeout`: optional task timeout in positive seconds for each host; fractional values such as `0.5` are accepted. Defaults to `null`.
 - `task_retry.allow`: whether task retries are allowed by default. Defaults to `false`.
 - `task_retry.max_attempts`: total number of task attempts allowed by default. Defaults to `1`.
@@ -49,9 +49,10 @@ Runner settings:
 - `task_retry.policy`: optional `no_retry`, `fixed`, or `exponential` algorithm.
 - `task_retry.factor` and `task_retry.max_delay_ms`: optional exponential multiplier and per-wait cap; when omitted with exponential retry, they default to `2` and `86400000` ms.
 
-`max_connection_attempts` is part of the shared runner configuration. The
-built-in runners pass the task connection resolver into task execution; the
-connection layer is responsible for interpreting connection retry behavior.
+`max_connection_attempts` must be positive and represents a total initial
+opening-attempt limit. Automatic initial connection retries are not implemented
+yet. The optional Rust/file setting `connection_timeout` is validated and stored
+but not yet enforced. Existing backend-specific timeouts remain independent.
 
 For `task_timeout`, a value declared by the task takes precedence over an
 explicit `TaskRunOptions` invocation value, which overrides

@@ -379,7 +379,7 @@ impl PyRunnerConfig {
     ///   custom registered runners may also be used.
     /// * `worker_count` - Optional maximum worker count for runners that support parallelism.
     /// * `max_task_depth` - Optional maximum nested sub-task depth.
-    /// * `max_connection_attempts` - Optional maximum connection attempts per host.
+    /// * `max_connection_attempts` - Optional positive total connection attempt limit per host.
     /// * `task_retry` - Optional default retry behavior for task execution.
     /// * `task_timeout` - Optional per-task, per-host async timeout in seconds;
     ///   blocking tasks ignore this default.
@@ -404,6 +404,11 @@ impl PyRunnerConfig {
             builder = builder.max_task_depth(max_task_depth);
         }
         if let Some(max_connection_attempts) = max_connection_attempts {
+            if max_connection_attempts == 0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "max_connection_attempts must be greater than zero",
+                ));
+            }
             builder = builder.max_connection_attempts(max_connection_attempts);
         }
         if let Some(task_retry) = task_retry {
@@ -437,7 +442,7 @@ impl PyRunnerConfig {
         self.inner.max_task_depth()
     }
 
-    /// Maximum connection attempts per host.
+    /// Positive total initial connection attempt limit; retries are not yet enforced.
     #[getter]
     pub(crate) fn max_connection_attempts(&self) -> usize {
         self.inner.max_connection_attempts()

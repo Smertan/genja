@@ -178,7 +178,7 @@
 //!         })
 //!     }
 //!
-//!     async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+//!     async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 //!         // Establish SSH connection
 //!         let _ = params;
 //!         self.connected = true;
@@ -699,8 +699,14 @@ pub trait PluginConnection: Plugin {
     /// Create a new per-host connection instance.
     fn create(&self, key: &ConnectionKey) -> Box<dyn PluginConnection>;
 
-    /// Open a connection to a device.
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String>;
+    /// Open a connection to a device, preserving backend failure classification.
+    ///
+    /// Use `ConnectionOpenError::from(message)` when eligibility is unknown.
+    /// Classification alone does not establish safe cancellation or cleanup.
+    async fn open(
+        &mut self,
+        params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError>;
 
     async fn execute_command(&mut self, _command: &str) -> Result<String, String> {
         Err("connection plugin does not implement execute_command".to_string())
@@ -972,7 +978,10 @@ mod tests {
             })
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }

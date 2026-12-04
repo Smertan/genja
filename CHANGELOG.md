@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- **Breaking:** Rust connection opening now returns `ConnectionOpenError` through `Connection::open`, `PluginConnection::open`, `ConnectionManager::open_connection`, and `TaskConnectionResolver::resolve_task_connection`. Update implementations and error handling to use `ConnectionOpenError::from(message)` for unclassified failures or `ConnectionOpenError::new(kind, message)` for explicit classification; rebuild dynamic plugins. A required connection that supplies no instance now fails setup. Automatic connection retries and per-attempt timeout enforcement are not implemented yet. Refs: #177
+- Added validated optional `runner.connection_timeout` storage in Rust and serialized settings, preserved when switching runners. This setting is reserved for future enforcement and currently does not impose a deadline. Refs: #177
 - Added a Task Lists guide for ordered results, host-specific failure and timeout controls, recovery roots, and `Continue` options in Rust and Python. Refs: #202
 - **Breaking:** Rust and Python ordered task lists now skip later ordinary roots on a host after any root or descendant fails or reaches its deadline there. To retain the previous behavior, select `Continue` for both failure and timeout controls in list options. Designate recovery roots with `Tasks::add_recovery_task(...)` or, in Rust, `TaskDefinition::with_recovery_root()`; after confirmed timeout cleanup, a passing recovery tree restores the host for later ordinary roots. Custom Rust runners that need their `run_tasks` override must also select `Continue` for both controls. Refs: #194
 - **Breaking:** Subtasks now run on a host only when their parent's final result is `Passed` or `PassedWithWarnings`. Failed or skipped parents produce structured skipped results for omitted descendants without running their execution or start hooks. To retain the previous continuation behavior, select `SubtaskContinuation::Always` in Rust or `genja.SubtaskContinuation.ALWAYS` in Python invocation options. Refs: #176
@@ -28,6 +30,7 @@ Changed packages:
 
 ### Changed
 
+- **Breaking:** Runner configuration now rejects `max_connection_attempts = 0`, including the Python constructor. Use `1` for a single initial attempt; the default remains `3`. Refs: #177
 - Reorganized the Tasks guide to put subtask authoring and continuation near the basic workflow, group task metadata by purpose, and place retry, verification, dry-run, and result-format details in the advanced sections. Refs: #202
 - Moved the single-task walkthrough and basic result inspection next to the task-definition examples in the Tasks guide. Refs: #202
 - Organized execution-policy design records under `docs/design/` as local-preview draft pages, with a contributor reference to the proposed ordered-root failure policy. Refs: #194

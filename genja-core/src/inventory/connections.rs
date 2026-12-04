@@ -7,6 +7,67 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+/// Backend-established eligibility for retrying an initial connection failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionFailureKind {
+    /// A temporary failure; retry still requires safe cleanup and remaining budget.
+    Transient,
+    /// A failure that another attempt with the same configuration cannot resolve.
+    Permanent,
+    /// Eligibility is unknown, including legacy string errors; do not retry.
+    Unclassified,
+}
+
+/// A classified connection-opening failure, independent of task retry policy.
+///
+/// Adapters must provide a diagnostic without credentials or other secrets.
+/// Classification alone does not confirm local termination or cleanup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionOpenError {
+    kind: ConnectionFailureKind,
+    message: String,
+}
+
+impl ConnectionOpenError {
+    /// Create a failure with a backend-established classification and safe diagnostic.
+    pub fn new(kind: ConnectionFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Return the failure classification; no classification is inferred from text.
+    pub fn kind(&self) -> ConnectionFailureKind {
+        self.kind
+    }
+
+    /// Return the original diagnostic supplied by the adapter.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for ConnectionOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConnectionOpenError {}
+
+impl From<String> for ConnectionOpenError {
+    fn from(message: String) -> Self {
+        Self::new(ConnectionFailureKind::Unclassified, message)
+    }
+}
+
+impl From<&str> for ConnectionOpenError {
+    fn from(message: &str) -> Self {
+        Self::new(ConnectionFailureKind::Unclassified, message)
+    }
+}
+
 #[async_trait]
 pub trait Connection
 where
@@ -16,7 +77,12 @@ where
 
     fn is_alive(&self) -> bool;
 
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String>;
+    /// Open a connection while preserving backend-established failure classification.
+    ///
+    /// Use `ConnectionOpenError::from(message)` for unclassified errors, or supply
+    /// a classification established from backend error information.
+    /// This method alone does not promise cancellation or timeout support.
+    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), ConnectionOpenError>;
 
     async fn execute_command(&mut self, _command: &str) -> Result<String, String> {
         Err("connection does not implement execute_command".to_string())
@@ -261,7 +327,7 @@ pub type ConnectionFactory =
 /// #         Box::new(SshConnection { alive: false })
 /// #     }
 /// #     fn is_alive(&self) -> bool { self.alive }
-/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
 /// #     fn close(&mut self) -> ConnectionKey {
@@ -288,7 +354,7 @@ pub type ConnectionFactory =
 /// runtime.block_on(async {
 ///     manager.open_connection(&key, &params).await?;
 ///     manager.open_connection(&key, &params).await?; // Reuses existing connection
-///     Ok::<(), String>(())
+///     Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// })?;
 /// manager.close_connection(&key);
 ///
@@ -297,7 +363,7 @@ pub type ConnectionFactory =
 /// assert_eq!(counters.create_calls, 1); // Created once
 /// assert_eq!(counters.open_calls, 1);   // Opened once (second call reused)
 /// assert_eq!(counters.close_calls, 1);  // Closed once
-/// # Ok::<(), String>(())
+/// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// ```
 ///
 /// ## Detecting Connection Leaks in Tests
@@ -316,7 +382,7 @@ pub type ConnectionFactory =
 /// #         Box::new(SshConnection { alive: false })
 /// #     }
 /// #     fn is_alive(&self) -> bool { self.alive }
-/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
 /// #     fn close(&mut self) -> ConnectionKey {
@@ -353,7 +419,7 @@ pub type ConnectionFactory =
 /// manager.close_all_connections();
 /// let counters = manager.connection_counters_for("ssh").unwrap();
 /// assert_eq!(counters.close_calls, 5); // All connections closed
-/// # Ok::<(), String>(())
+/// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// ```
 ///
 /// ## Comparing Multiple Connection Types
@@ -372,7 +438,7 @@ pub type ConnectionFactory =
 /// #         Box::new(TestConnection { conn_type: key.plugin_name.clone(), alive: false })
 /// #     }
 /// #     fn is_alive(&self) -> bool { self.alive }
-/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
 /// #     fn close(&mut self) -> ConnectionKey {
@@ -401,7 +467,7 @@ pub type ConnectionFactory =
 /// runtime.block_on(async {
 ///     manager.open_connection(&ConnectionKey::new("router1", "ssh"), &params).await?;
 ///     manager.open_connection(&ConnectionKey::new("router1", "netconf"), &params).await?;
-///     Ok::<(), String>(())
+///     Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// })?;
 ///
 /// // Get snapshot of all counters
@@ -411,7 +477,7 @@ pub type ConnectionFactory =
 ///
 /// assert_eq!(ssh_counters.create_calls, 1);
 /// assert_eq!(netconf_counters.create_calls, 1);
-/// # Ok::<(), String>(())
+/// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConnectionCounters {
@@ -535,7 +601,7 @@ pub struct ConnectionCounters {
 ///     }
 ///
 ///     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
-///         -> Result<(), String> {
+///         -> Result<(), genja_core::inventory::ConnectionOpenError> {
 ///         self.alive = true;
 ///         Ok(())
 ///     }
@@ -574,7 +640,7 @@ pub struct ConnectionCounters {
 /// #     }
 /// #     fn is_alive(&self) -> bool { self.alive }
 /// #     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
-/// #         -> Result<(), String> { self.alive = true; Ok(()) }
+/// #         -> Result<(), genja_core::inventory::ConnectionOpenError> { self.alive = true; Ok(()) }
 /// #     fn close(&mut self) -> ConnectionKey {
 /// #         self.alive = false;
 /// #         ConnectionKey::new("router1", "ssh")
@@ -593,7 +659,7 @@ pub struct ConnectionCounters {
 /// let conn2 = manager.get_or_create(key)?.unwrap();
 ///
 /// assert!(Arc::ptr_eq(&conn1, &conn2));
-/// # Ok::<(), String>(())
+/// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// ```
 ///
 /// ## Monitoring Connection Usage
@@ -612,7 +678,7 @@ pub struct ConnectionCounters {
 /// #         Box::new(SshConnection { alive: false })
 /// #     }
 /// #     fn is_alive(&self) -> bool { self.alive }
-/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+/// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
 /// #     fn close(&mut self) -> ConnectionKey {
@@ -641,7 +707,7 @@ pub struct ConnectionCounters {
 /// let counters = manager.connection_counters_for("ssh").unwrap();
 /// assert_eq!(counters.create_calls, 1);
 /// assert_eq!(counters.open_calls, 1);
-/// # Ok::<(), String>(())
+/// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// ```
 ///
 /// ## Cleanup
@@ -660,7 +726,7 @@ pub struct ConnectionCounters {
 /// #     }
 /// #     fn is_alive(&self) -> bool { self.alive }
 /// #     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
-/// #         -> Result<(), String> { self.alive = true; Ok(()) }
+/// #         -> Result<(), genja_core::inventory::ConnectionOpenError> { self.alive = true; Ok(()) }
 /// #     fn close(&mut self) -> ConnectionKey {
 /// #         self.alive = false;
 /// #         ConnectionKey::new("router1", "ssh")
@@ -684,7 +750,7 @@ pub struct ConnectionCounters {
 ///
 /// let counters = manager.connection_counters_for("ssh").unwrap();
 /// assert_eq!(counters.close_calls, 2);
-/// # Ok::<(), String>(())
+/// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// ```
 pub struct ConnectionManager {
     connections_map: DashMap<ConnectionKey, Arc<Mutex<dyn Connection>>>,
@@ -855,7 +921,7 @@ impl ConnectionManager {
     ///     }
     ///     fn is_alive(&self) -> bool { true }
     ///     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
-    ///         -> Result<(), String> { Ok(()) }
+    ///         -> Result<(), genja_core::inventory::ConnectionOpenError> { Ok(()) }
     ///     fn close(&mut self) -> ConnectionKey {
     ///         ConnectionKey::new("router1", "ssh")
     ///     }
@@ -869,7 +935,7 @@ impl ConnectionManager {
     /// let key = ConnectionKey::new("router1", "ssh");
     /// let connection = manager.get_or_create(key)?;
     /// assert!(connection.is_some());
-    /// # Ok::<(), String>(())
+    /// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
     /// ```
     pub fn get_or_create(
         &self,
@@ -1027,11 +1093,13 @@ impl ConnectionManager {
     /// Returns `Ok(None)` if:
     /// - The factory function returned `None` (e.g., no plugin registered for this connection plugin name)
     ///
-    /// Returns `Err(String)` if:
+    /// Returns `Err(ConnectionOpenError)` if:
     /// - The connection factory is not configured: `"connection factory not set"`
     /// - The factory lock is poisoned: `"connection factory lock poisoned"`
-    /// - The connection lock is poisoned: `"connection lock poisoned"`
-    /// - The connection's `open()` method returns an error (error message from the connection)
+    /// - The connection's `open()` method returns a typed failure
+    ///
+    /// Factory failures are permanent; backend failures retain their classification.
+    /// This method performs one resolution without automatic retries or timeouts.
     ///
     /// # Examples
     ///
@@ -1061,7 +1129,7 @@ impl ConnectionManager {
     ///         self.alive
     ///     }
     ///
-    ///     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+    ///     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
     ///         self.alive = true;
     ///         Ok(())
     ///     }
@@ -1095,7 +1163,7 @@ impl ConnectionManager {
     /// // Second call reuses the existing connection without reopening
     /// let same_connection = runtime.block_on(async { manager.open_connection(&key, &params).await })?;
     /// assert!(Arc::ptr_eq(&connection.unwrap(), &same_connection.unwrap()));
-    /// # Ok::<(), String>(())
+    /// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
     /// ```
     ///
     /// ## Handling Missing Plugins
@@ -1129,7 +1197,7 @@ impl ConnectionManager {
     /// let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     /// let result = runtime.block_on(async { manager.open_connection(&key, &params).await })?;
     /// assert!(result.is_none()); // No plugin available
-    /// # Ok::<(), String>(())
+    /// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
     /// ```
     ///
     /// ## Thread-Safe Concurrent Access
@@ -1152,7 +1220,7 @@ impl ConnectionManager {
     /// #         Box::new(SshConnection { alive: false })
     /// #     }
     /// #     fn is_alive(&self) -> bool { self.alive }
-    /// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+    /// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
     /// #         self.alive = true;
     /// #         Ok(())
     /// #     }
@@ -1199,10 +1267,15 @@ impl ConnectionManager {
         &self,
         key: &ConnectionKey,
         params: &ResolvedConnectionParams,
-    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, String> {
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
         let _lifecycle_guard = self.lock_connection_lifecycle(key).await;
 
-        let Some(connection) = self.get_or_create_unlocked(key.clone())? else {
+        let Some(connection) = self
+            .get_or_create_unlocked(key.clone())
+            .map_err(|message| {
+                ConnectionOpenError::new(ConnectionFailureKind::Permanent, message)
+            })?
+        else {
             return Ok(None);
         };
 
@@ -1251,7 +1324,10 @@ impl ConnectionManager {
 
         {
             let mut new_connection_guard = new_connection.lock().await;
-            new_connection_guard.open(params).await?;
+            new_connection_guard
+                .open(params)
+                .await
+                .map_err(|error| error.to_string())?;
             self.increment_open(&key.plugin_name);
         }
 
