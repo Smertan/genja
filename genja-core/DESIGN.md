@@ -56,3 +56,38 @@ the lifetime of the manager.
 tests. New async lifecycle methods should acquire `lock_connection_lifecycle`
 first and use the private `get_or_create_unlocked` helper while the lifecycle
 guard is held.
+
+## Planned Initial Connection Attempt Safety (#177)
+
+Status: phase-one design, not implemented. The runtime-wide settings, counting,
+deadline, and result contract lives in
+[Initial connection attempt contract](../docs/design/execution-policy-baseline.md#initial-connection-attempt-contract-for-177).
+These additional invariants govern the future manager implementation:
+
+- An attempt owns a specific connection instance, not merely a cache key.
+  Track ownership from factory creation through opening and cleanup, including
+  instances that have not yet been published in the cache.
+- Keep failed or interrupted instances unavailable for reuse. Before another
+  attempt opens a fresh instance, confirm termination of the previous local work
+  and any required cleanup. Retrying `open()` on partially initialized mutable
+  plugin state is not the default retry strategy.
+- Preserve the stable per-key lifecycle gate across open, eviction, and
+  replacement. Dropping a timed-out waiter must not release protection for work
+  that is still running: retain an owned operation guard or explicit unavailable
+  state until completion is established. The exact mechanism is an implementation
+  choice; holding an unobservable operation indefinitely must not block the caller's
+  bounded timeout result.
+- A caller timing out before it owns an instance must not close or evict another
+  caller's connection. Cleanup callbacks must check instance/generation ownership
+  before modifying the cache, so late completion cannot remove a newer instance.
+- A close request and a completed close are separate facts. Dropping an opening
+  future does not prove backend work terminated. Feed completion evidence into
+  the runtime's shared cleanup budget and host-unavailable guard.
+- Preserve concurrency across independent keys. Validate same-key contention,
+  timeout during lock acquisition/open, unpublished-instance cleanup, and late
+  completion with controlled barriers.
+
+Session-verification replacement continues to use its existing independent
+attempt settings. Any shared manager refactoring must preserve its fresh-instance
+semantics and lifecycle serialization without applying initial-connection limits
+or per-attempt timeouts to that flow.
