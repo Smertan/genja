@@ -83,6 +83,13 @@ work is complete, and `close()` must finish the relevant local cleanup. Genja
 does not infer completion of detached backend work from an async signature.
 Backend-specific cancellation and remote state are not guaranteed by this limit.
 
+`runner.cleanup_timeout` configures cumulative cleanup observation per task-host,
+defaulting to five seconds. Adjust cautiously: slow cleanup may need a longer
+wait, while a shorter wait may suit reliably quick cleanup. Changing this wait
+does not guarantee clean connection termination. Budget expiry without
+confirmation retains ownership protections and blocks further host work.
+See [Settings](settings.md) for configuration and validation.
+
 Python connection methods continue returning `None` on
 success and raising exceptions on failure. Their exceptions currently map to
 unclassified errors; Python enum/exception support will follow in a later phase.

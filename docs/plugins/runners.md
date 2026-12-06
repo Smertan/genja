@@ -11,6 +11,19 @@ and registering it under the `RunnerPlugin` group.
 Pass the connection resolver through when delegating to task execution helpers
 so tasks can use their declared connections.
 
+Core task execution and the connection manager enforce cleanup observation.
+Rust runners should pass the received `RunnerConfig` to
+`start_with_connection_resolver_runner_config_and_options` so `cleanup_timeout`
+and other runner limits apply. Invoking a task body directly bypasses that handling.
+Helpers without runner configuration use the five-second default; Python
+`TaskDefinition.run_on_host()` and `run_on_hosts()` currently fall into that
+category. Normal `Genja` execution through built-in runners carries runner settings.
+
+Tune `cleanup_timeout` cautiously for backend cleanup latency. Longer observation
+can accommodate slow cleanup; shorter observation returns sooner but may leave
+completion unconfirmed. Neither guarantees clean termination. Unconfirmed cleanup
+continues to prevent unsafe connection reuse and host work.
+
 === ":fontawesome-brands-rust: Rust"
 
     Rust runner plugins provide the async `PluginRunner::run_task(...)`

@@ -853,7 +853,8 @@ It is separate from the task-authored `options` payload described in
     when that subtask starts. Expiry produces a non-retryable host timeout with
     the phase and attempt in the failure details. Blocking tasks reject a
     declared timeout before connection setup. After async expiry, Genja
-    observes local connection cleanup for at most five seconds without
+    observes local connection cleanup within `runner.cleanup_timeout` (five seconds
+    by default) without
     extending the deadline. A timed-out subtask skips later siblings on that
     host.
 

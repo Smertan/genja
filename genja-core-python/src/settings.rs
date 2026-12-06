@@ -383,8 +383,10 @@ impl PyRunnerConfig {
     /// * `task_retry` - Optional default retry behavior for task execution.
     /// * `task_timeout` - Optional per-task, per-host async timeout in seconds;
     ///   blocking tasks ignore this default.
+    /// * `cleanup_timeout` - Positive cumulative cleanup observation seconds per
+    ///   task-host; defaults to five. Tune cautiously; this does not guarantee termination.
     #[new]
-    #[pyo3(signature = (plugin=None, worker_count=None, max_task_depth=None, max_connection_attempts=None, task_retry=None, task_timeout=None))]
+    #[pyo3(signature = (plugin=None, worker_count=None, max_task_depth=None, max_connection_attempts=None, task_retry=None, task_timeout=None, cleanup_timeout=None))]
     fn new(
         plugin: Option<String>,
         worker_count: Option<usize>,
@@ -392,6 +394,7 @@ impl PyRunnerConfig {
         max_connection_attempts: Option<usize>,
         task_retry: Option<PyRef<'_, PyRunnerTaskRetryConfig>>,
         task_timeout: Option<Bound<'_, PyAny>>,
+        cleanup_timeout: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut builder = RunnerConfig::builder();
         if let Some(plugin) = plugin {
@@ -418,6 +421,25 @@ impl PyRunnerConfig {
             if !task_timeout.is_none() {
                 builder = builder.task_timeout(task::extract_task_timeout_seconds(&task_timeout)?);
             }
+        }
+        if let Some(value) = cleanup_timeout.filter(|value| !value.is_none()) {
+            let error = || {
+                PyValueError::new_err(
+                    "cleanup_timeout must be positive finite seconds representable by the runtime clock",
+                )
+            };
+            if value.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(error());
+            }
+            let seconds = value.extract::<f64>().map_err(|_| error())?;
+            let duration = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| error())?;
+            if !seconds.is_finite()
+                || duration.is_zero()
+                || std::time::Instant::now().checked_add(duration).is_none()
+            {
+                return Err(error());
+            }
+            builder = builder.cleanup_timeout(duration);
         }
         Ok(Self {
             inner: builder.build(),
@@ -468,14 +490,22 @@ impl PyRunnerConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "RunnerConfig(plugin={:?}, worker_count={:?}, max_task_depth={}, max_connection_attempts={}, task_retry={}, task_timeout={:?})",
+            "RunnerConfig(plugin={:?}, worker_count={:?}, max_task_depth={}, max_connection_attempts={}, task_retry={}, task_timeout={:?}, cleanup_timeout={})",
             self.plugin(),
             self.worker_count(),
             self.max_task_depth(),
             self.max_connection_attempts(),
             self.task_retry().__repr__(),
-            self.task_timeout()
+            self.task_timeout(),
+            self.cleanup_timeout()
         )
+    }
+
+    /// Cumulative cleanup observation seconds per task-host, defaulting to five.
+    /// Tune cautiously; expiry may leave work active and does not guarantee termination.
+    #[getter]
+    pub(crate) fn cleanup_timeout(&self) -> f64 {
+        self.inner.cleanup_timeout().as_secs_f64()
     }
 }
 

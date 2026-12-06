@@ -16,6 +16,8 @@ use std::time::Duration;
 /// carries plugin-specific JSON for custom runners. `task_timeout` is an optional
 /// per-task, per-host limit in seconds. `connection_timeout` bounds each initial
 /// opening attempt on managed connection paths, excluding shared access waits.
+/// `cleanup_timeout` bounds cumulative cleanup observation per task-host, with a
+/// five-second default. It does not guarantee clean connection termination.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -31,6 +33,12 @@ pub struct RunnerConfig {
         deserialize_with = "deserialize_connection_timeout"
     )]
     connection_timeout: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_cleanup_timeout"
+    )]
+    cleanup_timeout: Option<f64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -53,6 +61,7 @@ impl Default for RunnerConfig {
             max_task_depth: get_runner_max_task_depth_default(),
             max_connection_attempts: get_runner_max_connection_attempts_default(),
             connection_timeout: None,
+            cleanup_timeout: None,
             task_timeout: None,
             task_retry: default_retry_config(),
         }
@@ -92,6 +101,16 @@ impl RunnerConfig {
     /// Managed opening excludes shared access waits and live cache reuse.
     pub fn connection_timeout(&self) -> Option<Duration> {
         self.connection_timeout.map(Duration::from_secs_f64)
+    }
+
+    /// Maximum cumulative cleanup observation per task-host; defaults to five seconds.
+    ///
+    /// Tune cautiously for backend cleanup latency. This bounds observation, not
+    /// termination: expiry can leave local work active and the host unavailable.
+    pub fn cleanup_timeout(&self) -> Duration {
+        self.cleanup_timeout
+            .map(Duration::from_secs_f64)
+            .unwrap_or(crate::inventory::ConnectionCleanupBudget::DEFAULT_LIMIT)
     }
 
     /// Return the optional per-task, per-host timeout for async tasks.
@@ -134,6 +153,7 @@ pub struct RunnerConfigBuilder {
     max_task_depth: Option<usize>,
     max_connection_attempts: Option<usize>,
     connection_timeout: Option<Duration>,
+    cleanup_timeout: Option<Duration>,
     task_timeout: Option<Duration>,
     task_retry: Option<TaskRetryConfig>,
 }
@@ -186,12 +206,31 @@ impl RunnerConfigBuilder {
     }
 
     /// Set the optional per-task, per-host timeout.
+    ///
+    /// This is separate from cleanup observation.
     pub fn task_timeout(mut self, task_timeout: Duration) -> Self {
         assert!(
             !task_timeout.is_zero(),
             "task_timeout must be greater than zero"
         );
         self.task_timeout = Some(task_timeout);
+        self
+    }
+
+    /// Set cumulative cleanup observation time per task-host.
+    ///
+    /// Change cautiously: longer values allow slow cleanup more observation time;
+    /// shorter values return sooner but may leave completion unconfirmed. Neither
+    /// value guarantees clean termination or permits unsafe connection reuse.
+    ///
+    /// # Panics
+    /// Panics for zero or a duration unrepresentable by the runtime clock.
+    pub fn cleanup_timeout(mut self, timeout: Duration) -> Self {
+        assert!(
+            valid_connection_timeout(timeout.as_secs_f64()),
+            "cleanup_timeout must be positive and representable by the runtime clock"
+        );
+        self.cleanup_timeout = Some(timeout);
         self
     }
 
@@ -214,6 +253,7 @@ impl RunnerConfigBuilder {
                 .unwrap_or_else(get_runner_max_connection_attempts_default),
             task_timeout: self.task_timeout.map(|timeout| timeout.as_secs_f64()),
             connection_timeout: self.connection_timeout.map(|timeout| timeout.as_secs_f64()),
+            cleanup_timeout: self.cleanup_timeout.map(|timeout| timeout.as_secs_f64()),
             task_retry: self.task_retry.unwrap_or_else(default_retry_config),
         }
     }
@@ -307,4 +347,16 @@ fn deserialize_connection_attempts<'de, D: Deserializer<'de>>(
         ));
     }
     Ok(attempts)
+}
+
+fn deserialize_cleanup_timeout<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let timeout = Option::<f64>::deserialize(deserializer)?;
+    if timeout.is_some_and(|seconds| !valid_connection_timeout(seconds)) {
+        return Err(serde::de::Error::custom(
+            "cleanup_timeout must be positive finite seconds representable by the runtime clock",
+        ));
+    }
+    Ok(timeout)
 }

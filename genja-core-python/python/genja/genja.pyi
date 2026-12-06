@@ -121,6 +121,7 @@ class RunnerConfig:
         max_connection_attempts: int | None = None,
         task_retry: RunnerTaskRetryConfig | None = None,
         task_timeout: float | None = None,
+        cleanup_timeout: float | None = None,
     ) -> None:
         """Create runner configuration."""
         ...
@@ -147,6 +148,10 @@ class RunnerConfig:
     @property
     def task_timeout(self) -> float | None:
         """Default async-task timeout in seconds; unsupported bridges reject it."""
+        ...
+    @property
+    def cleanup_timeout(self) -> float:
+        """Cumulative cleanup observation seconds per task-host; no termination guarantee."""
         ...
 
 class RunnerTaskRetryConfig:

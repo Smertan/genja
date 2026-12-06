@@ -124,8 +124,9 @@ that Python child tasks it spawned or remote operations stopped.
 
 After stopping the async task future and releasing its connection lock, Genja
 attempts to close its managed connection and makes that connection unavailable
-for reuse. Cleanup has a **5-second maximum observation period per affected
-task-host**, measured separately from the task deadline. This is a limit, not
+for reuse. Cleanup has a maximum observation period per affected task-host,
+configured by `runner.cleanup_timeout` (**five seconds by default**), measured
+separately from the task deadline. This is a limit, not
 a delay: return as soon as cleanup finishes. No connection means connection
 cleanup is not applicable.
 
@@ -150,7 +151,7 @@ Keep these facts separate in optional, host-scoped timeout diagnostics:
 | Future polling stopped | Genja dropped the Rust future; this does not confirm spawned work stopped. |
 | Local termination confirmed | Genja observed completion or cancellation acknowledgement for the relevant local work; do not infer it solely from dropping a future. |
 | Connection closure | Distinguish a close request from observed completion of `close()`. |
-| Cleanup elapsed time | Time spent observing cleanup after the deadline, up to the 5-second limit. |
+| Cleanup elapsed time | Time spent observing cleanup up to the configured cumulative limit. |
 | External state | Unknown unless a completed result or later safe verification establishes it. |
 
 An interrupted active task produces a non-retryable host timeout. Connection
@@ -167,7 +168,7 @@ timeout diagnostics when no relevant interruption occurred.
 | Python async task on an unsupported bridge path | Reject before connection setup or execution. |
 | Blocking Rust or Python task with an explicit timeout | Task-declared and invocation timeouts are rejected before connection setup or task execution; a runner default is ignored. |
 | Connection close completes within the observation period | Report both the close request and observed completion, with cleanup elapsed time distinct from the task deadline. |
-| Connection close or Python work remains active after five seconds | Return with local completion unconfirmed, keep the host unavailable for the invocation, and allow independent hosts to progress. |
+| Connection close or Python work remains active after the configured observation budget | Return with local completion unconfirmed, keep the host unavailable for the invocation, and allow independent hosts to progress. |
 | Synchronous Rust invocation of an async task | The temporary runtime returns within the deadline plus bounded cleanup; runtime shutdown does not wait indefinitely for cleanup work. |
 | Ordinary successful execution | Existing result serialization has no timeout diagnostics. |
 
@@ -275,12 +276,25 @@ requesting close, and observing close completion. None proves remote activity
 stopped. If an attempt expires while waiting for a lock, it must not evict or close
 another caller's connection.
 
-Use a cumulative maximum of five seconds of cleanup observation per affected
-task-host execution, shared across connection attempts and later task cleanup;
+Use `runner.cleanup_timeout` as the cumulative maximum cleanup observation per
+task-host execution (five seconds by default), shared across connection attempts and later task cleanup;
 do not grant a fresh grace period per attempt. Cleanup time is reported separately
 from attempt execution time, but the overall task clock continues running during
 cleanup. After that deadline, observe cleanup only within the remaining grace
 budget and start no new work. Return immediately when cleanup is confirmed.
+
+This supersedes the fixed five-second limit. Rust builders accept positive
+`Duration`; serialized settings and Python accept positive finite seconds,
+including fractions. Reject zero, nonfinite, underflow, and clock-unrepresentable
+values. Omission or null selects five seconds; no unlimited mode or task/invocation
+override is added. Each root/subtask gets a fresh budget with the runner-selected
+limit. Runner switching preserves it. `cleanup_grace_seconds` reports the total
+configured budget and `cleanup_elapsed_seconds` the cumulative observed wait.
+
+Users/authors should tune cautiously for backend latency: longer observation can
+accommodate slow cleanup; shorter observation can return sooner with unconfirmed
+completion. Neither guarantees clean termination or stopped remote work. Budget
+expiry never releases unsafe lifecycle ownership or permits further host work.
 
 Managed opening uses an owned worker thread running on the caller's Tokio handle.
 It retains the lifecycle guard through opening and closure, including synchronous

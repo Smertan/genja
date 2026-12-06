@@ -104,4 +104,7 @@ The worker uses the caller's Tokio handle so connection resources remain associa
 with the invocation runtime. `open()` returning and `close()` completing are the
 backend's local completion boundaries; this does not confirm detached work or
 remote state. Runtime shutdown does not join owned worker threads. Cleanup
-observation shares a cumulative five-second budget with the rest of that task-host.
+observation shares the runner-configured `cleanup_timeout` budget with the rest
+of that task-host (five seconds by default). Each task/subtask gets a fresh
+budget with the selected limit. This changes observation time only; it does not
+guarantee clean termination or release unsafe ownership on expiry.

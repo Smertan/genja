@@ -43,6 +43,7 @@ Runner settings:
 - `max_task_depth`: maximum nested task depth. Defaults to `10`.
 - `max_connection_attempts`: positive total initial opening attempt limit, including the first. Defaults to `3`.
 - `connection_timeout`: optional positive seconds per managed initial opening attempt. Defaults to `null`; fractional values are accepted through Rust and file settings.
+- `cleanup_timeout`: positive cumulative cleanup observation seconds per task-host. Defaults to `5`; fractional values are accepted through Rust, Python, and file settings.
 - `task_timeout`: optional task timeout in positive seconds for each host; fractional values such as `0.5` are accepted. Defaults to `null`.
 - `task_retry.allow`: whether task retries are allowed by default. Defaults to `false`.
 - `task_retry.max_attempts`: total number of task attempts allowed by default. Defaults to `1`.
@@ -59,7 +60,7 @@ the overall async task deadline still includes those lock waits. The earlier
 deadline governs, with the task deadline winning a tie.
 
 A timed-out opening retains exclusive ownership until it returns and closure
-finishes. Genja observes cleanup for up to five seconds cumulatively per
+finishes. Genja observes cleanup for up to `cleanup_timeout` seconds cumulatively per
 task-host; that budget is shared with later task cleanup. Unconfirmed cleanup
 prevents another attempt and further work on the host. Connection timeout bounds
 the success wait, followed by bounded cleanup observation; it does not forcibly
@@ -85,7 +86,8 @@ In an ordered task list, each eligible later root gets a fresh deadline.
 Unconfirmed cleanup prevents later work on that host; the list's failure and
 timeout controls can also make a root ineligible.
 
-Cleanup has a maximum **five-second observation period** per affected task-host,
+Cleanup has a configurable maximum observation period (`runner.cleanup_timeout`,
+**five seconds by default**) per affected task-host,
 separate from the task deadline. Timeout details in the failed host result's
 `details` distinguish deadline expiry, cancellation requested, local completion,
 connection close requested, and whether `close()` returned. The
@@ -98,6 +100,11 @@ and its filtered views. This guard is separate from the connection cache;
 closing or evicting a cached connection does not clear an unconfirmed host.
 If cleanup is still unconfirmed when the grace period ends, that runtime keeps
 the host unavailable; it does not infer completion from elapsed time.
+
+Tune this setting cautiously for backend latency. Longer observation can
+accommodate slow cleanup; shorter observation returns sooner but may leave
+completion unconfirmed. Neither guarantees clean connection termination or
+stopped remote work. See [Settings](settings.md) for configuration examples.
 
 Timeout details include `cleanup_elapsed_seconds`, measured after the task
 deadline, and `external_state_known: false`. The Python bridge also reports

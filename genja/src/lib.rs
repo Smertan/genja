@@ -717,6 +717,7 @@ impl Genja {
         if let Some(timeout) = self.settings.runner().connection_timeout() {
             runner_config = runner_config.connection_timeout(timeout);
         }
+        runner_config = runner_config.cleanup_timeout(self.settings.runner().cleanup_timeout());
 
         let runner_config = runner_config.build();
 
@@ -4770,6 +4771,7 @@ mod tests {
                     .max_task_depth(7)
                     .max_connection_attempts(5)
                     .connection_timeout(Duration::from_millis(1500))
+                    .cleanup_timeout(Duration::from_millis(250))
                     .build(),
             )
             .build();
@@ -4797,6 +4799,10 @@ mod tests {
             Some(Duration::from_millis(1500))
         );
         assert_eq!(updated.host_ids().len(), genja.host_ids().len());
+        assert_eq!(
+            updated.settings().runner().cleanup_timeout(),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]

@@ -195,7 +195,7 @@ fn unconfirmed_timeout_returns_without_starting_another_attempt() {
             timeout: Some(Duration::from_millis(10)),
             ..Default::default()
         };
-        options.cleanup.record(ConnectionCleanupBudget::LIMIT);
+        options.cleanup.record(options.cleanup.limit());
         let error = manager
             .open_connection_with_options(&key(), &params(), &options)
             .await
@@ -433,7 +433,7 @@ fn blocking_backend_cannot_stall_the_callers_timeout() {
             timeout: Some(Duration::from_millis(20)),
             ..Default::default()
         };
-        options.cleanup.record(ConnectionCleanupBudget::LIMIT);
+        options.cleanup.record(options.cleanup.limit());
         let error = manager
             .open_connection_with_options(&key(), &params(), &options)
             .await
@@ -473,5 +473,35 @@ fn dropped_caller_leaves_cleanup_owned_and_never_publishes_late_success() {
             .unwrap();
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
         assert_eq!(state.opens.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn configured_cleanup_budget_is_cumulative_and_does_not_confirm_stalled_opening() {
+    run(async {
+        let state = Arc::new(State::default());
+        let manager = manager(&state, 0, ConnectionFailureKind::Transient, true);
+        let cleanup = Arc::new(ConnectionCleanupBudget::new(Duration::from_millis(30)));
+        cleanup.record(Duration::from_millis(20));
+        assert_eq!(cleanup.remaining(), Duration::from_millis(10));
+        let options = ConnectionOpenOptions {
+            timeout: Some(Duration::from_millis(10)),
+            cleanup: cleanup.clone(),
+            ..Default::default()
+        };
+        let error = manager
+            .open_connection_with_options(&key(), &params(), &options)
+            .await
+            .unwrap_err();
+        assert!(error.attempt_timed_out());
+        assert!(!error.local_termination_confirmed());
+        assert!(cleanup.remaining().is_zero());
+        assert_eq!(state.opens.load(Ordering::SeqCst), 1);
+        state.release.notify_one();
+        manager
+            .open_connection_with_options(&key(), &params(), &ConnectionOpenOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
     });
 }

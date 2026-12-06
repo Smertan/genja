@@ -4579,9 +4579,6 @@ struct AsyncTaskControl {
     work_state: Option<Arc<AsyncWorkState>>,
 }
 
-/// Maximum time spent observing local cleanup after a task deadline expires.
-const TASK_TIMEOUT_CLEANUP_GRACE: Duration = ConnectionCleanupBudget::LIMIT;
-
 /// Completion signal for async work scheduled outside the Rust task future.
 ///
 /// A bridge registers before scheduling work and marks completion only after
@@ -4815,7 +4812,7 @@ async fn observe_timeout_cleanup(
             }
             details["connection_close_requested"] = json!(close_requested);
             details["connection_close_observed"] = json!(close_observed);
-            details["cleanup_grace_seconds"] = json!(TASK_TIMEOUT_CLEANUP_GRACE.as_secs_f64());
+            details["cleanup_grace_seconds"] = json!(cleanup_budget.limit().as_secs_f64());
             details["cleanup_elapsed_seconds"] = json!(cleanup_budget.elapsed().as_secs_f64());
             details["external_state_known"] = json!(false);
         }
@@ -6156,6 +6153,9 @@ impl TaskDefinition {
             ConnectionOpenOptions {
                 max_attempts: runner_config.max_connection_attempts(),
                 timeout: runner_config.connection_timeout(),
+                cleanup: Arc::new(ConnectionCleanupBudget::new(
+                    runner_config.cleanup_timeout(),
+                )),
                 ..Default::default()
             },
         )
@@ -6312,7 +6312,9 @@ impl TaskDefinition {
         } = preflight_task_timeout(task.as_ref(), run_options, runner_task_timeout)?;
         connection_options.deadline =
             deadline.map(|deadline| (deadline.started_at + deadline.limit).into_std());
-        connection_options.cleanup = Arc::default();
+        connection_options.cleanup = Arc::new(ConnectionCleanupBudget::new(
+            connection_options.cleanup.limit(),
+        ));
         let started_at = SystemTime::now();
         if let Some(deadline) = deadline {
             trace!(
@@ -11365,6 +11367,56 @@ mod deadline_tests {
         assert_eq!(details["connection_close_observed"], false);
         assert_eq!(details["external_state_known"], false);
         assert!(details["cleanup_elapsed_seconds"].as_f64().unwrap() < 5.0);
+    }
+
+    #[test]
+    fn runner_cleanup_timeout_controls_observation_and_diagnostics() {
+        let mut task = TimedTask::new("configured_cleanup");
+        task.verification = Some(SessionVerificationConfig::new(1, 0));
+        task.start_delay = Duration::from_millis(200);
+        let resolver = TimedResolver {
+            initial_delay: Duration::ZERO,
+            replacement_delay: Duration::ZERO,
+            close_delay: Duration::from_millis(200),
+            replacements: Arc::new(AtomicUsize::new(0)),
+            unavailable_hosts: std::sync::Mutex::new(std::collections::HashSet::new()),
+        };
+        let config = RunnerConfig::builder()
+            .task_timeout(Duration::from_millis(10))
+            .cleanup_timeout(Duration::from_millis(20))
+            .build();
+        let definition = TaskDefinition::new(task);
+        let mut results = TaskResults::new("configured_cleanup");
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(definition.start_with_connection_resolver_and_runner_config(
+                "router1",
+                &Host::builder().build(),
+                &mut results,
+                Some(&resolver),
+                &config,
+                0,
+            ))
+            .unwrap();
+        let details = results
+            .host_result("router1")
+            .unwrap()
+            .failure()
+            .unwrap()
+            .details()
+            .unwrap();
+        assert_eq!(details["cleanup_grace_seconds"], 0.02);
+        let cleanup_elapsed = details["cleanup_elapsed_seconds"]
+            .as_f64()
+            .expect("cleanup elapsed seconds must be reported as a number");
+        assert!(cleanup_elapsed.is_finite());
+        // Cleanup exhausted its budget; scheduling may make the observed wait longer.
+        assert!(cleanup_elapsed >= config.cleanup_timeout().as_secs_f64());
+        assert_eq!(details["connection_close_observed"], false);
+        assert_eq!(details["external_state_known"], false);
+        assert!(resolver.host_unavailable_after_timeout("router1"));
     }
 
     #[test]

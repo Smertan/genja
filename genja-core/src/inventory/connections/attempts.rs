@@ -6,18 +6,39 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// Shared maximum cleanup observation time for one task on one host.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConnectionCleanupBudget {
+    limit: Duration,
     used_nanos: AtomicU64,
 }
 
 impl ConnectionCleanupBudget {
     /// Maximum cumulative observation time, separate from execution deadlines.
-    pub const LIMIT: Duration = Duration::from_secs(5);
+    pub const DEFAULT_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Create a positive, finite observation budget. This does not stop backend work.
+    ///
+    /// # Panics
+    /// Panics for zero or a duration unrepresentable by the runtime clock.
+    pub fn new(limit: Duration) -> Self {
+        assert!(
+            !limit.is_zero() && Instant::now().checked_add(limit).is_some(),
+            "cleanup_timeout must be positive and representable by the runtime clock"
+        );
+        Self {
+            limit,
+            used_nanos: AtomicU64::new(0),
+        }
+    }
+
+    /// Configured total observation limit for this task-host execution.
+    pub fn limit(&self) -> Duration {
+        self.limit
+    }
 
     /// Time remaining for observing local completion and connection closure.
     pub fn remaining(&self) -> Duration {
-        Self::LIMIT.saturating_sub(self.elapsed())
+        self.limit.saturating_sub(self.elapsed())
     }
 
     /// Total time spent observing cleanup for this task-host execution.
@@ -33,6 +54,12 @@ impl ConnectionCleanupBudget {
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 Some(used.saturating_add(nanos))
             });
+    }
+}
+
+impl Default for ConnectionCleanupBudget {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_LIMIT)
     }
 }
 

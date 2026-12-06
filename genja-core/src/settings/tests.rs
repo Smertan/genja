@@ -302,6 +302,48 @@ fn runner_task_timeout_round_trips_in_seconds() {
 }
 
 #[test]
+fn runner_cleanup_timeout_defaults_validates_and_round_trips() {
+    use std::time::Duration;
+    assert_eq!(
+        RunnerConfig::default().cleanup_timeout(),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        serde_json::from_value::<RunnerConfig>(json!({"cleanup_timeout": null}))
+            .unwrap()
+            .cleanup_timeout(),
+        Duration::from_secs(5)
+    );
+    let runner = RunnerConfig::builder()
+        .cleanup_timeout(Duration::from_millis(250))
+        .build();
+    let value = serde_json::to_value(runner).unwrap();
+    assert_eq!(value["cleanup_timeout"], 0.25);
+    assert_eq!(
+        serde_json::from_value::<RunnerConfig>(value)
+            .unwrap()
+            .cleanup_timeout(),
+        Duration::from_millis(250)
+    );
+    assert_eq!(
+        serde_yaml::from_str::<RunnerConfig>("cleanup_timeout: 12.5")
+            .unwrap()
+            .cleanup_timeout(),
+        Duration::from_millis(12500)
+    );
+    for invalid in ["0", "-1", ".nan", ".inf", "1e100", "1e-100"] {
+        assert!(
+            serde_yaml::from_str::<RunnerConfig>(&format!("cleanup_timeout: {invalid}")).is_err()
+        );
+    }
+    for invalid in [Duration::ZERO, Duration::MAX] {
+        assert!(
+            std::panic::catch_unwind(|| RunnerConfig::builder().cleanup_timeout(invalid)).is_err()
+        );
+    }
+}
+
+#[test]
 fn runner_connection_settings_validate_and_round_trip() {
     use std::time::Duration;
     let default = RunnerConfig::default();
