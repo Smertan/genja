@@ -75,8 +75,15 @@ infer classification from message text or include credentials in diagnostics.
 Transient classification alone does not establish safe cleanup or termination.
 Command execution errors and session-verification retry settings are unchanged.
 
-Automatic initial connection retries and per-attempt timeout enforcement are
-not implemented yet. Python connection methods continue returning `None` on
+Managed initial connection setup retries explicit transient failures within
+`max_connection_attempts` and enforces `connection_timeout` when configured.
+Each failed instance is closed before another attempt; timeout cleanup has a
+bounded observation budget. Opening must return only when its local opening
+work is complete, and `close()` must finish the relevant local cleanup. Genja
+does not infer completion of detached backend work from an async signature.
+Backend-specific cancellation and remote state are not guaranteed by this limit.
+
+Python connection methods continue returning `None` on
 success and raising exceptions on failure. Their exceptions currently map to
 unclassified errors; Python enum/exception support will follow in a later phase.
 

@@ -187,7 +187,7 @@ class RunnerConfig:
 
     @property
     def max_connection_attempts(self) -> int:
-        """Positive total initial connection attempt limit; retries are not yet enforced."""
+        """Positive total initial opening attempt limit for managed connections."""
         ...
 
     @property

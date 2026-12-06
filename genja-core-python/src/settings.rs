@@ -442,7 +442,7 @@ impl PyRunnerConfig {
         self.inner.max_task_depth()
     }
 
-    /// Positive total initial connection attempt limit; retries are not yet enforced.
+    /// Positive total initial opening attempt limit for managed connections.
     #[getter]
     pub(crate) fn max_connection_attempts(&self) -> usize {
         self.inner.max_connection_attempts()

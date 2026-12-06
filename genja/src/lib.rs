@@ -221,11 +221,11 @@ impl RuntimeTaskConnectionResolver {
 
 #[async_trait]
 impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
-    /// Resolve a required initial connection with typed backend failures.
     async fn resolve_task_connection(
         &self,
         task: &dyn Task,
         hostname: &str,
+        options: &genja_core::inventory::ConnectionOpenOptions,
     ) -> Result<
         Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
         genja_core::inventory::ConnectionOpenError,
@@ -239,17 +239,18 @@ impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
         else {
             return Ok(None);
         };
-        let connection = self
+        let result = self
             .inventory
             .connections()
-            .open_connection(&key, &params)
-            .await?;
-        connection.map(Some).ok_or_else(|| {
-            ConnectionOpenError::new(
-                ConnectionFailureKind::Permanent,
-                "required connection plugin supplied no instance",
-            )
-        })
+            .open_connection_with_options(&key, &params, options)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.local_termination_confirmed())
+        {
+            self.mark_host_unavailable_after_timeout(hostname);
+        }
+        result
     }
 
     /// Replace the task connection through the inventory connection manager.
@@ -4227,16 +4228,37 @@ mod tests {
             saw_connection: Arc::new(AtomicBool::new(false)),
         };
         let error = resolver
-            .resolve_task_connection(&task, "router1")
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ConnectionFailureKind::Transient);
         assert_eq!(error.message(), "service unavailable");
+        let error = resolver
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions {
+                    max_attempts: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.attempts(), 2);
+        assert!(error.local_termination_confirmed());
         inventory
             .connections()
             .set_connection_factory(Arc::new(|_| None));
         let error = resolver
-            .resolve_task_connection(&task, "router2")
+            .resolve_task_connection(
+                &task,
+                "router2",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ConnectionFailureKind::Permanent);
@@ -4268,12 +4290,20 @@ mod tests {
         let key = ConnectionKey::new("router1", "test");
 
         let first = resolver
-            .resolve_task_connection(&task, "router1")
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
             .await
             .expect("initial connection should resolve")
             .expect("initial connection should exist");
         let cached = resolver
-            .resolve_task_connection(&task, "router1")
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
             .await
             .unwrap()
             .unwrap();

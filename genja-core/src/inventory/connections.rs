@@ -7,6 +7,9 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+mod attempts;
+pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
+
 /// Backend-established eligibility for retrying an initial connection failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionFailureKind {
@@ -26,6 +29,11 @@ pub enum ConnectionFailureKind {
 pub struct ConnectionOpenError {
     kind: ConnectionFailureKind,
     message: String,
+    pub(crate) attempt_timeout: bool,
+    pub(crate) task_deadline_expired: bool,
+    pub(crate) local_termination_confirmed: bool,
+    pub(crate) attempts: usize,
+    pub(crate) cleanup_elapsed: std::time::Duration,
 }
 
 impl ConnectionOpenError {
@@ -34,6 +42,11 @@ impl ConnectionOpenError {
         Self {
             kind,
             message: message.into(),
+            attempt_timeout: false,
+            task_deadline_expired: false,
+            local_termination_confirmed: true,
+            attempts: 0,
+            cleanup_elapsed: std::time::Duration::ZERO,
         }
     }
 
@@ -45,6 +58,26 @@ impl ConnectionOpenError {
     /// Return the original diagnostic supplied by the adapter.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    /// Whether all local opening and cleanup work was observed to finish.
+    pub fn local_termination_confirmed(&self) -> bool {
+        self.local_termination_confirmed
+    }
+
+    /// Whether a per-attempt connection deadline expired.
+    pub fn attempt_timed_out(&self) -> bool {
+        self.attempt_timeout
+    }
+
+    /// Whether the overall task deadline stopped initial connection setup.
+    pub fn task_deadline_expired(&self) -> bool {
+        self.task_deadline_expired
+    }
+
+    /// Number of opening attempts started before this policy failure.
+    pub fn attempts(&self) -> usize {
+        self.attempts
     }
 }
 

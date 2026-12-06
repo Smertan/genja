@@ -173,12 +173,13 @@ timeout diagnostics when no relevant interruption occurred.
 
 ## Initial connection attempt contract for #177
 
-Status: phase-two configuration and typed failure APIs for
-[#177](https://github.com/Smertan/genja/issues/177) are implemented; retries,
-connection timeout enforcement, and result diagnostics are not implemented.
-This section supersedes the historical single-resolution
-description below only when the implementation lands. Current execution still
-calls the initial resolver once. The #174 task deadline and #194 host eligibility
+Status: phase-three managed connection retries and timeout enforcement for
+[#177](https://github.com/Smertan/genja/issues/177) are implemented, together with
+phase-two configuration and typed failures. Complete structured connection
+diagnostics and Python settings/classification exposure remain phases four/five.
+This section supersedes the historical single-resolution description below for
+managed connections. Initial resolution has one required policy-aware method;
+there is no capability switch or legacy fallback. The #174 task deadline and #194 host eligibility
 contracts continue to apply. Connection attempts never retry a failed task
 application and never consult `TaskRetryPolicy`.
 
@@ -280,6 +281,16 @@ do not grant a fresh grace period per attempt. Cleanup time is reported separate
 from attempt execution time, but the overall task clock continues running during
 cleanup. After that deadline, observe cleanup only within the remaining grace
 budget and start no new work. Return immediately when cleanup is confirmed.
+
+Managed opening uses an owned worker thread running on the caller's Tokio handle.
+It retains the lifecycle guard through opening and closure, including synchronous
+backend work. A success is published and explicitly accepted before ownership is
+released. A timeout or dropped caller declines acceptance; the worker observes
+natural opening completion and closes the instance. There is no forced backend
+cancellation. `open()` returning and `close()` finishing establish local completion
+under the backend contract; detached work is outside that evidence. Backend panics
+leave completion unconfirmed and retain the key's lifecycle gate. Runtime host
+guards prevent further work after unconfirmed completion. Other keys can proceed.
 
 For the initial implementation, require confirmed local termination and required
 cleanup before retrying a timed-out attempt. Backend isolation alone is not an

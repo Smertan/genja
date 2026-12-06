@@ -455,7 +455,7 @@ runner:
 | `worker_count` | number or null | `null` | none |
 | `max_task_depth` | number | `10` | none |
 | `max_connection_attempts` | positive integer | `3` | none |
-| `connection_timeout` | positive finite seconds or null (reserved) | `null` | none |
+| `connection_timeout` | positive finite seconds or null | `null` | none |
 | `task_timeout` | positive seconds or null | `null` | none |
 | `task_retry.allow` | boolean | `false` | none |
 | `task_retry.max_attempts` | number | `1` | none |
@@ -480,15 +480,27 @@ an explicit depth argument. Python task execution APIs can omit `max_depth` to
 use this setting.
 
 `max_connection_attempts` must be at least one and represents a total initial
-opening-attempt limit, including the first. Automatic initial connection retries
-are not implemented yet; execution currently makes one resolver call.
+opening-attempt limit, including the first. Managed initial connections retry
+explicit transient failures after confirmed cleanup, using fresh instances.
+Permanent and unclassified failures stop immediately. Live cache reuse consumes
+no opening attempts. Connection retries do not consume task attempts, use task
+retry delays, or rerun failed task application.
 
 `connection_timeout` is accepted in settings files and the Rust `RunnerConfig`
-builder/getter, but is **not yet enforced**. It is reserved for per-attempt
-connection deadlines. Omit it unless preparing configuration for that upcoming
-support. Values must be positive, finite seconds representable by the runtime
+builder/getter and bounds each managed opening attempt. It starts after acquiring
+shared connection access, before factory creation and authentication; lock waits
+and live cache reuse do not consume this timeout. Omission adds no per-attempt
+deadline. Values must be positive, finite seconds representable by the runtime
 clock; fractional values are accepted. Python constructor/getter support will
 follow with the Python API phase. Switching runners preserves this setting.
+
+The overall async task deadline still includes shared-access waits and wins when
+it expires first or ties. Connection timeouts also apply to blocking task bodies.
+After interruption, Genja observes opening completion and closure within one
+cumulative five-second cleanup budget per task-host, shared with later task
+cleanup. Unconfirmed completion stops retries and keeps the host unavailable.
+Session-verification replacement retains its
+own attempt settings and waits; `connection_timeout` does not apply to it.
 
 `task_timeout` sets the runner default for one task on one host. A task's
 declared timeout takes precedence, followed by the invocation value and then

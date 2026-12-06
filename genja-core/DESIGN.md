@@ -57,12 +57,12 @@ tests. New async lifecycle methods should acquire `lock_connection_lifecycle`
 first and use the private `get_or_create_unlocked` helper while the lifecycle
 guard is held.
 
-## Planned Initial Connection Attempt Safety (#177)
+## Initial Connection Attempt Safety (#177)
 
-Status: phase-one design, not implemented. The runtime-wide settings, counting,
+Status: phase-three managed opening is implemented. The runtime-wide settings, counting,
 deadline, and result contract lives in
 [Initial connection attempt contract](../docs/design/execution-policy-baseline.md#initial-connection-attempt-contract-for-177).
-These additional invariants govern the future manager implementation:
+These additional invariants govern `open_connection_with_options`:
 
 - An attempt owns a specific connection instance, not merely a cache key.
   Track ownership from factory creation through opening and cleanup, including
@@ -91,3 +91,17 @@ Session-verification replacement continues to use its existing independent
 attempt settings. Any shared manager refactoring must preserve its fresh-instance
 semantics and lifecycle serialization without applying initial-connection limits
 or per-attempt timeouts to that flow.
+
+Opening workers own the lifecycle guard and their specific instance until the
+caller accepts success or opening and closure finish. Unpublished/failed instances
+are never reusable from the cache. Workers never evict by key, so late completion
+cannot remove a newer instance. Dropping the caller disconnects acceptance and
+causes eventual closure while the lifecycle gate remains held. A backend panic
+retains the gate permanently because cleanup cannot be established. The caller's
+observation remains bounded and the runtime marks that host unavailable.
+
+The worker uses the caller's Tokio handle so connection resources remain associated
+with the invocation runtime. `open()` returning and `close()` completing are the
+backend's local completion boundaries; this does not confirm detached work or
+remote state. Runtime shutdown does not join owned worker threads. Cleanup
+observation shares a cumulative five-second budget with the rest of that task-host.

@@ -14,8 +14,8 @@ use std::time::Duration;
 /// `max_task_depth`, and `max_connection_attempts` control built-in runner
 /// behavior. `task_retry` carries runner-level task retry defaults and `options`
 /// carries plugin-specific JSON for custom runners. `task_timeout` is an optional
-/// per-task, per-host limit in seconds. `connection_timeout` reserves a
-/// per-connection-attempt limit; enforcement is not implemented yet.
+/// per-task, per-host limit in seconds. `connection_timeout` bounds each initial
+/// opening attempt on managed connection paths, excluding shared access waits.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -82,14 +82,14 @@ impl RunnerConfig {
 
     /// Return the total initial connection attempt limit, including the first.
     ///
-    /// Initial connection retries are not implemented yet.
+    /// Managed connections retry transient failures after confirmed cleanup.
     pub fn max_connection_attempts(&self) -> usize {
         self.max_connection_attempts
     }
 
     /// Return the configured per-connection-attempt timeout.
     ///
-    /// This setting is validated and stored, but not yet enforced by execution.
+    /// Managed opening excludes shared access waits and live cache reuse.
     pub fn connection_timeout(&self) -> Option<Duration> {
         self.connection_timeout.map(Duration::from_secs_f64)
     }
@@ -162,7 +162,7 @@ impl RunnerConfigBuilder {
     /// Set the total initial connection attempt limit, including the first.
     ///
     /// # Panics
-    /// Panics when the limit is zero. Retries are not implemented yet.
+    /// Panics when the limit is zero.
     pub fn max_connection_attempts(mut self, max_connection_attempts: usize) -> Self {
         assert!(
             max_connection_attempts > 0,
@@ -172,7 +172,7 @@ impl RunnerConfigBuilder {
         self
     }
 
-    /// Set a per-connection-attempt timeout, reserved for future enforcement.
+    /// Set a timeout for each managed initial connection opening attempt.
     ///
     /// # Panics
     /// Panics for zero or a duration that cannot be represented by the runtime clock.

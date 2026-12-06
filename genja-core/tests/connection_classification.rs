@@ -26,6 +26,7 @@ impl genja_core::task::TaskConnectionResolver for LegacyResolver {
         &self,
         _: &dyn genja_core::task::Task,
         _: &str,
+        _options: &genja_core::inventory::ConnectionOpenOptions,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, genja_core::inventory::ConnectionOpenError>
     {
         Err(ConnectionOpenError::from("temporary timeout"))
@@ -39,7 +40,11 @@ fn string_conversion_in_resolver_does_not_guess_retry_eligibility() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(LegacyResolver.resolve_task_connection(&LegacyTask, "host"))
+        .block_on(LegacyResolver.resolve_task_connection(
+            &LegacyTask,
+            "host",
+            &genja_core::inventory::ConnectionOpenOptions::default(),
+        ))
         .unwrap_err();
     assert_eq!(error.kind(), ConnectionFailureKind::Unclassified);
     assert_eq!(error.message(), "temporary timeout");

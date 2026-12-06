@@ -41,7 +41,8 @@ Runner settings:
 - `options`: plugin-specific JSON object. Defaults to `{}`.
 - `worker_count`: optional concurrency limit for runners that support it.
 - `max_task_depth`: maximum nested task depth. Defaults to `10`.
-- `max_connection_attempts`: positive total initial connection attempt limit, including the first. Defaults to `3`; automatic retries are not yet implemented.
+- `max_connection_attempts`: positive total initial opening attempt limit, including the first. Defaults to `3`.
+- `connection_timeout`: optional positive seconds per managed initial opening attempt. Defaults to `null`; fractional values are accepted through Rust and file settings.
 - `task_timeout`: optional task timeout in positive seconds for each host; fractional values such as `0.5` are accepted. Defaults to `null`.
 - `task_retry.allow`: whether task retries are allowed by default. Defaults to `false`.
 - `task_retry.max_attempts`: total number of task attempts allowed by default. Defaults to `1`.
@@ -50,9 +51,21 @@ Runner settings:
 - `task_retry.factor` and `task_retry.max_delay_ms`: optional exponential multiplier and per-wait cap; when omitted with exponential retry, they default to `2` and `86400000` ms.
 
 `max_connection_attempts` must be positive and represents a total initial
-opening-attempt limit. Automatic initial connection retries are not implemented
-yet. The optional Rust/file setting `connection_timeout` is validated and stored
-but not yet enforced. Existing backend-specific timeouts remain independent.
+opening-attempt limit. Managed connections retry transient failures only after
+confirmed cleanup, with no task retry delay. Permanent and unclassified failures
+stop immediately. Cache reuse consumes no opening attempt. `connection_timeout`
+starts after shared connection access is acquired and opening is necessary;
+the overall async task deadline still includes those lock waits. The earlier
+deadline governs, with the task deadline winning a tie.
+
+A timed-out opening retains exclusive ownership until it returns and closure
+finishes. Genja observes cleanup for up to five seconds cumulatively per
+task-host; that budget is shared with later task cleanup. Unconfirmed cleanup
+prevents another attempt and further work on the host. Connection timeout bounds
+the success wait, followed by bounded cleanup observation; it does not forcibly
+cancel backend or remote work. It applies independently of task body mode.
+Session-verification
+replacement retains its independent attempt settings and waits.
 
 For `task_timeout`, a value declared by the task takes precedence over an
 explicit `TaskRunOptions` invocation value, which overrides
