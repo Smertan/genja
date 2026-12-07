@@ -94,6 +94,13 @@ Python connection methods continue returning `None` on
 success and raising exceptions on failure. Their exceptions currently map to
 unclassified errors; Python enum/exception support will follow in a later phase.
 
+Initial setup diagnostics appear under each host's `execution_metadata.connection`,
+including successful opening and live cache reuse. Cache reuse counts as zero
+opening attempts; recovered setup retains its last failure. Task execution
+attempts and session-verification replacements have independent counts. Optional
+timeout and cleanup sections distinguish observation from guaranteed termination.
+See [Result Formats](tasks.md#result-formats) for the schema and omission rules.
+
 ## Inventory Connection Options
 
 Hosts, groups, and defaults may define `connection_options`. Genja merges these

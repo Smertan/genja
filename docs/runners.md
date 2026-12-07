@@ -68,6 +68,11 @@ cancel backend or remote work. It applies independently of task body mode.
 Session-verification
 replacement retains its independent attempt settings and waits.
 
+Host results retain initial connection summaries under
+`execution_metadata.connection` after both success and failure. Reusing a live
+cached connection records zero opening attempts; task retry counters are at
+the top level. See [Result Formats](tasks.md#result-formats) for structured fields.
+
 For `task_timeout`, a value declared by the task takes precedence over an
 explicit `TaskRunOptions` invocation value, which overrides
 `runner.task_timeout`. Each subtask resolves its own value and does not inherit

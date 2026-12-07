@@ -113,17 +113,36 @@ fn transient_retry_uses_fresh_instance_and_cached_success_does_not_open_again() 
     run(async {
         let state = Arc::new(State::default());
         let manager = manager(&state, 1, ConnectionFailureKind::Transient, false);
+        let options = ConnectionOpenOptions::default();
         let first = manager
-            .open_connection_with_options(&key(), &params(), &ConnectionOpenOptions::default())
+            .open_connection_with_options(&key(), &params(), &options)
             .await
             .unwrap()
             .unwrap();
+        let recovered = options.execution_metadata().unwrap();
+        assert_eq!(recovered.attempts, 2);
+        assert!(recovered.recovered);
+        assert!(!recovered.retry_exhausted);
+        assert_eq!(
+            recovered.last_failure.unwrap().kind,
+            ConnectionFailureKind::Transient
+        );
+        assert!(recovered.cleanup.unwrap().connection_close_observed);
         let second = manager
-            .open_connection_with_options(&key(), &params(), &ConnectionOpenOptions::default())
+            .open_connection_with_options(&key(), &params(), &options)
             .await
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+        let cached = options.execution_metadata().unwrap();
+        assert_eq!(cached.attempts, 0);
+        assert!(cached.cache_reused);
+        assert!(!cached.recovered);
+        assert!(cached.last_failure.is_none());
+        assert!(cached.cleanup.is_none());
+        let cached_json = serde_json::to_value(&cached).unwrap();
+        assert!(cached_json.get("recovered").is_none());
+        assert!(cached_json.get("retry_exhausted").is_none());
         assert_eq!(state.opens.load(Ordering::SeqCst), 2);
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -202,6 +221,14 @@ fn unconfirmed_timeout_returns_without_starting_another_attempt() {
             .unwrap_err();
         assert!(error.attempt_timed_out());
         assert!(!error.local_termination_confirmed());
+        let metadata = options.execution_metadata().unwrap();
+        assert_eq!(
+            metadata.stop_reason,
+            Some(genja_core::inventory::ConnectionStopReason::CleanupUnconfirmed)
+        );
+        assert!(!metadata.retry_exhausted);
+        assert_eq!(metadata.timeout.unwrap().attempt_timeouts, 1);
+        assert!(!metadata.cleanup.unwrap().connection_close_observed);
         assert_eq!(state.opens.load(Ordering::SeqCst), 1);
         assert!(manager.get(&key()).is_none());
         state.release.notify_one();
@@ -357,6 +384,48 @@ fn connection_retries_do_not_consume_task_attempts() {
                 result.execution_metadata().attempts(),
                 expected_task_attempts
             );
+            let connection = result.execution_metadata().connection().unwrap();
+            assert_eq!(connection.attempts, 2);
+            assert_eq!(connection.max_attempts, 2);
+            assert_eq!(connection.recovered, failures == 1);
+            assert_eq!(connection.retry_exhausted, failures == 10);
+            let connection_json = serde_json::to_value(connection).unwrap();
+            assert_eq!(
+                connection_json.get("recovered"),
+                if failures == 1 {
+                    Some(&serde_json::Value::Bool(true))
+                } else {
+                    None
+                }
+            );
+            assert_eq!(
+                connection_json.get("retry_exhausted"),
+                if failures == 10 {
+                    Some(&serde_json::Value::Bool(true))
+                } else {
+                    None
+                }
+            );
+            assert_eq!(
+                connection.stop_reason,
+                if failures == 10 {
+                    Some(genja_core::inventory::ConnectionStopReason::AttemptsExhausted)
+                } else {
+                    None
+                }
+            );
+            let raw: serde_json::Value =
+                serde_json::from_str(&results.to_raw_json_string().unwrap()).unwrap();
+            let human: serde_json::Value =
+                serde_json::from_str(&results.to_json_string().unwrap()).unwrap();
+            assert_eq!(
+                raw["hosts"]["host"]["execution_metadata"]["connection"],
+                human["hosts"]["host"]["execution_metadata"]["connection"]
+            );
+            assert_eq!(
+                raw["hosts"]["host"]["execution_metadata"]["connection"]["last_failure"]["kind"],
+                "transient"
+            );
         }
     });
 }
@@ -503,5 +572,34 @@ fn configured_cleanup_budget_is_cumulative_and_does_not_confirm_stalled_opening(
             .await
             .unwrap();
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn no_connection_metadata_is_omitted_and_missing_instance_does_not_claim_close() {
+    use genja_core::task::{HostTaskResult, TaskSuccess};
+    let plain = HostTaskResult::passed(TaskSuccess::new());
+    assert!(plain.execution_metadata().connection().is_none());
+    assert!(
+        serde_json::to_value(plain).unwrap()["execution_metadata"]
+            .get("connection")
+            .is_none()
+    );
+    run(async {
+        let manager = ConnectionManager::with_connection_factory(Arc::new(|_| None));
+        let options = ConnectionOpenOptions::default();
+        manager
+            .open_connection_with_options(&key(), &params(), &options)
+            .await
+            .unwrap_err();
+        let metadata = options.execution_metadata().unwrap();
+        assert_eq!(metadata.attempts, 1);
+        assert_eq!(
+            metadata.stop_reason,
+            Some(genja_core::inventory::ConnectionStopReason::PermanentFailure)
+        );
+        let cleanup = metadata.cleanup.unwrap();
+        assert!(cleanup.local_termination_confirmed);
+        assert!(!cleanup.connection_close_observed);
     });
 }

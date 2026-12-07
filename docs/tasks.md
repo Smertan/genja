@@ -1523,6 +1523,75 @@ Full results have two useful output shapes:
 - normalized output: default, stable field names for reports and scripts
 - raw output: internal enum-shaped data for debugging and bridge/plugin code
 
+Per-host `execution_metadata` contains task timing, `attempts`, `retried`,
+`retry_exhausted`, and `dry_run` at the top level. Additional execution domains
+are nested: `connection` for initial setup and `session_verification` for
+post-change replacement sessions. Task-authored output uses the result's `metadata` field.
+
+For example, successful setup after one transient failure records:
+
+```json
+{
+  "execution_metadata": {
+    "attempts": 1,
+    "retried": false,
+    "retry_exhausted": false,
+    "dry_run": false,
+    "connection": {
+      "attempts": 2,
+      "max_attempts": 3,
+      "cache_reused": false,
+      "outcome": "opened",
+      "recovered": true,
+      "last_failure": {
+        "kind": "transient",
+        "message": "Connection service temporarily unavailable"
+      },
+      "cleanup": {
+        "grace_seconds": 5.0,
+        "elapsed_seconds": 0.001,
+        "local_termination_confirmed": true,
+        "connection_close_observed": true,
+        "external_state_known": false
+      }
+    }
+  }
+}
+```
+
+This is a metadata excerpt; timing and other host result fields are omitted.
+`connection` is absent when initial setup was not observed, including tasks
+without a connection requirement and validation failures before setup. A task
+reusing a live cached connection has zero connection `attempts`,
+`cache_reused: true`, and `outcome: "cache_reused"`. A later task failure does not change the
+connection outcome. Successful connection recovery does not itself produce a
+task warning or increment task attempt counters.
+
+The connection section uses the same schema in raw/human Rust JSON and Python
+`to_dict()`/`to_json()` output:
+
+| Field | Meaning |
+| --- | --- |
+| `attempts`, `max_attempts` | Opening attempts started and their total configured limit. Lock waits and cache reuse consume no attempts. |
+| `outcome` | `opened`, `cache_reused`, or `failed`. |
+| `recovered` | Setup succeeded after an earlier failure. Included only when true; absence means false. |
+| `retry_exhausted` | An eligible failure reached the limit. Included only when true; absence means false, including permanent failure, task deadline, or unconfirmed cleanup. |
+| `timeout_seconds` | Configured per-attempt limit, omitted when unset. |
+| `stop_reason` | On failure: `attempts_exhausted`, `permanent_failure`, `unclassified_failure`, `task_deadline`, or `cleanup_unconfirmed`. |
+| `last_failure` | Last backend classification (`transient`, `permanent`, `unclassified`) and diagnostic, retained after recovery. |
+| `timeout` | When observed: `attempt_timeouts` and `task_deadline_expired`. A per-attempt timeout can exhaust retries; the overall task deadline prevents another attempt. |
+| `cleanup` | When needed: observation budget and elapsed seconds, local completion and last instance close observations. This covers initial setup only; the budget is shared with later task cleanup. |
+
+Optional fields are omitted when inapplicable. Connection `recovered` and
+`retry_exhausted` are serialized only when true; Rust callers always receive
+booleans. Top-level task `retried` and `retry_exhausted` fields are serialized as
+booleans, including false values. The connection summary records the last failure
+without a per-attempt history. Consumers can select `execution_metadata.connection` or individual
+nested fields when processing results, without parsing diagnostic text.
+Timeout and connection failure diagnostics are in `outcome.Failed.details`.
+`connection.cleanup` describes initial setup observations; task execution cleanup
+is reported in the failure details.
+
 === ":fontawesome-brands-rust: Rust"
 
     ```rust

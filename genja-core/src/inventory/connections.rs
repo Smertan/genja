@@ -9,9 +9,12 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod attempts;
 pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
+mod metadata;
+pub use metadata::*;
 
 /// Backend-established eligibility for retrying an initial connection failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectionFailureKind {
     /// A temporary failure; retry still requires safe cleanup and remaining budget.
     Transient,

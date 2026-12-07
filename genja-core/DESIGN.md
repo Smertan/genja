@@ -108,3 +108,11 @@ observation shares the runner-configured `cleanup_timeout` budget with the rest
 of that task-host (five seconds by default). Each task/subtask gets a fresh
 budget with the selected limit. This changes observation time only; it does not
 guarantee clean termination or release unsafe ownership on expiry.
+
+Initial opening options contain a shared summary slot, fresh for each task-host.
+The manager updates it on attempt start, cache reuse, recovery, and final failure.
+Result recording snapshots it into `execution_metadata.connection`; subsequent
+task execution and replacement sessions do not increment these counters. Workers
+acknowledge whether close returned, so factory failure without an instance cannot
+be mistaken for successful connection closure. Summary updates never call backend
+code while holding the summary mutex.

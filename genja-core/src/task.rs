@@ -20,6 +20,9 @@
 //!   of execution results for tasks and their sub-tasks across all hosts.
 //! - **Rich Metadata**: Tasks can attach detailed metadata including per-host execution
 //!   timing, retry state, warnings, messages, diffs, and custom data to their results.
+//!   Optional `execution_metadata.connection` summaries retain initial connection
+//!   attempts, cache reuse, recovery, and cleanup observations after success or failure.
+//!   Existing top-level attempt fields count task execution only.
 //! - **Retry Policies**: [`TaskRetryPolicy`] receives a read-only
 //!   [`TaskRetryContext`] and returns a [`TaskRetryDecision`]. Built-in
 //!   [`NoRetry`], [`FixedRetry`], and [`ExponentialRetry`] implementations
@@ -1294,6 +1297,8 @@ enum HostTaskOutcomeHumanJson<'a> {
 
 #[derive(Serialize)]
 struct HostExecutionMetadataHumanJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<crate::inventory::ConnectionExecutionMetadata>,
     started_at: Option<String>,
     finished_at: Option<String>,
     duration: Option<String>,
@@ -1432,6 +1437,7 @@ impl<'a> From<&'a HostTaskOutcome> for HostTaskOutcomeHumanJson<'a> {
 impl From<&HostExecutionMetadata> for HostExecutionMetadataHumanJson {
     fn from(metadata: &HostExecutionMetadata) -> Self {
         Self {
+            connection: metadata.connection().cloned(),
             started_at: metadata.started_at_display(),
             finished_at: metadata.finished_at_display(),
             duration: metadata.duration_display(),
@@ -1934,6 +1940,7 @@ impl TaskResults {
 /// - [`HostTaskOutcome`] stores whether the task passed, failed, or was skipped, along with
 ///   the corresponding payload.
 /// - [`HostExecutionMetadata`] stores execution timing and retry attempt data for that host.
+///   Its optional connection section records initial setup independently of task retries.
 ///
 /// This keeps success and failure payloads focused on task semantics, while the surrounding
 /// host result carries cross-cutting execution metadata.
@@ -1978,8 +1985,14 @@ pub enum HostTaskOutcome {
     Skipped(TaskSkip),
 }
 
+/// Timing and task retry metadata, with optional independent connection diagnostics.
+///
+/// The `connection` section is omitted from JSON when setup was not observed;
+/// task attempt fields stay at the top level and session replacements remain separate.
 #[derive(Debug, Clone, Serialize)]
 pub struct HostExecutionMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<crate::inventory::ConnectionExecutionMetadata>,
     started_at: Option<SystemTime>,
     finished_at: Option<SystemTime>,
     duration_ns: Option<u128>,
@@ -1994,6 +2007,7 @@ pub struct HostExecutionMetadata {
 impl Default for HostExecutionMetadata {
     fn default() -> Self {
         Self {
+            connection: None,
             started_at: None,
             finished_at: None,
             duration_ns: None,
@@ -2008,6 +2022,20 @@ impl Default for HostExecutionMetadata {
 }
 
 impl HostExecutionMetadata {
+    /// Initial connection summary, independent of task attempts and replacement sessions.
+    pub fn connection(&self) -> Option<&crate::inventory::ConnectionExecutionMetadata> {
+        self.connection.as_ref()
+    }
+
+    /// Attach initial connection diagnostics without altering task retry metadata.
+    pub fn with_connection(
+        mut self,
+        connection: crate::inventory::ConnectionExecutionMetadata,
+    ) -> Self {
+        self.connection = Some(connection);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -3909,6 +3937,7 @@ enum HostResultCompletion {
 /// Shared host, timing, and processor inputs used when recording a result.
 #[derive(Clone, Copy)]
 struct HostResultRecording<'a> {
+    connection_options: &'a ConnectionOpenOptions,
     cleanup_budget: &'a ConnectionCleanupBudget,
     hostname: &'a str,
     started_at: SystemTime,
@@ -3942,6 +3971,7 @@ fn record_host_result(
     completion: HostResultCompletion,
 ) -> Result<(), crate::GenjaError> {
     let HostResultRecording {
+        connection_options,
         cleanup_budget: _,
         hostname,
         started_at,
@@ -3977,6 +4007,9 @@ fn record_host_result(
     }
 
     let status = host_result.status();
+    if let Some(connection) = connection_options.execution_metadata() {
+        host_result.execution_metadata.connection = Some(connection);
+    }
     let (attempts, retry_exhausted) = match completion {
         HostResultCompletion::BeforeAttempts => (1, false),
         HostResultCompletion::DeadlineBeforeAttempts
@@ -4999,7 +5032,10 @@ async fn resolve_initial_connection(
             .await
         {
             Ok(connection) => connection,
-            Err(error) => return finish_connection_failure(error, deadline),
+            Err(error) => {
+                options.record_failure(&error);
+                return finish_connection_failure(error, deadline);
+            }
         }
     } else {
         None
@@ -6315,6 +6351,7 @@ impl TaskDefinition {
         connection_options.cleanup = Arc::new(ConnectionCleanupBudget::new(
             connection_options.cleanup.limit(),
         ));
+        connection_options.metadata = Arc::default();
         let started_at = SystemTime::now();
         if let Some(deadline) = deadline {
             trace!(
@@ -6352,6 +6389,7 @@ impl TaskDefinition {
             TaskProcessorContext::new(task.name(), parent_task_name, depth, Some(hostname));
         let processors = Self::resolve_processors(processor_resolver, &processor_names)?;
         let recording = HostResultRecording {
+            connection_options: &connection_options,
             cleanup_budget: &connection_options.cleanup,
             hostname,
             started_at,

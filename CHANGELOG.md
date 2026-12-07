@@ -11,6 +11,7 @@ Changed packages:
 
 ### Added
 
+- Host execution metadata now includes an optional structured `connection` summary for initial setup, preserving opening attempts, cache reuse, recovery, final failures, deadline events, and cleanup observations after success or failure. Task retry counters remain at the top level, and session-verification replacements stay separate. Raw/human Rust JSON and Python results share the schema; inapplicable optional fields are omitted. Refs: #177
 - Added `runner.cleanup_timeout` in Rust, Python, and file settings for cumulative cleanup observation per task-host, defaulting to five seconds. Tune cautiously for backend latency: longer waits can accommodate slow cleanup, while shorter waits may leave completion unconfirmed and the host unavailable. This does not guarantee clean connection termination or stopped remote work. Refs: #177
 - Managed initial connections now retry explicit transient failures within the total `max_connection_attempts` limit and enforce optional `connection_timeout` per opening attempt. Shared-access waits and cache reuse consume no per-attempt budget; async task deadlines still cover the whole setup. Failed instances are closed before retry, and unconfirmed cleanup blocks further host work. Cleanup shares one configurable observation budget per task-host, defaulting to five seconds. Session-verification replacement retains its independent settings. Refs: #177
 - **Breaking:** Rust connection opening now returns `ConnectionOpenError` through `Connection::open`, `PluginConnection::open`, `ConnectionManager::open_connection`, and `TaskConnectionResolver::resolve_task_connection`. Update implementations and error handling to use `ConnectionOpenError::from(message)` for unclassified failures or `ConnectionOpenError::new(kind, message)` for explicit classification; rebuild dynamic plugins. A required connection that supplies no instance now fails setup. Refs: #177
@@ -32,6 +33,7 @@ Changed packages:
 
 ### Changed
 
+- **Breaking:** `ConnectionOpenOptions` now includes a `metadata` summary slot. Use `..Default::default()` when constructing options or supply a fresh slot per task-host. Strict result-schema consumers should accept optional `execution_metadata.connection`. Refs: #177
 - **Breaking:** `ConnectionCleanupBudget::LIMIT` is now `DEFAULT_LIMIT`; use `budget.limit()` to read the configured observation limit instead of assuming five seconds. Refs: #177
 - **Breaking:** `TaskConnectionResolver::resolve_task_connection` now requires `ConnectionOpenOptions`; update implementations to accept these options and delegate managed opening to `ConnectionManager::open_connection_with_options()`. The legacy resolver fallback and policy capability switch have been removed. Refs: #177
 - Initial connection failures now report zero task attempts; connection attempts remain independent of task retries and their delays. Refs: #177

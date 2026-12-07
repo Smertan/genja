@@ -69,6 +69,8 @@ impl Default for ConnectionCleanupBudget {
 /// after exclusive shared access is acquired and opening is necessary.
 #[derive(Clone, Debug)]
 pub struct ConnectionOpenOptions {
+    /// Shared initial setup summary. Allocate a fresh slot for each task-host.
+    pub metadata: Arc<std::sync::Mutex<Option<ConnectionExecutionMetadata>>>,
     /// Positive total opening attempt limit, including the first.
     pub max_attempts: usize,
     /// Optional maximum duration of each opening attempt.
@@ -86,6 +88,69 @@ impl Default for ConnectionOpenOptions {
             timeout: None,
             deadline: None,
             cleanup: Arc::default(),
+            metadata: Arc::default(),
+        }
+    }
+}
+
+impl ConnectionOpenOptions {
+    /// Read the current initial connection summary, if setup was attempted.
+    pub fn execution_metadata(&self) -> Option<ConnectionExecutionMetadata> {
+        self.metadata
+            .lock()
+            .expect("connection metadata lock poisoned")
+            .clone()
+    }
+
+    /// Record a final setup failure, including errors before the manager is called.
+    pub fn record_failure(&self, error: &ConnectionOpenError) {
+        let mut slot = self
+            .metadata
+            .lock()
+            .expect("connection metadata lock poisoned");
+        let metadata = slot.get_or_insert_with(|| self.initial_metadata());
+        metadata.outcome = ConnectionOutcome::Failed;
+        metadata.recovered = false;
+        metadata.last_failure = Some(ConnectionFailureMetadata {
+            kind: error.kind(),
+            message: error.message().to_owned(),
+        });
+        metadata.retry_exhausted = error.local_termination_confirmed
+            && !error.task_deadline_expired
+            && error.kind() == ConnectionFailureKind::Transient
+            && metadata.attempts >= self.max_attempts;
+        metadata.stop_reason = Some(if !error.local_termination_confirmed {
+            ConnectionStopReason::CleanupUnconfirmed
+        } else if error.task_deadline_expired {
+            ConnectionStopReason::TaskDeadline
+        } else if metadata.retry_exhausted {
+            ConnectionStopReason::AttemptsExhausted
+        } else if error.kind() == ConnectionFailureKind::Permanent {
+            ConnectionStopReason::PermanentFailure
+        } else {
+            ConnectionStopReason::UnclassifiedFailure
+        });
+        if error.task_deadline_expired {
+            metadata
+                .timeout
+                .get_or_insert_with(Default::default)
+                .task_deadline_expired = true;
+        }
+    }
+
+    fn initial_metadata(&self) -> ConnectionExecutionMetadata {
+        ConnectionExecutionMetadata {
+            attempts: 0,
+            max_attempts: self.max_attempts,
+            cache_reused: false,
+            outcome: ConnectionOutcome::Failed,
+            recovered: false,
+            retry_exhausted: false,
+            timeout_seconds: self.timeout.map(|value| value.as_secs_f64()),
+            stop_reason: None,
+            last_failure: None,
+            timeout: None,
+            cleanup: None,
         }
     }
 }
@@ -124,7 +189,7 @@ type Opened = Result<Arc<Mutex<dyn Connection>>, ConnectionOpenError>;
 struct OpeningWorker {
     opened: oneshot::Receiver<Opened>,
     accept: std::sync::mpsc::Sender<()>,
-    finished: oneshot::Receiver<()>,
+    finished: oneshot::Receiver<bool>,
 }
 
 fn spawn_opening(
@@ -168,7 +233,7 @@ fn spawn_opening(
                         ConnectionFailureKind::Permanent,
                         "required connection plugin supplied no instance",
                     )));
-                    let _ = finished_tx.send(());
+                    let _ = finished_tx.send(false);
                     return;
                 };
                 let mut guard = connection.blocking_lock();
@@ -181,7 +246,8 @@ fn spawn_opening(
                 }
                 let successful = result.is_ok();
                 let sent = opened_tx.send(result.map(|()| connection.clone())).is_ok();
-                if !(successful && sent && accepted.recv().is_ok()) {
+                let close_required = !(successful && sent && accepted.recv().is_ok());
+                if close_required {
                     guard.close();
                     counters
                         .entry(key.plugin_name.clone())
@@ -189,7 +255,7 @@ fn spawn_opening(
                         .close_calls += 1;
                 }
                 drop(guard);
-                let _ = finished_tx.send(());
+                let _ = finished_tx.send(close_required);
             }));
             if completed.is_err() {
                 // A panicking backend cannot confirm cleanup. Keep this key fenced
@@ -220,6 +286,29 @@ impl ConnectionManager {
         params: &ResolvedConnectionParams,
         options: &ConnectionOpenOptions,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
+        *options
+            .metadata
+            .lock()
+            .expect("connection metadata lock poisoned") = Some(options.initial_metadata());
+        let mut result = self.open_initial_connection(key, params, options).await;
+        if let Err(error) = &mut result {
+            error.attempts = options
+                .execution_metadata()
+                .map_or(0, |metadata| metadata.attempts);
+            error.cleanup_elapsed = options.cleanup.elapsed();
+        }
+        if let Err(error) = &result {
+            options.record_failure(error);
+        }
+        result
+    }
+
+    async fn open_initial_connection(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        options: &ConnectionOpenOptions,
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
         if options.max_attempts == 0
             || options
                 .timeout
@@ -240,6 +329,14 @@ impl ConnectionManager {
                 Some(connection) => {
                     let guard = until(options.deadline, connection.lock_owned()).await?;
                     if guard.is_alive() {
+                        let mut slot = options
+                            .metadata
+                            .lock()
+                            .expect("connection metadata lock poisoned");
+                        let metadata = slot.as_mut().expect("initialized connection metadata");
+                        metadata.cache_reused = true;
+                        metadata.outcome = ConnectionOutcome::CacheReused;
+                        metadata.recovered = metadata.last_failure.is_some();
                         return Ok(Some(tokio::sync::OwnedMutexGuard::mutex(&guard).clone()));
                     }
                     Some(guard)
@@ -256,6 +353,13 @@ impl ConnectionManager {
                 self.connections_map.remove(key);
             }
             let attempt_cutoff = options.timeout.and_then(|limit| started.checked_add(limit));
+            options
+                .metadata
+                .lock()
+                .expect("connection metadata lock poisoned")
+                .as_mut()
+                .expect("initialized connection metadata")
+                .attempts += 1;
             let cutoff = match (options.deadline, attempt_cutoff) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -287,6 +391,13 @@ impl ConnectionManager {
                         error.local_termination_confirmed = false;
                         return Err(error);
                     }
+                    let mut slot = options
+                        .metadata
+                        .lock()
+                        .expect("connection metadata lock poisoned");
+                    let metadata = slot.as_mut().expect("initialized connection metadata");
+                    metadata.outcome = ConnectionOutcome::Opened;
+                    metadata.recovered = metadata.last_failure.is_some();
                     return Ok(Some(connection));
                 }
                 Ok(Ok(Err(error))) => error,
@@ -309,10 +420,10 @@ impl ConnectionManager {
             };
             drop(accept);
             let cleanup_started = Instant::now();
-            error.local_termination_confirmed =
-                tokio::time::timeout(options.cleanup.remaining(), finished)
-                    .await
-                    .is_ok_and(|result| result.is_ok());
+            let cleanup_observation =
+                tokio::time::timeout(options.cleanup.remaining(), finished).await;
+            let close_observed = matches!(cleanup_observation, Ok(Ok(true)));
+            error.local_termination_confirmed = matches!(cleanup_observation, Ok(Ok(_)));
             options.cleanup.record(cleanup_started.elapsed());
             error.cleanup_elapsed = options.cleanup.elapsed();
             error.attempts = attempt;
@@ -321,6 +432,36 @@ impl ConnectionManager {
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 error.task_deadline_expired = true;
+            }
+            {
+                let mut slot = options
+                    .metadata
+                    .lock()
+                    .expect("connection metadata lock poisoned");
+                let metadata = slot.as_mut().expect("initialized connection metadata");
+                metadata.last_failure = Some(ConnectionFailureMetadata {
+                    kind: error.kind(),
+                    message: error.message().to_owned(),
+                });
+                if error.attempt_timeout {
+                    metadata
+                        .timeout
+                        .get_or_insert_with(Default::default)
+                        .attempt_timeouts += 1;
+                }
+                if error.task_deadline_expired {
+                    metadata
+                        .timeout
+                        .get_or_insert_with(Default::default)
+                        .task_deadline_expired = true;
+                }
+                metadata.cleanup = Some(ConnectionCleanupMetadata {
+                    grace_seconds: options.cleanup.limit().as_secs_f64(),
+                    elapsed_seconds: options.cleanup.elapsed().as_secs_f64(),
+                    local_termination_confirmed: error.local_termination_confirmed,
+                    connection_close_observed: close_observed,
+                    external_state_known: false,
+                });
             }
             if !error.local_termination_confirmed
                 || error.task_deadline_expired

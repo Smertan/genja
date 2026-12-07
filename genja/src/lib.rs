@@ -4015,6 +4015,17 @@ mod tests {
                 assert!(metadata.requested());
                 assert_eq!(metadata.attempts(), 1);
                 assert!(metadata.new_session_established());
+                let connection = host_result
+                    .execution_metadata()
+                    .connection()
+                    .expect("initial connection summary");
+                assert_eq!(connection.attempts, 1);
+                assert_eq!(
+                    connection.outcome,
+                    genja_core::inventory::ConnectionOutcome::Opened
+                );
+                assert!(!connection.recovered);
+                assert!(connection.cleanup.is_none());
             }
         }
     }

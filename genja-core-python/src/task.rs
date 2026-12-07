@@ -1595,6 +1595,8 @@ impl PyTaskResults {
 
     /// Return task results as a dictionary. Deadline diagnostics, when present,
     /// remain in the failed host's `details` object in both output modes.
+    /// Initial connection summaries appear under `execution_metadata.connection`
+    /// for successful and failed setup; inapplicable optional diagnostics are omitted.
     #[pyo3(signature = (*, raw=false))]
     fn to_dict(&self, py: Python<'_>, raw: bool) -> PyResult<Py<PyAny>> {
         let dumped = if raw {

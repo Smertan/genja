@@ -743,7 +743,11 @@ class TaskResults:
         """Merge another TaskResults object into this one."""
         ...
     def to_dict(self, *, raw: bool = False) -> dict[str, Any]:
-        """Return results; deadline diagnostics appear in failed-host details."""
+        """Return results with optional execution_metadata.connection summaries.
+
+        Initial connection summaries survive success; deadline diagnostics also
+        appear in failed-host details. Inapplicable connection fields are omitted.
+        """
         ...
     def to_json(self, *, raw: bool = False, pretty: bool = False) -> str:
         """Return task results as JSON."""

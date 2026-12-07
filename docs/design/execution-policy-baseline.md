@@ -176,8 +176,9 @@ timeout diagnostics when no relevant interruption occurred.
 
 Status: phase-three managed connection retries and timeout enforcement for
 [#177](https://github.com/Smertan/genja/issues/177) are implemented, together with
-phase-two configuration and typed failures. Complete structured connection
-diagnostics and Python settings/classification exposure remain phases four/five.
+phase-two configuration and typed failures. Phase-four structured initial
+connection diagnostics are implemented; Python connection settings/classification
+exposure remains phase five (cleanup timeout configuration is already exposed).
 This section supersedes the historical single-resolution description below for
 managed connections. Initial resolution has one required policy-aware method;
 there is no capability switch or legacy fallback. The #174 task deadline and #194 host eligibility
@@ -314,6 +315,26 @@ recovery cannot bypass it. Preserve existing guard lifetime and release rules.
 Temporary runtime shutdown must not turn bounded observation into an unbounded wait.
 
 ### Results and separate replacement flow
+
+Phase four stores a typed `ConnectionExecutionMetadata` summary under
+`HostExecutionMetadata.connection`. Existing task retry/timing fields remain
+at the top level; session-verification metadata remains separate. Both Rust
+serializers and Python result conversion preserve the same connection schema.
+The manager records attempts actually started, live cache reuse, final outcome,
+recovery, eligible exhaustion, final classification/diagnostic, optional deadline
+events, and initial cleanup observations. Summary storage is fresh per task-host;
+it is attached during result recording, so later task failures retain it.
+
+Omit the whole section when initial setup was not observed, and omit nested
+timeout/cleanup/failure fields when inapplicable. Preserve the last failure after
+successful recovery. Connection `recovered` and `retry_exhausted` serialize only
+when true; absence means false. Their Rust fields remain booleans, and top-level
+task retry serialization is unchanged. Collect no full attempt history.
+An opening worker completion
+acknowledgement distinguishes no-instance completion from an observed close.
+`connection.cleanup` snapshots initial setup only, even though its observation
+budget is shared with later task cleanup. Existing failed-host details remain
+available. No output filtering API is added; nested fields permit future selection.
 
 Expose optional host-scoped connection diagnostics in Rust, raw/human serialization,
 and Python: attempts started, configured limit, cache reuse where known, final
