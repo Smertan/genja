@@ -21,6 +21,27 @@ def test_runner_connection_timeout_defaults_and_preserves_runner_switch():
     assert runtime.settings().runner.connection_timeout == 0.25
 
 
+def test_runner_switch_preserves_task_deadline_and_retry_settings():
+    settings = genja.Settings(
+        runner=genja.RunnerConfig(
+            task_timeout=3.0,
+            task_retry=genja.RunnerTaskRetryConfig(
+                allow=True, max_attempts=4, delay_ms=7
+            ),
+            connection_timeout=0.25,
+            cleanup_timeout=0.5,
+        )
+    )
+    runtime = genja.Genja.from_hosts({}, settings=settings).with_runner("serial")
+    runner = runtime.settings().runner
+    assert runner.task_timeout == 3.0
+    assert runner.task_retry.allow is True
+    assert runner.task_retry.max_attempts == 4
+    assert runner.task_retry.delay_ms == 7
+    assert runner.connection_timeout == 0.25
+    assert runner.cleanup_timeout == 0.5
+
+
 @pytest.mark.parametrize(
     "value", [0, -1, True, False, float("nan"), float("inf"), 1e100, 1e-100, "bad"]
 )

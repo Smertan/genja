@@ -259,9 +259,9 @@ constructor argument after existing parameters to preserve positional calls.
 Timeout support requires bounded observation and evidence of the relevant local
 work's completion. An async signature alone does not establish support: synchronous
 work inside a future can block its poll, and dropping it can leave spawned work
-running. Reject a configured connection timeout on unsupported managed paths
-before starting connection work, even for an otherwise async task. Do not silently
-ignore it. With no connection requirement, the setting is inapplicable.
+running. Managed opening isolates this work on an owned thread to bound caller
+observation, then reports whether local completion was confirmed. With no
+connection requirement, the setting is inapplicable.
 
 ### Deadlines, cleanup, and host safety
 
@@ -373,14 +373,33 @@ separate from initial connection diagnostics.
 | Concurrent callers share a key | No competing cache lifecycle mutation; a timed-out waiter does not close another caller's connection. |
 | Repeated timeouts | One cumulative cleanup grace budget, independent connection and task counters. |
 | Blocking body | Explicit task timeout rejected before setup; supported connection timeout still enforced. |
-| Unsupported timeout backend | Explicit preflight failure, no connection work. |
+| Backend with synchronous/blocking opening | The owned opening worker keeps caller observation bounded; report unconfirmed completion if opening/cleanup outlives the budget. |
 | Session verification | Existing replacement counts/waits remain independent; overall deadline still applies. |
 
-Implement deterministic clock/barrier coverage and settings/result parity tests
-in subsequent phases. Update user guides and the top-level changelog when runtime
-behavior lands, including migration guidance for zero-limit rejection, newly
-effective retries, and any public API or serialized result changes. Do not add
-this draft record to published navigation.
+### Acceptance review for #177
+
+The phase-six review maps the issue's acceptance criteria to these executable
+checks. It adds coverage without changing the public execution contract:
+
+| Acceptance area | Evidence |
+| --- | --- |
+| Total connection attempts; transient, permanent, and unclassified failures | `genja-core/tests/connection_attempt_policy.rs`: fresh-instance recovery and exhausted/permanent/unclassified failure tests. |
+| Connection and task counts remain independent | The same suite: `connection_retries_do_not_consume_task_attempts` and `task_application_failures_never_restart_initial_connection_setup`, including enabled and disabled task retries. |
+| Per-attempt timeout and no unsafe overlap | The same suite: confirmed timeout cleanup before retry, unconfirmed completion, blocking backend, caller-drop ownership, shared-access waits, and independent-key progress. |
+| Overall async deadline and blocking task rules | The same suite: already-expired deadline, expiry during opening/cleanup, blocking explicit timeout rejection, and blocking body connection timeout with a runner-default task timeout. Task deadline integration also has coverage in `genja-core/src/task.rs`'s deadline tests. |
+| Structured diagnostics and omission rules | The same suite: raw/human parity, cache reuse, recovery, exhaustion, optional false flags, missing-instance closure evidence, and absent connection metadata. Python result parity is covered in `python/tests/test_runtime.py`. |
+| Session-verification independence | `genja/src/lib.rs`: `run_verifies_replacement_sessions_across_serial_and_threaded_runners`, with separate initial and replacement counts; task deadline tests cover replacement expiry. |
+| Rust/Python settings, API, and error classification | Core settings tests, `python/tests/test_settings.py`, `python/tests/test_connection_plugins.py`, Python type fixtures, and the Rust bridge classification test. Python cases cover direct and awaited failures through synchronous and asynchronous invocation paths. Runner-switch tests check that task timeouts/retries survive alongside connection and cleanup limits. |
+
+Settings, runner, task, and connection guides describe the implemented behavior;
+the changelog records breaking API/result-shape migrations. Validation uses the
+repository's formatting, workspace-test, base-build, clippy, Python lint/type,
+and stub checks. Python and Python-backed Rust execution tests are run outside
+the agent harness per `AGENTS.md`. The managed worker bounds observation even
+for synchronous opening; there is no unsupported-backend capability switch.
+Completion evidence still relies on the backend's `open()`/`close()` contract,
+and never establishes remote cancellation or state. This draft record stays out
+of published navigation.
 
 ## Invocation and runner boundary
 

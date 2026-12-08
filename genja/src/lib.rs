@@ -707,6 +707,7 @@ impl Genja {
         let mut runner_config = RunnerConfig::builder()
             .plugin(runner)
             .options(self.settings.runner().options().clone())
+            .task_retry(*self.settings.runner().task_retry())
             .max_task_depth(self.settings.runner().max_task_depth())
             .max_connection_attempts(self.settings.runner().max_connection_attempts());
 
@@ -718,6 +719,9 @@ impl Genja {
             runner_config = runner_config.connection_timeout(timeout);
         }
         runner_config = runner_config.cleanup_timeout(self.settings.runner().cleanup_timeout());
+        if let Some(timeout) = self.settings.runner().task_timeout() {
+            runner_config = runner_config.task_timeout(timeout);
+        }
 
         let runner_config = runner_config.build();
 
@@ -4783,6 +4787,14 @@ mod tests {
                     .max_connection_attempts(5)
                     .connection_timeout(Duration::from_millis(1500))
                     .cleanup_timeout(Duration::from_millis(250))
+                    .task_timeout(Duration::from_secs(3))
+                    .task_retry(
+                        genja_core::task::TaskRetryConfig::builder()
+                            .allow(true)
+                            .max_attempts(4)
+                            .delay_ms(7)
+                            .build(),
+                    )
                     .build(),
             )
             .build();
@@ -4805,6 +4817,12 @@ mod tests {
         assert_eq!(updated.settings().runner().worker_count(), Some(3));
         assert_eq!(updated.settings().runner().max_task_depth(), 7);
         assert_eq!(updated.settings().runner().max_connection_attempts(), 5);
+        let mut expected_runner = serde_json::to_value(genja.settings().runner()).unwrap();
+        expected_runner["plugin"] = json!("serial");
+        assert_eq!(
+            serde_json::to_value(updated.settings().runner()).unwrap(),
+            expected_runner
+        );
         assert_eq!(
             updated.settings().runner().connection_timeout(),
             Some(Duration::from_millis(1500))

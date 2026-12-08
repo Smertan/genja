@@ -603,3 +603,189 @@ fn no_connection_metadata_is_omitted_and_missing_instance_does_not_claim_close()
         assert!(!cleanup.connection_close_observed);
     });
 }
+
+#[test]
+fn expired_task_deadline_starts_no_connection_attempt() {
+    run(async {
+        let state = Arc::new(State::default());
+        let manager = manager(&state, 0, ConnectionFailureKind::Transient, false);
+        let options = ConnectionOpenOptions {
+            deadline: Some(Instant::now()),
+            ..Default::default()
+        };
+        let error = manager
+            .open_connection_with_options(&key(), &params(), &options)
+            .await
+            .unwrap_err();
+        assert!(error.task_deadline_expired());
+        assert_eq!(error.attempts(), 0);
+        assert_eq!(state.opens.load(Ordering::SeqCst), 0);
+        let metadata = options.execution_metadata().unwrap();
+        assert_eq!(metadata.attempts, 0);
+        assert_eq!(
+            metadata.stop_reason,
+            Some(genja_core::inventory::ConnectionStopReason::TaskDeadline)
+        );
+        assert!(metadata.cleanup.is_none());
+    });
+}
+
+#[test]
+fn stalled_initial_opening_does_not_block_another_connection_key() {
+    run(async {
+        let state = Arc::new(State::default());
+        let manager = manager(&state, 0, ConnectionFailureKind::Transient, true);
+        let first_manager = manager.clone();
+        let first = tokio::spawn(async move {
+            first_manager
+                .open_connection_with_options(&key(), &params(), &ConnectionOpenOptions::default())
+                .await
+        });
+        state.started.notified().await;
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.open_connection_with_options(
+                &ConnectionKey::new("other-host", "test"),
+                &params(),
+                &ConnectionOpenOptions::default(),
+            ),
+        )
+        .await;
+        state.release.notify_one();
+        assert!(
+            second
+                .expect("independent key must not wait for the stalled opening")
+                .is_ok()
+        );
+        first.await.unwrap().unwrap();
+        assert_eq!(state.opens.load(Ordering::SeqCst), 2);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn blocking_body_honors_connection_timeout_and_ignores_runner_task_timeout() {
+    run(async {
+        use genja_core::task::{TaskDefinition, TaskFailureKind, TaskResults};
+        let state = Arc::new(State::default());
+        let manager = manager(&state, 0, ConnectionFailureKind::Transient, true);
+        let resolver = PolicyResolver(manager.clone());
+        let config = genja_core::settings::RunnerConfig::builder()
+            .task_timeout(Duration::from_millis(1))
+            .connection_timeout(Duration::from_millis(10))
+            .cleanup_timeout(Duration::from_millis(10))
+            .build();
+        let mut results = TaskResults::new("body");
+        TaskDefinition::new(BodyTask(true))
+            .start_with_connection_resolver_and_runner_config(
+                "host",
+                &genja_core::inventory::Host::builder().build(),
+                &mut results,
+                Some(&resolver),
+                &config,
+                0,
+            )
+            .await
+            .unwrap();
+        let result = results.host_result("host").unwrap();
+        assert!(matches!(
+            result.failure().unwrap().kind(),
+            TaskFailureKind::Timeout
+        ));
+        assert_eq!(result.execution_metadata().attempts(), 0);
+        let connection = result.execution_metadata().connection().unwrap();
+        assert_eq!(connection.attempts, 1);
+        assert_eq!(connection.timeout.as_ref().unwrap().attempt_timeouts, 1);
+        assert!(!connection.timeout.as_ref().unwrap().task_deadline_expired);
+        assert!(
+            !connection
+                .cleanup
+                .as_ref()
+                .unwrap()
+                .local_termination_confirmed
+        );
+        state.release.notify_one();
+        manager
+            .open_connection_with_options(&key(), &params(), &ConnectionOpenOptions::default())
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn task_application_failures_never_restart_initial_connection_setup() {
+    use genja_core::task::{
+        Task, TaskDefinition, TaskExecutionMode, TaskFailure, TaskInfo, TaskResults,
+        TaskRetryConfig,
+    };
+    struct FailingBody(Arc<AtomicUsize>);
+    impl TaskInfo for FailingBody {
+        fn name(&self) -> &str {
+            "failing_body"
+        }
+        fn connection_plugin_name(&self) -> Option<&str> {
+            Some("test")
+        }
+    }
+    #[async_trait]
+    impl Task for FailingBody {
+        fn execution_mode(&self) -> TaskExecutionMode {
+            TaskExecutionMode::Async
+        }
+        async fn start_async(
+            &self,
+            _: &genja_core::inventory::Host,
+            _: &genja_core::task::TaskRuntimeContext,
+        ) -> Result<genja_core::task::HostTaskResult, genja_core::task::TaskError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(genja_core::task::HostTaskResult::failed(
+                TaskFailure::new(genja_core::GenjaError::Message(
+                    "task application failed".into(),
+                ))
+                .with_retryable(true),
+            ))
+        }
+    }
+    run(async {
+        for task_attempts in [1, 3] {
+            let state = Arc::new(State::default());
+            let resolver =
+                PolicyResolver(manager(&state, 1, ConnectionFailureKind::Transient, false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let config = genja_core::settings::RunnerConfig::builder()
+                .max_connection_attempts(3)
+                .task_retry(
+                    TaskRetryConfig::builder()
+                        .allow(task_attempts > 1)
+                        .max_attempts(task_attempts)
+                        .build(),
+                )
+                .build();
+            let mut results = TaskResults::new("failing_body");
+            TaskDefinition::new(FailingBody(calls.clone()))
+                .start_with_connection_resolver_and_runner_config(
+                    "host",
+                    &genja_core::inventory::Host::builder().build(),
+                    &mut results,
+                    Some(&resolver),
+                    &config,
+                    0,
+                )
+                .await
+                .unwrap();
+            let result = results.host_result("host").unwrap();
+            assert!(result.is_failed());
+            assert_eq!(calls.load(Ordering::SeqCst), task_attempts);
+            assert_eq!(result.execution_metadata().attempts(), task_attempts);
+            assert_eq!(state.opens.load(Ordering::SeqCst), 2);
+            let connection = result.execution_metadata().connection().unwrap();
+            assert_eq!(connection.attempts, 2);
+            assert_eq!(
+                connection.outcome,
+                genja_core::inventory::ConnectionOutcome::Opened
+            );
+            assert!(connection.recovered);
+            assert!(!connection.retry_exhausted);
+        }
+    });
+}
