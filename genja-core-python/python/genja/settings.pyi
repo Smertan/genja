@@ -156,6 +156,7 @@ class RunnerConfig:
         task_retry: RunnerTaskRetryConfig | None = None,
         task_timeout: float | None = None,
         cleanup_timeout: float | None = None,
+        connection_timeout: float | None = None,
     ) -> None:
         """Create runner configuration.
 
@@ -171,6 +172,8 @@ class RunnerConfig:
             cleanup_timeout: Positive cumulative cleanup observation seconds per
                 task-host, defaulting to five. Tune cautiously for backend latency;
                 changing this wait does not guarantee clean termination.
+            connection_timeout: Optional positive seconds per initial opening
+                attempt; excludes shared access waits and live cache reuse.
         """
         ...
 
@@ -207,6 +210,11 @@ class RunnerConfig:
     @property
     def cleanup_timeout(self) -> float:
         """Cumulative cleanup observation seconds per task-host; no termination guarantee."""
+        ...
+
+    @property
+    def connection_timeout(self) -> float | None:
+        """Optional seconds per opening attempt, excluding shared access waits."""
         ...
 
 class RunnerTaskRetryConfig:

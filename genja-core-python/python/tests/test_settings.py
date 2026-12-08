@@ -11,6 +11,24 @@ def test_runner_rejects_zero_connection_attempts():
         genja.RunnerConfig(max_connection_attempts=0)
 
 
+def test_runner_connection_timeout_defaults_and_preserves_runner_switch():
+    assert genja.RunnerConfig().connection_timeout is None
+    assert genja.RunnerConfig(connection_timeout=None).connection_timeout is None
+    settings = genja.Settings(runner=genja.RunnerConfig(connection_timeout=0.25))
+    assert settings.runner.connection_timeout == 0.25
+    assert "connection_timeout=Some(0.25)" in repr(settings.runner)
+    runtime = genja.Genja.from_hosts({}, settings=settings).with_runner("serial")
+    assert runtime.settings().runner.connection_timeout == 0.25
+
+
+@pytest.mark.parametrize(
+    "value", [0, -1, True, False, float("nan"), float("inf"), 1e100, 1e-100, "bad"]
+)
+def test_runner_connection_timeout_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="connection_timeout"):
+        genja.RunnerConfig(connection_timeout=value)
+
+
 def test_runner_cleanup_timeout_defaults_and_preserves_runner_switch():
     assert genja.RunnerConfig().cleanup_timeout == 5.0
     assert genja.RunnerConfig(cleanup_timeout=None).cleanup_timeout == 5.0

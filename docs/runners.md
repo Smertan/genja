@@ -42,7 +42,7 @@ Runner settings:
 - `worker_count`: optional concurrency limit for runners that support it.
 - `max_task_depth`: maximum nested task depth. Defaults to `10`.
 - `max_connection_attempts`: positive total initial opening attempt limit, including the first. Defaults to `3`.
-- `connection_timeout`: optional positive seconds per managed initial opening attempt. Defaults to `null`; fractional values are accepted through Rust and file settings.
+- `connection_timeout`: optional positive seconds per managed initial opening attempt. Defaults to `null`; fractional values are accepted through Rust, Python, and file settings.
 - `cleanup_timeout`: positive cumulative cleanup observation seconds per task-host. Defaults to `5`; fractional values are accepted through Rust, Python, and file settings.
 - `task_timeout`: optional task timeout in positive seconds for each host; fractional values such as `0.5` are accepted. Defaults to `null`.
 - `task_retry.allow`: whether task retries are allowed by default. Defaults to `false`.

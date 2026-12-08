@@ -492,8 +492,10 @@ builder/getter and bounds each managed opening attempt. It starts after acquirin
 shared connection access, before factory creation and authentication; lock waits
 and live cache reuse do not consume this timeout. Omission adds no per-attempt
 deadline. Values must be positive, finite seconds representable by the runtime
-clock; fractional values are accepted. Python constructor/getter support will
-follow with the Python API phase. Switching runners preserves this setting.
+clock; fractional values are accepted. Python supports
+`RunnerConfig(connection_timeout=0.5)` and the read-only `connection_timeout`
+property, which returns seconds or `None`. Omission or `None` adds no per-attempt
+deadline. Switching runners preserves this setting.
 
 The overall async task deadline still includes shared-access waits and wins when
 it expires first or ties. Connection timeouts also apply to blocking task bodies.

@@ -8,6 +8,7 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``ResolvedConnectionParams``
 - ``ConnectionPluginBase``
 - ``ConnectionBase``
+- ``ConnectionFailureKind`` and ``ConnectionOpenError`` for classified opening failures
 
 Connection plugins are registered on ``PluginManager`` and selected by task
 metadata. Connection factories and connection methods may be implemented as
@@ -17,9 +18,37 @@ either ``def`` or ``async def``; Genja will resolve either form.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from enum import Enum
 from typing import Any, Awaitable, ClassVar
 
 from .plugin import PluginBase
+
+class ConnectionFailureKind(str, Enum):
+    """Retry eligibility of an opening failure, established from backend errors."""
+
+    TRANSIENT = "transient"
+    """Temporary failure eligible for retry after safe cleanup, within limits."""
+    PERMANENT = "permanent"
+    """Failure that another attempt with the same configuration cannot resolve."""
+    UNCLASSIFIED = "unclassified"
+    """Unknown retry eligibility; opening stops conservatively."""
+
+class ConnectionOpenError(Exception):
+    """Classified failure raised by synchronous or async connection open()."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: ConnectionFailureKind = ConnectionFailureKind.UNCLASSIFIED,
+    ) -> None:
+        """Create an opening error with validated enum-valued retry eligibility."""
+        ...
+
+    @property
+    def kind(self) -> ConnectionFailureKind:
+        """Backend-established retry eligibility; classification does not confirm cleanup."""
+        ...
 
 class ConnectionKey:
     """Connection lookup key for a host and connection plugin."""
@@ -67,7 +96,11 @@ class ConnectionBase(ABC):
         self,
         params: ResolvedConnectionParams,
     ) -> None | Awaitable[None]:
-        """Open the connection using resolved inventory parameters."""
+        """Open using resolved inventory parameters; raise ConnectionOpenError on failure.
+
+        Other exceptions have unclassified retry eligibility. Return only after
+        local opening work completes; do not leave detached opening work active.
+        """
         ...
 
     def execute_command(self, command: str) -> str | Awaitable[str]:

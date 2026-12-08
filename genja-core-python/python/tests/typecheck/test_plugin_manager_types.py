@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Any
 
 from genja.plugin_manager import PluginManager
+from genja.connection import ConnectionFailureKind, ConnectionOpenError
+from genja.settings import RunnerConfig
 
 
 class DummyPlugin:
@@ -28,3 +30,13 @@ def check_plugin_manager_types() -> None:
     _ = maybe_name
     _ = names
     _ = names_and_groups
+
+
+def check_connection_opening_types() -> None:
+    config = RunnerConfig(connection_timeout=0.5)
+    timeout: float | None = config.connection_timeout
+    error = ConnectionOpenError(
+        "temporary transport failure", kind=ConnectionFailureKind.TRANSIENT
+    )
+    kind: ConnectionFailureKind = error.kind
+    _ = timeout, kind

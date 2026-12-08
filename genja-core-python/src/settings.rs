@@ -9,6 +9,30 @@ use pyo3::types::{PyAny, PyModule};
 
 use crate::task;
 
+/// Validate a positive seconds-based connection or cleanup observation limit.
+fn extract_connection_duration(
+    value: &Bound<'_, PyAny>,
+    field: &str,
+) -> PyResult<std::time::Duration> {
+    let error = || {
+        PyValueError::new_err(format!(
+            "{field} must be positive finite seconds representable by the runtime clock"
+        ))
+    };
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(error());
+    }
+    let seconds = value.extract::<f64>().map_err(|_| error())?;
+    let duration = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| error())?;
+    if !seconds.is_finite()
+        || duration.is_zero()
+        || std::time::Instant::now().checked_add(duration).is_none()
+    {
+        return Err(error());
+    }
+    Ok(duration)
+}
+
 /// Default task retry settings configured at runner scope.
 #[pyclass(name = "RunnerTaskRetryConfig", skip_from_py_object)]
 #[derive(Clone)]
@@ -385,8 +409,11 @@ impl PyRunnerConfig {
     ///   blocking tasks ignore this default.
     /// * `cleanup_timeout` - Positive cumulative cleanup observation seconds per
     ///   task-host; defaults to five. Tune cautiously; this does not guarantee termination.
+    /// * `connection_timeout` - Optional positive per-opening-attempt seconds;
+    ///   shared-access waits and live cache reuse do not consume this limit.
     #[new]
-    #[pyo3(signature = (plugin=None, worker_count=None, max_task_depth=None, max_connection_attempts=None, task_retry=None, task_timeout=None, cleanup_timeout=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (plugin=None, worker_count=None, max_task_depth=None, max_connection_attempts=None, task_retry=None, task_timeout=None, cleanup_timeout=None, connection_timeout=None))]
     fn new(
         plugin: Option<String>,
         worker_count: Option<usize>,
@@ -395,6 +422,7 @@ impl PyRunnerConfig {
         task_retry: Option<PyRef<'_, PyRunnerTaskRetryConfig>>,
         task_timeout: Option<Bound<'_, PyAny>>,
         cleanup_timeout: Option<Bound<'_, PyAny>>,
+        connection_timeout: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut builder = RunnerConfig::builder();
         if let Some(plugin) = plugin {
@@ -423,23 +451,12 @@ impl PyRunnerConfig {
             }
         }
         if let Some(value) = cleanup_timeout.filter(|value| !value.is_none()) {
-            let error = || {
-                PyValueError::new_err(
-                    "cleanup_timeout must be positive finite seconds representable by the runtime clock",
-                )
-            };
-            if value.is_instance_of::<pyo3::types::PyBool>() {
-                return Err(error());
-            }
-            let seconds = value.extract::<f64>().map_err(|_| error())?;
-            let duration = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| error())?;
-            if !seconds.is_finite()
-                || duration.is_zero()
-                || std::time::Instant::now().checked_add(duration).is_none()
-            {
-                return Err(error());
-            }
-            builder = builder.cleanup_timeout(duration);
+            builder =
+                builder.cleanup_timeout(extract_connection_duration(&value, "cleanup_timeout")?);
+        }
+        if let Some(value) = connection_timeout.filter(|value| !value.is_none()) {
+            builder = builder
+                .connection_timeout(extract_connection_duration(&value, "connection_timeout")?);
         }
         Ok(Self {
             inner: builder.build(),
@@ -490,14 +507,15 @@ impl PyRunnerConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "RunnerConfig(plugin={:?}, worker_count={:?}, max_task_depth={}, max_connection_attempts={}, task_retry={}, task_timeout={:?}, cleanup_timeout={})",
+            "RunnerConfig(plugin={:?}, worker_count={:?}, max_task_depth={}, max_connection_attempts={}, task_retry={}, task_timeout={:?}, cleanup_timeout={}, connection_timeout={:?})",
             self.plugin(),
             self.worker_count(),
             self.max_task_depth(),
             self.max_connection_attempts(),
             self.task_retry().__repr__(),
             self.task_timeout(),
-            self.cleanup_timeout()
+            self.cleanup_timeout(),
+            self.connection_timeout()
         )
     }
 
@@ -506,6 +524,14 @@ impl PyRunnerConfig {
     #[getter]
     pub(crate) fn cleanup_timeout(&self) -> f64 {
         self.inner.cleanup_timeout().as_secs_f64()
+    }
+
+    /// Optional seconds per initial opening attempt, excluding shared access waits.
+    #[getter]
+    pub(crate) fn connection_timeout(&self) -> Option<f64> {
+        self.inner
+            .connection_timeout()
+            .map(|duration| duration.as_secs_f64())
     }
 }
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable, ClassVar
 
 from .connection import (
+    ConnectionFailureKind,
+    ConnectionOpenError,
     ConnectionBase,
     ConnectionKey,
     ConnectionPluginBase,
@@ -1159,6 +1161,8 @@ class GenjaBuilder:
         ...
 
 __all__ = [
+    "ConnectionFailureKind",
+    "ConnectionOpenError",
     "HostTaskResult",
     "IdempotencyMode",
     "IdempotencyCheckResult",

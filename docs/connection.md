@@ -50,30 +50,94 @@ changed result and confirms that a new authenticated session can be established.
 See [Session Verification](tasks.md#session-verification) for the task metadata,
 execution conditions, and failure behavior.
 
-## Rust Opening Errors
+## Opening Errors
 
-Rust `Connection::open` and `PluginConnection::open` return
-`Result<(), ConnectionOpenError>`. The manager's `open_connection` and the task
-resolver's `resolve_task_connection` preserve that type. Existing plugin authors
-must update their signatures and error handling, then rebuild their plugins.
+Connection authors classify opening failures from backend error information.
+Transient failures can be retried within the configured attempt limit after safe
+cleanup. Permanent and unclassified failures stop setup. Do not infer eligibility
+from diagnostic text or include credentials in messages. Classification alone
+does not establish safe termination, cleanup, or stopped remote work.
 
-For an error whose retry eligibility is unknown, use
-`ConnectionOpenError::from(message)` or convert a `String` with `.into()`.
-For backend-established classifications, use:
+| Opening error | Handling | Retry behavior |
+| --- | --- | --- |
+| Rust `ConnectionOpenError` with `Transient`, or Python `ConnectionOpenError` with `TRANSIENT` | Preserve explicit classification. | Eligible within attempt/deadline limits after confirmed cleanup. |
+| Rust `ConnectionOpenError` with `Permanent`, or Python `ConnectionOpenError` with `PERMANENT` | Preserve explicit classification. | Stop setup. |
+| Rust string converted with `ConnectionOpenError::from(message)` or `.into()` | Classify as `Unclassified`. | Stop setup. |
+| Custom Rust error type | Author must explicitly convert it to `ConnectionOpenError`; returning it directly does not compile. | Determined by the resulting classification. |
+| Python `ConnectionOpenError` with no `kind` argument, or with `UNCLASSIFIED` | Classify as unclassified. | Stop setup. |
+| Other Python exception, such as `RuntimeError` or a custom exception | Bridge maps it to unclassified, regardless of a `kind` attribute. | Stop setup. |
+| Invalid Python `ConnectionOpenError(kind="transient")` argument | Constructor raises `TypeError`; if it escapes `open()`, the bridge treats that exception as unclassified. | Stop setup. |
 
-```rust
-use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+=== ":fontawesome-brands-rust: Rust"
 
-let error = ConnectionOpenError::new(
-    ConnectionFailureKind::Transient,
-    "Connection service temporarily unavailable",
-);
-```
+    `Connection::open` and `PluginConnection::open` return
+    `Result<(), ConnectionOpenError>`. The manager and task resolver preserve
+    the classification. Use `ConnectionOpenError::from(message)` or convert a
+    `String` with `.into()` when eligibility is unknown.
 
-The classifications are `Transient`, `Permanent`, and `Unclassified`. Do not
-infer classification from message text or include credentials in diagnostics.
-Transient classification alone does not establish safe cleanup or termination.
-Command execution errors and session-verification retry settings are unchanged.
+    ```rust
+    use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+
+    let error = ConnectionOpenError::new(
+        ConnectionFailureKind::Transient,
+        "Connection service temporarily unavailable",
+    );
+    ```
+
+    `ConnectionFailureKind` provides `Transient`, `Permanent`, and `Unclassified`.
+
+=== ":fontawesome-brands-python: Python"
+
+    Import `ConnectionFailureKind` and `ConnectionOpenError` from
+    `genja.connection`. Synchronous `open()` returns `None` on success;
+    async `open()` resolves to `None`. Both raise exceptions on failure.
+
+    This example maps backend exceptions inside a connection instance's method;
+    adapt the mappings to the errors your backend establishes:
+
+    ```python
+    from genja.connection import ConnectionFailureKind, ConnectionOpenError
+
+    def open(self, params):
+        try:
+            self.client.connect(params.hostname)
+        except ConnectionRefusedError as exc:
+            raise ConnectionOpenError(
+                "Connection service temporarily unavailable",
+                kind=ConnectionFailureKind.TRANSIENT,
+            ) from exc
+        except PermissionError as exc:
+            raise ConnectionOpenError(
+                "Connection access rejected",
+                kind=ConnectionFailureKind.PERMANENT,
+            ) from exc
+    ```
+
+    Classification is preserved when an exception is raised while awaiting
+    an async opening method:
+
+    ```python
+    async def open(self, params):
+        try:
+            await self.client.connect(params.hostname)
+        except ConnectionRefusedError as exc:
+            raise ConnectionOpenError(
+                "Connection service temporarily unavailable",
+                kind=ConnectionFailureKind.TRANSIENT,
+            ) from exc
+    ```
+
+    `ConnectionOpenError("message")` defaults to
+    `ConnectionFailureKind.UNCLASSIFIED`. When constructing this exception,
+    pass an enum member such as `kind=ConnectionFailureKind.TRANSIENT`.
+    Passing a string such as `kind="transient"` raises `TypeError`.
+    The exception's read-only `kind` property returns the enum member.
+
+    If `open()` raises another exception type, such as `RuntimeError`, Genja
+    records an unclassified opening failure. Adding a `kind` attribute to an
+    unrelated exception does not classify it. Diagnostics preserve the plugin name,
+    opening hook, traceback, and chained causes; only the raised opening
+    exception determines classification.
 
 Managed initial connection setup retries explicit transient failures within
 `max_connection_attempts` and enforces `connection_timeout` when configured.
@@ -89,10 +153,6 @@ wait, while a shorter wait may suit reliably quick cleanup. Changing this wait
 does not guarantee clean connection termination. Budget expiry without
 confirmation retains ownership protections and blocks further host work.
 See [Settings](settings.md) for configuration and validation.
-
-Python connection methods continue returning `None` on
-success and raising exceptions on failure. Their exceptions currently map to
-unclassified errors; Python enum/exception support will follow in a later phase.
 
 Initial setup diagnostics appear under each host's `execution_metadata.connection`,
 including successful opening and live cache reuse. Cache reuse counts as zero

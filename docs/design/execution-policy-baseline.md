@@ -177,8 +177,8 @@ timeout diagnostics when no relevant interruption occurred.
 Status: phase-three managed connection retries and timeout enforcement for
 [#177](https://github.com/Smertan/genja/issues/177) are implemented, together with
 phase-two configuration and typed failures. Phase-four structured initial
-connection diagnostics are implemented; Python connection settings/classification
-exposure remains phase five (cleanup timeout configuration is already exposed).
+connection diagnostics and phase-five Python settings/classification exposure
+are implemented.
 This section supersedes the historical single-resolution description below for
 managed connections. Initial resolution has one required policy-aware method;
 there is no capability switch or legacy fallback. The #174 task deadline and #194 host eligibility
@@ -241,15 +241,20 @@ and use `ConnectionOpenError::from(message)` for unclassified failures or
 `ConnectionOpenError::new(kind, message)` for backend-established classification.
 Command execution and session-verification retry policy remain separate.
 
-Python enum/exception exposure belongs to phase five. Provide
+Python exposes
 `genja.connection.ConnectionFailureKind` with `TRANSIENT`, `PERMANENT`, and
 `UNCLASSIFIED`, and `ConnectionOpenError(message, *, kind=UNCLASSIFIED)` as an
 exception with a validated enum-valued `kind`. Inspect that exception type and
 enum before rendering its diagnostic, for both synchronous and awaited failures.
 Other exceptions map to unclassified errors. Keep Python `open()` returning
-`None` (or an awaitable of `None`) and raising on failure. Until phase five,
-ordinary Python hook exceptions cross the Rust bridge as unclassified errors;
-there is no Python classification API yet.
+`None` (or an awaitable of `None`) and raising on failure. The bridge checks the
+raised exception type and enum identity before formatting the diagnostic; errors
+with unrelated `kind` attributes or invalid enum values remain unclassified.
+Tracebacks and exception chaining remain in the diagnostic. Python 3.10 support
+uses `str, Enum`, matching the other Python string enums in the package.
+Python `RunnerConfig.connection_timeout` accepts optional positive finite seconds
+with the same validation and omission behavior as Rust/file settings. Append the
+constructor argument after existing parameters to preserve positional calls.
 
 Timeout support requires bounded observation and evidence of the relevant local
 work's completion. An async signature alone does not establish support: synchronous
