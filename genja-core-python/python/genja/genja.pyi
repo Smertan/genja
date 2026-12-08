@@ -121,6 +121,8 @@ class RunnerConfig:
         max_connection_attempts: int | None = None,
         task_retry: RunnerTaskRetryConfig | None = None,
         task_timeout: float | None = None,
+        cleanup_timeout: float | None = None,
+        connection_timeout: float | None = None,
     ) -> None:
         """Create runner configuration."""
         ...
@@ -138,7 +140,7 @@ class RunnerConfig:
         ...
     @property
     def max_connection_attempts(self) -> int:
-        """Maximum connection attempts per host."""
+        """Positive total initial opening attempt limit for managed connections."""
         ...
     @property
     def task_retry(self) -> RunnerTaskRetryConfig:
@@ -147,6 +149,14 @@ class RunnerConfig:
     @property
     def task_timeout(self) -> float | None:
         """Default async-task timeout in seconds; unsupported bridges reject it."""
+        ...
+    @property
+    def cleanup_timeout(self) -> float:
+        """Cumulative cleanup observation seconds per task-host; no termination guarantee."""
+        ...
+    @property
+    def connection_timeout(self) -> float | None:
+        """Optional seconds per opening attempt, excluding shared access waits."""
         ...
 
 class RunnerTaskRetryConfig:
@@ -738,7 +748,11 @@ class TaskResults:
         """Merge another TaskResults object into this one."""
         ...
     def to_dict(self, *, raw: bool = False) -> dict[str, Any]:
-        """Return results; deadline diagnostics appear in failed-host details."""
+        """Return results with optional execution_metadata.connection summaries.
+
+        Initial connection summaries survive success; deadline diagnostics also
+        appear in failed-host details. Inapplicable connection fields are omitted.
+        """
         ...
     def to_json(self, *, raw: bool = False, pretty: bool = False) -> str:
         """Return task results as JSON."""

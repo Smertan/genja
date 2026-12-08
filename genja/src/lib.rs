@@ -221,24 +221,36 @@ impl RuntimeTaskConnectionResolver {
 
 #[async_trait]
 impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
-    /// Open or retrieve the task connection through the inventory connection manager.
-    ///
-    /// This preserves the normal runtime behavior of caching connections by
-    /// `ConnectionKey` while ensuring the returned connection has been opened.
     async fn resolve_task_connection(
         &self,
         task: &dyn Task,
         hostname: &str,
-    ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, GenjaError> {
-        let Some((key, params)) = self.task_connection_key_and_params(task, hostname)? else {
+        options: &genja_core::inventory::ConnectionOpenOptions,
+    ) -> Result<
+        Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+        genja_core::inventory::ConnectionOpenError,
+    > {
+        use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+        let Some((key, params)) = self
+            .task_connection_key_and_params(task, hostname)
+            .map_err(|error| {
+                ConnectionOpenError::new(ConnectionFailureKind::Permanent, error.to_string())
+            })?
+        else {
             return Ok(None);
         };
-
-        self.inventory
+        let result = self
+            .inventory
             .connections()
-            .open_connection(&key, &params)
-            .await
-            .map_err(GenjaError::Message)
+            .open_connection_with_options(&key, &params, options)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.local_termination_confirmed())
+        {
+            self.mark_host_unavailable_after_timeout(hostname);
+        }
+        result
     }
 
     /// Replace the task connection through the inventory connection manager.
@@ -695,11 +707,20 @@ impl Genja {
         let mut runner_config = RunnerConfig::builder()
             .plugin(runner)
             .options(self.settings.runner().options().clone())
+            .task_retry(*self.settings.runner().task_retry())
             .max_task_depth(self.settings.runner().max_task_depth())
             .max_connection_attempts(self.settings.runner().max_connection_attempts());
 
         if let Some(worker_count) = self.settings.runner().worker_count() {
             runner_config = runner_config.worker_count(worker_count);
+        }
+
+        if let Some(timeout) = self.settings.runner().connection_timeout() {
+            runner_config = runner_config.connection_timeout(timeout);
+        }
+        runner_config = runner_config.cleanup_timeout(self.settings.runner().cleanup_timeout());
+        if let Some(timeout) = self.settings.runner().task_timeout() {
+            runner_config = runner_config.task_timeout(timeout);
         }
 
         let runner_config = runner_config.build();
@@ -2395,8 +2416,11 @@ mod tests {
             })
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
-            Err("factory should not be opened directly".to_string())
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
+            Err("factory should not be opened directly".into())
         }
 
         fn close(&mut self) -> ConnectionKey {
@@ -2423,7 +2447,10 @@ mod tests {
             })
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -2451,7 +2478,10 @@ mod tests {
             self.alive
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -2480,7 +2510,10 @@ mod tests {
             })
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             let key = self.key.as_ref().expect("connection key should be set");
             let mut open_counts = self
                 .open_counts
@@ -2489,7 +2522,7 @@ mod tests {
             let count = open_counts.entry(key.hostname.clone()).or_default();
             *count += 1;
             if Some(key.hostname.as_str()) == self.fail_replacement_for_host && *count > 1 {
-                return Err("replacement session failed".to_string());
+                return Err("replacement session failed".into());
             }
             self.alive = true;
             Ok(())
@@ -3986,6 +4019,17 @@ mod tests {
                 assert!(metadata.requested());
                 assert_eq!(metadata.attempts(), 1);
                 assert!(metadata.new_session_established());
+                let connection = host_result
+                    .execution_metadata()
+                    .connection()
+                    .expect("initial connection summary");
+                assert_eq!(connection.attempts, 1);
+                assert_eq!(
+                    connection.outcome,
+                    genja_core::inventory::ConnectionOutcome::Opened
+                );
+                assert!(!connection.recovered);
+                assert!(connection.cleanup.is_none());
             }
         }
     }
@@ -4161,6 +4205,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_resolver_preserves_classified_open_failures() {
+        use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+        #[derive(Debug)]
+        struct FailingConnection;
+        #[async_trait]
+        impl Connection for FailingConnection {
+            fn create(&self, _: &ConnectionKey) -> Box<dyn Connection> {
+                Box::new(Self)
+            }
+            fn is_alive(&self) -> bool {
+                false
+            }
+            async fn open(
+                &mut self,
+                _: &ResolvedConnectionParams,
+            ) -> Result<(), ConnectionOpenError> {
+                Err(ConnectionOpenError::new(
+                    ConnectionFailureKind::Transient,
+                    "service unavailable",
+                ))
+            }
+            fn close(&mut self) -> ConnectionKey {
+                ConnectionKey::new("router1", "test")
+            }
+        }
+        let inventory = Arc::new(test_inventory());
+        inventory
+            .connections()
+            .set_connection_factory(Arc::new(|_| {
+                Some(Arc::new(tokio::sync::Mutex::new(FailingConnection)))
+            }));
+        let resolver = RuntimeTaskConnectionResolver::new(
+            Arc::clone(&inventory),
+            Arc::new(Mutex::new(HashMap::new())),
+        );
+        let task = ConnectionAwareTask {
+            saw_connection: Arc::new(AtomicBool::new(false)),
+        };
+        let error = resolver
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ConnectionFailureKind::Transient);
+        assert_eq!(error.message(), "service unavailable");
+        let error = resolver
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions {
+                    max_attempts: 2,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.attempts(), 2);
+        assert!(error.local_termination_confirmed());
+        inventory
+            .connections()
+            .set_connection_factory(Arc::new(|_| None));
+        let error = resolver
+            .resolve_task_connection(
+                &task,
+                "router2",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ConnectionFailureKind::Permanent);
+    }
+
+    #[tokio::test]
     async fn runtime_task_connection_resolver_replaces_cached_connection() {
         let inventory = Arc::new(test_inventory());
         let factory_calls = Arc::new(AtomicUsize::new(0));
@@ -4186,10 +4306,24 @@ mod tests {
         let key = ConnectionKey::new("router1", "test");
 
         let first = resolver
-            .resolve_task_connection(&task, "router1")
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
             .await
             .expect("initial connection should resolve")
             .expect("initial connection should exist");
+        let cached = resolver
+            .resolve_task_connection(
+                &task,
+                "router1",
+                &genja_core::inventory::ConnectionOpenOptions::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &cached));
         let replacement = resolver
             .replace_task_connection(&task, "router1")
             .await
@@ -4651,6 +4785,16 @@ mod tests {
                     .worker_count(3)
                     .max_task_depth(7)
                     .max_connection_attempts(5)
+                    .connection_timeout(Duration::from_millis(1500))
+                    .cleanup_timeout(Duration::from_millis(250))
+                    .task_timeout(Duration::from_secs(3))
+                    .task_retry(
+                        genja_core::task::TaskRetryConfig::builder()
+                            .allow(true)
+                            .max_attempts(4)
+                            .delay_ms(7)
+                            .build(),
+                    )
                     .build(),
             )
             .build();
@@ -4673,7 +4817,21 @@ mod tests {
         assert_eq!(updated.settings().runner().worker_count(), Some(3));
         assert_eq!(updated.settings().runner().max_task_depth(), 7);
         assert_eq!(updated.settings().runner().max_connection_attempts(), 5);
+        let mut expected_runner = serde_json::to_value(genja.settings().runner()).unwrap();
+        expected_runner["plugin"] = json!("serial");
+        assert_eq!(
+            serde_json::to_value(updated.settings().runner()).unwrap(),
+            expected_runner
+        );
+        assert_eq!(
+            updated.settings().runner().connection_timeout(),
+            Some(Duration::from_millis(1500))
+        );
         assert_eq!(updated.host_ids().len(), genja.host_ids().len());
+        assert_eq!(
+            updated.settings().runner().cleanup_timeout(),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]

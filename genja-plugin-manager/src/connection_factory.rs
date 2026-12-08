@@ -106,7 +106,7 @@
 //!         Box::new(MyConnectionPlugin { key: key.clone() })
 //!     }
 //!
-//!     async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+//!     async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 //!         // Establish connection
 //!         let _ = params;
 //!         Ok(())
@@ -433,7 +433,7 @@ impl Connection for PluginConnectionAdapter {
     /// # Returns
     ///
     /// * `Ok(())` - Connection opened successfully
-    /// * `Err(String)` - Connection failed with error message
+    /// * `Err(ConnectionOpenError)` - Connection failed; backend classification is preserved
     ///
     /// # State Changes
     ///
@@ -455,7 +455,10 @@ impl Connection for PluginConnectionAdapter {
     /// // };
     /// // adapter.open(&params)?;
     /// ```
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(
+        &mut self,
+        params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         let result = self.inner.open(params).await;
         if result.is_ok() {
             self.alive = true;
@@ -620,7 +623,10 @@ mod tests {
             Box::new(Self::new(self.name, key.clone()))
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -814,7 +820,7 @@ mod tests {
         let params = default_params();
 
         let err = run_async(connection_manager.open_connection(&key, &params)).unwrap_err();
-        assert_eq!(err, "connection factory not set");
+        assert_eq!(err.message(), "connection factory not set");
     }
 
     #[test]
@@ -954,8 +960,11 @@ mod tests {
                 Box::new(Self)
             }
 
-            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
-                Err("boom".to_string())
+            async fn open(
+                &mut self,
+                _params: &ResolvedConnectionParams,
+            ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
+                Err("boom".into())
             }
 
             fn close(&mut self) -> ConnectionKey {
@@ -970,7 +979,7 @@ mod tests {
         let mut adapter = PluginConnectionAdapter::new(Box::new(FailingConnection));
         assert!(!adapter.is_alive());
         let err = run_async(adapter.open(&default_params())).unwrap_err();
-        assert_eq!(err, "boom");
+        assert_eq!(err.message(), "boom");
         assert!(!adapter.is_alive());
     }
 

@@ -8,6 +8,7 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``ResolvedConnectionParams``
 - ``ConnectionPluginBase``
 - ``ConnectionBase``
+- ``ConnectionFailureKind`` and ``ConnectionOpenError`` for classified opening failures
 
 Connection plugins are registered on ``PluginManager`` and selected by task
 metadata:
@@ -48,6 +49,7 @@ Connection factories and connection methods may be implemented as either
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from enum import Enum
 from typing import Any, Awaitable
 
 from pydantic import BaseModel
@@ -60,6 +62,42 @@ class _GenjaModel(BaseModel):
 
     def __getitem__(self, key: str) -> Any:
         return getattr(self, key)
+
+
+class ConnectionFailureKind(str, Enum):
+    """Retry eligibility of an opening failure, established from backend errors."""
+
+    TRANSIENT = "transient"
+    """Temporary failure eligible for retry after safe cleanup, within limits."""
+    PERMANENT = "permanent"
+    """Failure that another attempt with the same configuration cannot resolve."""
+    UNCLASSIFIED = "unclassified"
+    """Unknown retry eligibility; opening stops conservatively."""
+
+
+class ConnectionOpenError(Exception):
+    """Classified failure raised by synchronous or async connection ``open()``.
+
+    Use backend error information to choose a kind and omit secrets from messages.
+    Classification alone does not establish safe termination or cleanup.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: ConnectionFailureKind = ConnectionFailureKind.UNCLASSIFIED,
+    ) -> None:
+        """Create an opening error; ``kind`` must be a ConnectionFailureKind."""
+        if not isinstance(kind, ConnectionFailureKind):
+            raise TypeError("kind must be a ConnectionFailureKind")
+        super().__init__(message)
+        self._kind = kind
+
+    @property
+    def kind(self) -> ConnectionFailureKind:
+        """Backend-established retry eligibility of this opening failure."""
+        return self._kind
 
 
 class ConnectionKey(_GenjaModel):
@@ -102,7 +140,11 @@ class ConnectionBase(ABC):
         self,
         params: ResolvedConnectionParams,
     ) -> None | Awaitable[None]:
-        """Open the connection using resolved inventory parameters."""
+        """Open using resolved inventory parameters; raise ConnectionOpenError on failure.
+
+        Other exceptions have unclassified retry eligibility. Return only after
+        local opening work completes; do not leave detached opening work active.
+        """
         ...
 
     def execute_command(self, command: str) -> str | Awaitable[str]:
@@ -146,6 +188,8 @@ class ConnectionPluginBase(PluginBase):
 
 
 __all__ = [
+    "ConnectionFailureKind",
+    "ConnectionOpenError",
     "ConnectionKey",
     "ResolvedConnectionParams",
     "ConnectionBase",

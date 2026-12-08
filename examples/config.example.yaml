@@ -33,6 +33,9 @@ runner:
   max_task_depth: 10
   # Maximum connection attempts. Defaults to 3.
   max_connection_attempts: 3
+  # Cumulative cleanup observation seconds per task-host. Tune cautiously for
+  # backend latency; this wait does not guarantee clean connection termination.
+  cleanup_timeout: 5
   # Optional plugin-specific settings.
   options: {}
 

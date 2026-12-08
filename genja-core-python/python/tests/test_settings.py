@@ -4,6 +4,70 @@ import genja
 import pytest
 
 
+def test_runner_rejects_zero_connection_attempts():
+    with pytest.raises(
+        ValueError, match="max_connection_attempts must be greater than zero"
+    ):
+        genja.RunnerConfig(max_connection_attempts=0)
+
+
+def test_runner_connection_timeout_defaults_and_preserves_runner_switch():
+    assert genja.RunnerConfig().connection_timeout is None
+    assert genja.RunnerConfig(connection_timeout=None).connection_timeout is None
+    settings = genja.Settings(runner=genja.RunnerConfig(connection_timeout=0.25))
+    assert settings.runner.connection_timeout == 0.25
+    assert "connection_timeout=Some(0.25)" in repr(settings.runner)
+    runtime = genja.Genja.from_hosts({}, settings=settings).with_runner("serial")
+    assert runtime.settings().runner.connection_timeout == 0.25
+
+
+def test_runner_switch_preserves_task_deadline_and_retry_settings():
+    settings = genja.Settings(
+        runner=genja.RunnerConfig(
+            task_timeout=3.0,
+            task_retry=genja.RunnerTaskRetryConfig(
+                allow=True, max_attempts=4, delay_ms=7
+            ),
+            connection_timeout=0.25,
+            cleanup_timeout=0.5,
+        )
+    )
+    runtime = genja.Genja.from_hosts({}, settings=settings).with_runner("serial")
+    runner = runtime.settings().runner
+    assert runner.task_timeout == 3.0
+    assert runner.task_retry.allow is True
+    assert runner.task_retry.max_attempts == 4
+    assert runner.task_retry.delay_ms == 7
+    assert runner.connection_timeout == 0.25
+    assert runner.cleanup_timeout == 0.5
+
+
+@pytest.mark.parametrize(
+    "value", [0, -1, True, False, float("nan"), float("inf"), 1e100, 1e-100, "bad"]
+)
+def test_runner_connection_timeout_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="connection_timeout"):
+        genja.RunnerConfig(connection_timeout=value)
+
+
+def test_runner_cleanup_timeout_defaults_and_preserves_runner_switch():
+    assert genja.RunnerConfig().cleanup_timeout == 5.0
+    assert genja.RunnerConfig(cleanup_timeout=None).cleanup_timeout == 5.0
+    settings = genja.Settings(runner=genja.RunnerConfig(cleanup_timeout=0.25))
+    assert settings.runner.cleanup_timeout == 0.25
+    assert "cleanup_timeout=0.25" in repr(settings.runner)
+    runtime = genja.Genja.from_hosts({}, settings=settings).with_runner("serial")
+    assert runtime.settings().runner.cleanup_timeout == 0.25
+
+
+@pytest.mark.parametrize(
+    "value", [0, -1, True, False, float("nan"), float("inf"), 1e100, 1e-100, "bad"]
+)
+def test_runner_cleanup_timeout_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="cleanup_timeout"):
+        genja.RunnerConfig(cleanup_timeout=value)
+
+
 def test_settings_from_file_loads_yaml():
     settings_file = Path(__file__).parent / "fixtures" / "settings.yaml"
     settings = genja.Settings.from_file(str(settings_file))

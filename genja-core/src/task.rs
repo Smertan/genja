@@ -20,6 +20,9 @@
 //!   of execution results for tasks and their sub-tasks across all hosts.
 //! - **Rich Metadata**: Tasks can attach detailed metadata including per-host execution
 //!   timing, retry state, warnings, messages, diffs, and custom data to their results.
+//!   Optional `execution_metadata.connection` summaries retain initial connection
+//!   attempts, cache reuse, recovery, and cleanup observations after success or failure.
+//!   Existing top-level attempt fields count task execution only.
 //! - **Retry Policies**: [`TaskRetryPolicy`] receives a read-only
 //!   [`TaskRetryContext`] and returns a [`TaskRetryDecision`]. Built-in
 //!   [`NoRetry`], [`FixedRetry`], and [`ExponentialRetry`] implementations
@@ -640,7 +643,7 @@
 //!
 //! Tasks can define sub-tasks that execute after the parent task completes. This
 //!
-use crate::inventory::{Connection, Host};
+use crate::inventory::{Connection, ConnectionCleanupBudget, ConnectionOpenOptions, Host};
 use crate::settings::RunnerConfig;
 use crate::types::{CustomTreeMap, NatString};
 use async_recursion::async_recursion;
@@ -1294,6 +1297,8 @@ enum HostTaskOutcomeHumanJson<'a> {
 
 #[derive(Serialize)]
 struct HostExecutionMetadataHumanJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<crate::inventory::ConnectionExecutionMetadata>,
     started_at: Option<String>,
     finished_at: Option<String>,
     duration: Option<String>,
@@ -1432,6 +1437,7 @@ impl<'a> From<&'a HostTaskOutcome> for HostTaskOutcomeHumanJson<'a> {
 impl From<&HostExecutionMetadata> for HostExecutionMetadataHumanJson {
     fn from(metadata: &HostExecutionMetadata) -> Self {
         Self {
+            connection: metadata.connection().cloned(),
             started_at: metadata.started_at_display(),
             finished_at: metadata.finished_at_display(),
             duration: metadata.duration_display(),
@@ -1934,6 +1940,7 @@ impl TaskResults {
 /// - [`HostTaskOutcome`] stores whether the task passed, failed, or was skipped, along with
 ///   the corresponding payload.
 /// - [`HostExecutionMetadata`] stores execution timing and retry attempt data for that host.
+///   Its optional connection section records initial setup independently of task retries.
 ///
 /// This keeps success and failure payloads focused on task semantics, while the surrounding
 /// host result carries cross-cutting execution metadata.
@@ -1978,8 +1985,14 @@ pub enum HostTaskOutcome {
     Skipped(TaskSkip),
 }
 
+/// Timing and task retry metadata, with optional independent connection diagnostics.
+///
+/// The `connection` section is omitted from JSON when setup was not observed;
+/// task attempt fields stay at the top level and session replacements remain separate.
 #[derive(Debug, Clone, Serialize)]
 pub struct HostExecutionMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<crate::inventory::ConnectionExecutionMetadata>,
     started_at: Option<SystemTime>,
     finished_at: Option<SystemTime>,
     duration_ns: Option<u128>,
@@ -1994,6 +2007,7 @@ pub struct HostExecutionMetadata {
 impl Default for HostExecutionMetadata {
     fn default() -> Self {
         Self {
+            connection: None,
             started_at: None,
             finished_at: None,
             duration_ns: None,
@@ -2008,6 +2022,20 @@ impl Default for HostExecutionMetadata {
 }
 
 impl HostExecutionMetadata {
+    /// Initial connection summary, independent of task attempts and replacement sessions.
+    pub fn connection(&self) -> Option<&crate::inventory::ConnectionExecutionMetadata> {
+        self.connection.as_ref()
+    }
+
+    /// Attach initial connection diagnostics without altering task retry metadata.
+    pub fn with_connection(
+        mut self,
+        connection: crate::inventory::ConnectionExecutionMetadata,
+    ) -> Self {
+        self.connection = Some(connection);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -3898,6 +3926,7 @@ async fn verify_after_retries(
 /// Record a host result after an early exit or the completed retry lifecycle.
 enum HostResultCompletion {
     BeforeAttempts,
+    ConnectionBeforeAttempts,
     DeadlineBeforeAttempts,
     AfterRetries {
         attempts: usize,
@@ -3908,6 +3937,8 @@ enum HostResultCompletion {
 /// Shared host, timing, and processor inputs used when recording a result.
 #[derive(Clone, Copy)]
 struct HostResultRecording<'a> {
+    connection_options: &'a ConnectionOpenOptions,
+    cleanup_budget: &'a ConnectionCleanupBudget,
     hostname: &'a str,
     started_at: SystemTime,
     processor_context: &'a TaskProcessorContext,
@@ -3940,6 +3971,8 @@ fn record_host_result(
     completion: HostResultCompletion,
 ) -> Result<(), crate::GenjaError> {
     let HostResultRecording {
+        connection_options,
+        cleanup_budget: _,
         hostname,
         started_at,
         processor_context,
@@ -3974,9 +4007,13 @@ fn record_host_result(
     }
 
     let status = host_result.status();
+    if let Some(connection) = connection_options.execution_metadata() {
+        host_result.execution_metadata.connection = Some(connection);
+    }
     let (attempts, retry_exhausted) = match completion {
         HostResultCompletion::BeforeAttempts => (1, false),
-        HostResultCompletion::DeadlineBeforeAttempts => (0, false),
+        HostResultCompletion::DeadlineBeforeAttempts
+        | HostResultCompletion::ConnectionBeforeAttempts => (0, false),
         HostResultCompletion::AfterRetries { attempts, settings } => (
             attempts,
             !is_deadline_timeout_result(&host_result)
@@ -4575,9 +4612,6 @@ struct AsyncTaskControl {
     work_state: Option<Arc<AsyncWorkState>>,
 }
 
-/// Maximum time spent observing local cleanup after a task deadline expires.
-const TASK_TIMEOUT_CLEANUP_GRACE: Duration = Duration::from_secs(5);
-
 /// Completion signal for async work scheduled outside the Rust task future.
 ///
 /// A bridge registers before scheduling work and marks completion only after
@@ -4740,6 +4774,7 @@ async fn observe_timeout_cleanup(
     resolver: Option<&dyn TaskConnectionResolver>,
     connection: Option<Arc<Mutex<dyn Connection>>>,
     async_work_state: Option<&AsyncWorkState>,
+    cleanup_budget: &ConnectionCleanupBudget,
 ) {
     if !is_deadline_timeout_result(result) {
         return;
@@ -4758,7 +4793,7 @@ async fn observe_timeout_cleanup(
     let cleanup_started = Instant::now();
     let external_work_started = async_work_state.is_some_and(AsyncWorkState::was_started);
     let external_work_finished = match async_work_state.filter(|state| state.was_started()) {
-        Some(state) => timeout(TASK_TIMEOUT_CLEANUP_GRACE, state.wait_finished())
+        Some(state) => timeout(cleanup_budget.remaining(), state.wait_finished())
             .await
             .is_ok(),
         None => true,
@@ -4775,13 +4810,16 @@ async fn observe_timeout_cleanup(
     let close_requested = close_receiver.is_some();
     let close_observed = match close_receiver {
         Some(receiver) => timeout(
-            TASK_TIMEOUT_CLEANUP_GRACE.saturating_sub(cleanup_started.elapsed()),
+            cleanup_budget
+                .remaining()
+                .saturating_sub(cleanup_started.elapsed()),
             receiver,
         )
         .await
         .is_ok_and(|result| result.unwrap_or(false)),
         None => false,
     };
+    cleanup_budget.record(cleanup_started.elapsed());
     if external_work_finished && (close_observed || task.get_connection_key(hostname).is_none()) {
         if let Some(resolver) = resolver {
             resolver.clear_host_unavailable_after_timeout(hostname);
@@ -4807,8 +4845,8 @@ async fn observe_timeout_cleanup(
             }
             details["connection_close_requested"] = json!(close_requested);
             details["connection_close_observed"] = json!(close_observed);
-            details["cleanup_grace_seconds"] = json!(TASK_TIMEOUT_CLEANUP_GRACE.as_secs_f64());
-            details["cleanup_elapsed_seconds"] = json!(cleanup_started.elapsed().as_secs_f64());
+            details["cleanup_grace_seconds"] = json!(cleanup_budget.limit().as_secs_f64());
+            details["cleanup_elapsed_seconds"] = json!(cleanup_budget.elapsed().as_secs_f64());
             details["external_state_known"] = json!(false);
         }
     }
@@ -4833,6 +4871,7 @@ struct TaskNodeContext<'a> {
 
 /// Retry and timeout inputs inherited or overridden by a task node.
 struct TaskPolicyInputs {
+    connection_options: ConnectionOpenOptions,
     retry_defaults: RetryDefaults,
     runner_task_timeout: Option<Duration>,
     root_policy_override: Option<Arc<dyn TaskRetryPolicy>>,
@@ -4842,6 +4881,7 @@ struct TaskPolicyInputs {
 /// Parent position and execution defaults passed to each child task.
 #[derive(Clone)]
 struct SubTaskContext {
+    connection_options: ConnectionOpenOptions,
     parent_depth: usize,
     run_options: TaskRunOptions,
     retry_defaults: RetryDefaults,
@@ -4927,6 +4967,56 @@ enum InitialConnectionResolution {
     },
 }
 
+/// Convert a managed opening failure into its final host result and completion kind.
+fn finish_connection_failure(
+    error: crate::inventory::ConnectionOpenError,
+    deadline: Option<TaskDeadline>,
+) -> InitialConnectionResolution {
+    let overall_timeout = error.task_deadline_expired;
+    let attempt_timeout = error.attempt_timeout;
+    let confirmed = error.local_termination_confirmed;
+    let attempts = error.attempts;
+    let cleanup_elapsed = error.cleanup_elapsed;
+    let mut result = if overall_timeout {
+        task_deadline_failure(
+            deadline.expect("managed task deadline requires a cutoff"),
+            "connection_setup",
+            0,
+            confirmed,
+        )
+    } else {
+        HostTaskResult::failed(
+            TaskFailure::new(error)
+                .with_kind(if attempt_timeout {
+                    TaskFailureKind::Timeout
+                } else {
+                    TaskFailureKind::Connection
+                })
+                .with_details(json!({"phase": "connection_setup", "deadline_expired": false})),
+        )
+    };
+    if let HostTaskOutcome::Failed(failure) = &mut result.outcome {
+        let details = failure
+            .details
+            .as_mut()
+            .expect("connection failure details");
+        details["connection_attempts"] = json!(attempts);
+        details["connection_timeout_expired"] = json!(attempt_timeout);
+        details["local_termination_confirmed"] = json!(confirmed);
+        details["cleanup_elapsed_seconds"] = json!(cleanup_elapsed.as_secs_f64());
+        details["external_state_known"] = json!(false);
+    }
+    InitialConnectionResolution::Finished {
+        result: Box::new(result),
+        finished_at: SystemTime::now(),
+        completion: if overall_timeout {
+            HostResultCompletion::DeadlineBeforeAttempts
+        } else {
+            HostResultCompletion::ConnectionBeforeAttempts
+        },
+    }
+}
+
 /// Resolve one initial connection and finish deadline or resolver failures.
 async fn resolve_initial_connection(
     task: &dyn Task,
@@ -4934,67 +5024,17 @@ async fn resolve_initial_connection(
     resolver: Option<&dyn TaskConnectionResolver>,
     deadline: Option<TaskDeadline>,
     async_work_state: Option<&AsyncWorkState>,
+    options: &ConnectionOpenOptions,
 ) -> InitialConnectionResolution {
     let connection = if let Some(resolver) = resolver {
-        match within_deadline(deadline, resolver.resolve_task_connection(task, hostname)).await {
-            Ok(Ok(connection)) => connection,
-            Err(()) => {
-                let mut result = task_deadline_failure(
-                    deadline.expect("expired connection requires a deadline"),
-                    "connection_setup",
-                    0,
-                    false,
-                );
-                let finished_at = SystemTime::now();
-                observe_timeout_cleanup(
-                    &mut result,
-                    task,
-                    hostname,
-                    Some(resolver),
-                    None,
-                    async_work_state,
-                )
-                .await;
-                return InitialConnectionResolution::Finished {
-                    result: Box::new(result),
-                    finished_at,
-                    completion: HostResultCompletion::DeadlineBeforeAttempts,
-                };
-            }
-            Ok(Err(error)) => {
-                let finished_at = SystemTime::now();
-                warn!(
-                    "task '{}' failed to open connection for host '{}': {}",
-                    task.name(),
-                    hostname,
-                    error
-                );
-
-                let mut result = deadline_failure_if_expired(deadline, "connection_setup", 0, true)
-                    .unwrap_or_else(|| {
-                        HostTaskResult::failed(
-                            TaskFailure::new(error).with_kind(TaskFailureKind::Connection),
-                        )
-                    });
-                observe_timeout_cleanup(
-                    &mut result,
-                    task,
-                    hostname,
-                    Some(resolver),
-                    None,
-                    async_work_state,
-                )
-                .await;
-                let completion = if is_deadline_timeout_result(&result) {
-                    HostResultCompletion::DeadlineBeforeAttempts
-                } else {
-                    HostResultCompletion::BeforeAttempts
-                };
-                return InitialConnectionResolution::Finished {
-                    result: Box::new(result),
-                    finished_at,
-                    completion,
-                };
+        match resolver
+            .resolve_task_connection(task, hostname, options)
+            .await
+        {
+            Ok(connection) => connection,
+            Err(error) => {
+                options.record_failure(&error);
+                return finish_connection_failure(error, deadline);
             }
         }
     } else {
@@ -5010,6 +5050,7 @@ async fn resolve_initial_connection(
             resolver,
             connection.clone(),
             async_work_state,
+            &options.cleanup,
         )
         .await;
         return InitialConnectionResolution::Finished {
@@ -5049,6 +5090,7 @@ async fn finalize_after_retries(
         resolver,
         connection_for_cleanup.clone(),
         async_work_state.as_deref(),
+        recording.cleanup_budget,
     )
     .await;
 
@@ -5068,6 +5110,7 @@ async fn finalize_after_retries(
             resolver,
             connection_for_cleanup,
             async_work_state.as_deref(),
+            recording.cleanup_budget,
         )
         .await;
     }
@@ -5662,12 +5705,22 @@ pub trait TaskConnectionResolver: Send + Sync {
     ///
     /// Implementations should return `Ok(None)` when the task does not declare a
     /// connection. When a connection is declared, the returned connection should be
-    /// ready for the task runtime context to use.
+    /// ready for the task runtime context to use. Preserve backend failure
+    /// classification; use `ConnectionOpenError::from(message)` when unknown.
+    ///
+    /// Enforce the supplied opening limits and overall deadline, excluding lock
+    /// waits and cache reuse from per-attempt budgets. Retain ownership of opening
+    /// and cleanup work after timeout or caller cancellation. Delegate managed
+    /// opening to `ConnectionManager::open_connection_with_options`; preserve its
+    /// errors and mark the host unavailable when local termination is unconfirmed.
+    /// Task execution relies on this method to enforce setup deadlines so it does
+    /// not interrupt bounded cleanup with a second timeout wrapper.
     async fn resolve_task_connection(
         &self,
         task: &dyn Task,
         hostname: &str,
-    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError>;
+        options: &crate::inventory::ConnectionOpenOptions,
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>;
 
     /// Replace the connection required by `task` for `hostname`.
     ///
@@ -6048,6 +6101,7 @@ impl TaskDefinition {
             run_options,
             RetryDefaults::default(),
             None,
+            ConnectionOpenOptions::default(),
         )
         .await
     }
@@ -6088,6 +6142,7 @@ impl TaskDefinition {
             run_options,
             RetryDefaults::default(),
             None,
+            ConnectionOpenOptions::default(),
         )
         .await
     }
@@ -6131,6 +6186,14 @@ impl TaskDefinition {
             run_options,
             RetryDefaults::from(runner_config),
             runner_config.task_timeout(),
+            ConnectionOpenOptions {
+                max_attempts: runner_config.max_connection_attempts(),
+                timeout: runner_config.connection_timeout(),
+                cleanup: Arc::new(ConnectionCleanupBudget::new(
+                    runner_config.cleanup_timeout(),
+                )),
+                ..Default::default()
+            },
         )
         .await
     }
@@ -6145,6 +6208,7 @@ impl TaskDefinition {
         run_options: TaskRunOptions,
         mut retry_defaults: RetryDefaults,
         runner_task_timeout: Option<Duration>,
+        connection_options: ConnectionOpenOptions,
     ) -> Result<(), crate::GenjaError> {
         if let Some(policy) = &self.retry_policy_fallback {
             retry_defaults =
@@ -6166,6 +6230,7 @@ impl TaskDefinition {
                 run_options,
             },
             TaskPolicyInputs {
+                connection_options,
                 retry_defaults,
                 runner_task_timeout,
                 root_policy_override: self.retry_policy_override.as_ref().map(Arc::clone),
@@ -6256,6 +6321,7 @@ impl TaskDefinition {
             run_options,
         } = node;
         let TaskPolicyInputs {
+            mut connection_options,
             retry_defaults,
             runner_task_timeout,
             root_policy_override,
@@ -6280,6 +6346,12 @@ impl TaskDefinition {
             deadline,
             work_state: async_work_state,
         } = preflight_task_timeout(task.as_ref(), run_options, runner_task_timeout)?;
+        connection_options.deadline =
+            deadline.map(|deadline| (deadline.started_at + deadline.limit).into_std());
+        connection_options.cleanup = Arc::new(ConnectionCleanupBudget::new(
+            connection_options.cleanup.limit(),
+        ));
+        connection_options.metadata = Arc::default();
         let started_at = SystemTime::now();
         if let Some(deadline) = deadline {
             trace!(
@@ -6307,6 +6379,7 @@ impl TaskDefinition {
             .map(ResolvedRetryPolicy::Custom)
             .unwrap_or_else(|| ResolvedRetryPolicy::for_config(retry_config, &retry_defaults));
         let sub_task_context = SubTaskContext {
+            connection_options: connection_options.clone(),
             parent_depth: depth,
             run_options,
             retry_defaults: retry_defaults.with_policy(retry_policy.clone()),
@@ -6316,6 +6389,8 @@ impl TaskDefinition {
             TaskProcessorContext::new(task.name(), parent_task_name, depth, Some(hostname));
         let processors = Self::resolve_processors(processor_resolver, &processor_names)?;
         let recording = HostResultRecording {
+            connection_options: &connection_options,
+            cleanup_budget: &connection_options.cleanup,
             hostname,
             started_at,
             processor_context: &processor_context,
@@ -6334,6 +6409,7 @@ impl TaskDefinition {
                 connection_resolver,
                 None,
                 async_work_state.as_deref(),
+                &connection_options.cleanup,
             )
             .await;
             Self::finish_early_result(
@@ -6367,6 +6443,7 @@ impl TaskDefinition {
                 connection_resolver,
                 None,
                 async_work_state.as_deref(),
+                &connection_options.cleanup,
             )
             .await;
             let completion = if is_deadline_timeout_result(&host_result) {
@@ -6396,6 +6473,7 @@ impl TaskDefinition {
             connection_resolver,
             deadline,
             async_work_state.as_deref(),
+            &connection_options,
         )
         .await
         {
@@ -6512,7 +6590,10 @@ impl TaskDefinition {
             recording,
             completion,
         } = early;
-        let may_continue = matches!(completion, HostResultCompletion::BeforeAttempts);
+        let may_continue = matches!(
+            completion,
+            HostResultCompletion::BeforeAttempts | HostResultCompletion::ConnectionBeforeAttempts
+        );
         record_host_result(results, result, finished_at, recording, completion)?;
         let may_continue = may_continue
             && !results
@@ -6555,6 +6636,7 @@ impl TaskDefinition {
         sub_task_context: SubTaskContext,
     ) -> Result<(), crate::GenjaError> {
         let SubTaskContext {
+            connection_options,
             parent_depth,
             run_options,
             retry_defaults,
@@ -6635,6 +6717,7 @@ impl TaskDefinition {
                     run_options,
                 },
                 TaskPolicyInputs {
+                    connection_options: connection_options.clone(),
                     retry_defaults: retry_defaults.clone(),
                     runner_task_timeout,
                     root_policy_override: None,
@@ -7067,7 +7150,10 @@ mod tests {
             self.alive
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), crate::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -7092,7 +7178,10 @@ mod tests {
             self.alive
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), crate::inventory::ConnectionOpenError> {
             self.alive = true;
             Ok(())
         }
@@ -7115,7 +7204,11 @@ mod tests {
             &self,
             _task: &dyn Task,
             _hostname: &str,
-        ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError> {
+            _options: &crate::inventory::ConnectionOpenOptions,
+        ) -> Result<
+            Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+            crate::inventory::ConnectionOpenError,
+        > {
             Ok(None)
         }
     }
@@ -7126,7 +7219,11 @@ mod tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError> {
+            _options: &crate::inventory::ConnectionOpenOptions,
+        ) -> Result<
+            Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+            crate::inventory::ConnectionOpenError,
+        > {
             self.resolve_calls.fetch_add(1, Ordering::SeqCst);
             let Some(key) = task.get_connection_key(hostname) else {
                 return Ok(None);
@@ -7165,7 +7262,11 @@ mod tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError> {
+            _options: &crate::inventory::ConnectionOpenOptions,
+        ) -> Result<
+            Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+            crate::inventory::ConnectionOpenError,
+        > {
             let Some(key) = task.get_connection_key(hostname) else {
                 return Ok(None);
             };
@@ -8325,12 +8426,15 @@ mod tests {
                 &self,
                 task: &dyn Task,
                 _hostname: &str,
-            ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError>
-            {
+                _options: &crate::inventory::ConnectionOpenOptions,
+            ) -> Result<
+                Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+                crate::inventory::ConnectionOpenError,
+            > {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if task.name() == "parent" {
-                    Err(crate::GenjaError::Message(
-                        "initial connection failed".into(),
+                    Err(crate::inventory::ConnectionOpenError::from(
+                        "initial connection failed",
                     ))
                 } else {
                     Ok(None)
@@ -8369,7 +8473,7 @@ mod tests {
             let failure = parent_result.failure().expect("connection failure");
             assert!(matches!(failure.kind(), TaskFailureKind::Connection));
             assert!(failure.message().contains("initial connection failed"));
-            assert_eq!(parent_result.execution_metadata().attempts(), 1);
+            assert_eq!(parent_result.execution_metadata().attempts(), 0);
             assert!(!parent_result.execution_metadata().retried());
             assert!(!parent_result.execution_metadata().retry_exhausted());
             assert!(parent_result.execution_metadata().started_at().is_some());
@@ -8470,8 +8574,11 @@ mod tests {
                 &self,
                 _task: &dyn Task,
                 _hostname: &str,
-            ) -> Result<Option<Arc<tokio::sync::Mutex<dyn Connection>>>, crate::GenjaError>
-            {
+                _options: &crate::inventory::ConnectionOpenOptions,
+            ) -> Result<
+                Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
+                crate::inventory::ConnectionOpenError,
+            > {
                 self.unavailable.store(1, Ordering::SeqCst);
                 Ok(None)
             }
@@ -10925,7 +11032,10 @@ mod deadline_tests {
         fn is_alive(&self) -> bool {
             true
         }
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), crate::inventory::ConnectionOpenError> {
             Ok(())
         }
         fn close(&mut self) -> ConnectionKey {
@@ -10952,7 +11062,9 @@ mod deadline_tests {
             &self,
             _task: &dyn Task,
             _hostname: &str,
-        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError> {
+            _options: &crate::inventory::ConnectionOpenOptions,
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
             panic!("blocking task timeout must be rejected before connection setup")
         }
     }
@@ -10963,7 +11075,9 @@ mod deadline_tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError> {
+            _options: &crate::inventory::ConnectionOpenOptions,
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
             Ok(task.get_connection_key(hostname).map(|key| {
                 Arc::new(Mutex::new(TimedConnection {
                     key,
@@ -10991,8 +11105,23 @@ mod deadline_tests {
             &self,
             task: &dyn Task,
             hostname: &str,
-        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::GenjaError> {
-            sleep(self.initial_delay).await;
+            options: &crate::inventory::ConnectionOpenOptions,
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
+            if let Some(deadline) = options.deadline {
+                if tokio::time::timeout_at(deadline.into(), sleep(self.initial_delay))
+                    .await
+                    .is_err()
+                {
+                    let mut error = crate::inventory::ConnectionOpenError::from(
+                        "task deadline expired during test connection setup",
+                    );
+                    error.task_deadline_expired = true;
+                    return Err(error);
+                }
+            } else {
+                sleep(self.initial_delay).await;
+            }
             Ok(task.get_connection_key(hostname).map(|key| {
                 Arc::new(Mutex::new(TimedConnection {
                     key,
@@ -11276,6 +11405,56 @@ mod deadline_tests {
         assert_eq!(details["connection_close_observed"], false);
         assert_eq!(details["external_state_known"], false);
         assert!(details["cleanup_elapsed_seconds"].as_f64().unwrap() < 5.0);
+    }
+
+    #[test]
+    fn runner_cleanup_timeout_controls_observation_and_diagnostics() {
+        let mut task = TimedTask::new("configured_cleanup");
+        task.verification = Some(SessionVerificationConfig::new(1, 0));
+        task.start_delay = Duration::from_millis(200);
+        let resolver = TimedResolver {
+            initial_delay: Duration::ZERO,
+            replacement_delay: Duration::ZERO,
+            close_delay: Duration::from_millis(200),
+            replacements: Arc::new(AtomicUsize::new(0)),
+            unavailable_hosts: std::sync::Mutex::new(std::collections::HashSet::new()),
+        };
+        let config = RunnerConfig::builder()
+            .task_timeout(Duration::from_millis(10))
+            .cleanup_timeout(Duration::from_millis(20))
+            .build();
+        let definition = TaskDefinition::new(task);
+        let mut results = TaskResults::new("configured_cleanup");
+        Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(definition.start_with_connection_resolver_and_runner_config(
+                "router1",
+                &Host::builder().build(),
+                &mut results,
+                Some(&resolver),
+                &config,
+                0,
+            ))
+            .unwrap();
+        let details = results
+            .host_result("router1")
+            .unwrap()
+            .failure()
+            .unwrap()
+            .details()
+            .unwrap();
+        assert_eq!(details["cleanup_grace_seconds"], 0.02);
+        let cleanup_elapsed = details["cleanup_elapsed_seconds"]
+            .as_f64()
+            .expect("cleanup elapsed seconds must be reported as a number");
+        assert!(cleanup_elapsed.is_finite());
+        // Cleanup exhausted its budget; scheduling may make the observed wait longer.
+        assert!(cleanup_elapsed >= config.cleanup_timeout().as_secs_f64());
+        assert_eq!(details["connection_close_observed"], false);
+        assert_eq!(details["external_state_known"], false);
+        assert!(resolver.host_unavailable_after_timeout("router1"));
     }
 
     #[test]

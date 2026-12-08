@@ -14,7 +14,10 @@ use std::time::Duration;
 /// `max_task_depth`, and `max_connection_attempts` control built-in runner
 /// behavior. `task_retry` carries runner-level task retry defaults and `options`
 /// carries plugin-specific JSON for custom runners. `task_timeout` is an optional
-/// per-task, per-host limit in seconds.
+/// per-task, per-host limit in seconds. `connection_timeout` bounds each initial
+/// opening attempt on managed connection paths, excluding shared access waits.
+/// `cleanup_timeout` bounds cumulative cleanup observation per task-host, with a
+/// five-second default. It does not guarantee clean connection termination.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -22,7 +25,20 @@ pub struct RunnerConfig {
     options: serde_json::Value,
     worker_count: Option<usize>,
     max_task_depth: usize,
+    #[serde(deserialize_with = "deserialize_connection_attempts")]
     max_connection_attempts: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_connection_timeout"
+    )]
+    connection_timeout: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_cleanup_timeout"
+    )]
+    cleanup_timeout: Option<f64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -44,6 +60,8 @@ impl Default for RunnerConfig {
             worker_count: None,
             max_task_depth: get_runner_max_task_depth_default(),
             max_connection_attempts: get_runner_max_connection_attempts_default(),
+            connection_timeout: None,
+            cleanup_timeout: None,
             task_timeout: None,
             task_retry: default_retry_config(),
         }
@@ -71,8 +89,28 @@ impl RunnerConfig {
         self.max_task_depth
     }
 
+    /// Return the total initial connection attempt limit, including the first.
+    ///
+    /// Managed connections retry transient failures after confirmed cleanup.
     pub fn max_connection_attempts(&self) -> usize {
         self.max_connection_attempts
+    }
+
+    /// Return the configured per-connection-attempt timeout.
+    ///
+    /// Managed opening excludes shared access waits and live cache reuse.
+    pub fn connection_timeout(&self) -> Option<Duration> {
+        self.connection_timeout.map(Duration::from_secs_f64)
+    }
+
+    /// Maximum cumulative cleanup observation per task-host; defaults to five seconds.
+    ///
+    /// Tune cautiously for backend cleanup latency. This bounds observation, not
+    /// termination: expiry can leave local work active and the host unavailable.
+    pub fn cleanup_timeout(&self) -> Duration {
+        self.cleanup_timeout
+            .map(Duration::from_secs_f64)
+            .unwrap_or(crate::inventory::ConnectionCleanupBudget::DEFAULT_LIMIT)
     }
 
     /// Return the optional per-task, per-host timeout for async tasks.
@@ -114,6 +152,8 @@ pub struct RunnerConfigBuilder {
     worker_count: Option<usize>,
     max_task_depth: Option<usize>,
     max_connection_attempts: Option<usize>,
+    connection_timeout: Option<Duration>,
+    cleanup_timeout: Option<Duration>,
     task_timeout: Option<Duration>,
     task_retry: Option<TaskRetryConfig>,
 }
@@ -139,18 +179,58 @@ impl RunnerConfigBuilder {
         self
     }
 
+    /// Set the total initial connection attempt limit, including the first.
+    ///
+    /// # Panics
+    /// Panics when the limit is zero.
     pub fn max_connection_attempts(mut self, max_connection_attempts: usize) -> Self {
+        assert!(
+            max_connection_attempts > 0,
+            "max_connection_attempts must be greater than zero"
+        );
         self.max_connection_attempts = Some(max_connection_attempts);
         self
     }
 
+    /// Set a timeout for each managed initial connection opening attempt.
+    ///
+    /// # Panics
+    /// Panics for zero or a duration that cannot be represented by the runtime clock.
+    pub fn connection_timeout(mut self, timeout: Duration) -> Self {
+        assert!(
+            valid_connection_timeout(timeout.as_secs_f64()),
+            "connection_timeout must be positive and representable by the runtime clock"
+        );
+        self.connection_timeout = Some(timeout);
+        self
+    }
+
     /// Set the optional per-task, per-host timeout.
+    ///
+    /// This is separate from cleanup observation.
     pub fn task_timeout(mut self, task_timeout: Duration) -> Self {
         assert!(
             !task_timeout.is_zero(),
             "task_timeout must be greater than zero"
         );
         self.task_timeout = Some(task_timeout);
+        self
+    }
+
+    /// Set cumulative cleanup observation time per task-host.
+    ///
+    /// Change cautiously: longer values allow slow cleanup more observation time;
+    /// shorter values return sooner but may leave completion unconfirmed. Neither
+    /// value guarantees clean termination or permits unsafe connection reuse.
+    ///
+    /// # Panics
+    /// Panics for zero or a duration unrepresentable by the runtime clock.
+    pub fn cleanup_timeout(mut self, timeout: Duration) -> Self {
+        assert!(
+            valid_connection_timeout(timeout.as_secs_f64()),
+            "cleanup_timeout must be positive and representable by the runtime clock"
+        );
+        self.cleanup_timeout = Some(timeout);
         self
     }
 
@@ -172,6 +252,8 @@ impl RunnerConfigBuilder {
                 .max_connection_attempts
                 .unwrap_or_else(get_runner_max_connection_attempts_default),
             task_timeout: self.task_timeout.map(|timeout| timeout.as_secs_f64()),
+            connection_timeout: self.connection_timeout.map(|timeout| timeout.as_secs_f64()),
+            cleanup_timeout: self.cleanup_timeout.map(|timeout| timeout.as_secs_f64()),
             task_retry: self.task_retry.unwrap_or_else(default_retry_config),
         }
     }
@@ -230,6 +312,50 @@ where
     }) {
         return Err(serde::de::Error::custom(
             "task_timeout must be a positive finite number of seconds",
+        ));
+    }
+    Ok(timeout)
+}
+
+fn valid_connection_timeout(seconds: f64) -> bool {
+    seconds.is_finite()
+        && seconds > 0.0
+        && Duration::try_from_secs_f64(seconds).is_ok_and(|duration| {
+            !duration.is_zero() && std::time::Instant::now().checked_add(duration).is_some()
+        })
+}
+
+fn deserialize_connection_timeout<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let timeout = Option::<f64>::deserialize(deserializer)?;
+    if timeout.is_some_and(|seconds| !valid_connection_timeout(seconds)) {
+        return Err(serde::de::Error::custom(
+            "connection_timeout must be positive finite seconds representable by the runtime clock",
+        ));
+    }
+    Ok(timeout)
+}
+
+fn deserialize_connection_attempts<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    let attempts = usize::deserialize(deserializer)?;
+    if attempts == 0 {
+        return Err(serde::de::Error::custom(
+            "max_connection_attempts must be greater than zero",
+        ));
+    }
+    Ok(attempts)
+}
+
+fn deserialize_cleanup_timeout<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    let timeout = Option::<f64>::deserialize(deserializer)?;
+    if timeout.is_some_and(|seconds| !valid_connection_timeout(seconds)) {
+        return Err(serde::de::Error::custom(
+            "cleanup_timeout must be positive finite seconds representable by the runtime clock",
         ));
     }
     Ok(timeout)

@@ -687,7 +687,7 @@ mod tests {
                 true
             }
 
-            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), crate::inventory::ConnectionOpenError> {
                 Ok(())
             }
 
@@ -915,8 +915,8 @@ mod tests {
                 false
             }
 
-            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
-                Err("boom".to_string())
+            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), crate::inventory::ConnectionOpenError> {
+                Err("boom".into())
             }
 
             fn close(&mut self) -> ConnectionKey {
@@ -939,7 +939,7 @@ mod tests {
         };
 
         let err = run_async(manager.open_connection(&key, &params)).unwrap_err();
-        assert_eq!(err, "boom");
+        assert_eq!(err.message(), "boom");
         let counters = manager.connection_counters_for("ssh").unwrap();
         assert_eq!(counters.create_calls, 1);
         assert_eq!(counters.open_calls, 0);
@@ -982,7 +982,7 @@ mod tests {
                 self.alive
             }
 
-            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), crate::inventory::ConnectionOpenError> {
                 self.alive = true;
                 Ok(())
             }
@@ -1076,7 +1076,7 @@ mod tests {
                 self.alive
             }
 
-            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), crate::inventory::ConnectionOpenError> {
                 if self.id == 2 {
                     self.replacement_open_started.notify_one();
                     self.replacement_open_continue.notified().await;
@@ -1192,7 +1192,7 @@ mod tests {
                 self.alive
             }
 
-            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+            async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), crate::inventory::ConnectionOpenError> {
                 let active = self.active_opens.fetch_add(1, Ordering::SeqCst) + 1;
                 self.max_active_opens.fetch_max(active, Ordering::SeqCst);
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;

@@ -41,7 +41,9 @@ Runner settings:
 - `options`: plugin-specific JSON object. Defaults to `{}`.
 - `worker_count`: optional concurrency limit for runners that support it.
 - `max_task_depth`: maximum nested task depth. Defaults to `10`.
-- `max_connection_attempts`: maximum connection attempts. Defaults to `3`.
+- `max_connection_attempts`: positive total initial opening attempt limit, including the first. Defaults to `3`.
+- `connection_timeout`: optional positive seconds per managed initial opening attempt. Defaults to `null`; fractional values are accepted through Rust, Python, and file settings.
+- `cleanup_timeout`: positive cumulative cleanup observation seconds per task-host. Defaults to `5`; fractional values are accepted through Rust, Python, and file settings.
 - `task_timeout`: optional task timeout in positive seconds for each host; fractional values such as `0.5` are accepted. Defaults to `null`.
 - `task_retry.allow`: whether task retries are allowed by default. Defaults to `false`.
 - `task_retry.max_attempts`: total number of task attempts allowed by default. Defaults to `1`.
@@ -49,9 +51,27 @@ Runner settings:
 - `task_retry.policy`: optional `no_retry`, `fixed`, or `exponential` algorithm.
 - `task_retry.factor` and `task_retry.max_delay_ms`: optional exponential multiplier and per-wait cap; when omitted with exponential retry, they default to `2` and `86400000` ms.
 
-`max_connection_attempts` is part of the shared runner configuration. The
-built-in runners pass the task connection resolver into task execution; the
-connection layer is responsible for interpreting connection retry behavior.
+`max_connection_attempts` must be positive and represents a total initial
+opening-attempt limit. Managed connections retry transient failures only after
+confirmed cleanup, with no task retry delay. Permanent and unclassified failures
+stop immediately. Cache reuse consumes no opening attempt. `connection_timeout`
+starts after shared connection access is acquired and opening is necessary;
+the overall async task deadline still includes those lock waits. The earlier
+deadline governs, with the task deadline winning a tie.
+
+A timed-out opening retains exclusive ownership until it returns and closure
+finishes. Genja observes cleanup for up to `cleanup_timeout` seconds cumulatively per
+task-host; that budget is shared with later task cleanup. Unconfirmed cleanup
+prevents another attempt and further work on the host. Connection timeout bounds
+the success wait, followed by bounded cleanup observation; it does not forcibly
+cancel backend or remote work. It applies independently of task body mode.
+Session-verification
+replacement retains its independent attempt settings and waits.
+
+Host results retain initial connection summaries under
+`execution_metadata.connection` after both success and failure. Reusing a live
+cached connection records zero opening attempts; task retry counters are at
+the top level. See [Result Formats](tasks.md#result-formats) for structured fields.
 
 For `task_timeout`, a value declared by the task takes precedence over an
 explicit `TaskRunOptions` invocation value, which overrides
@@ -71,7 +91,8 @@ In an ordered task list, each eligible later root gets a fresh deadline.
 Unconfirmed cleanup prevents later work on that host; the list's failure and
 timeout controls can also make a root ineligible.
 
-Cleanup has a maximum **five-second observation period** per affected task-host,
+Cleanup has a configurable maximum observation period (`runner.cleanup_timeout`,
+**five seconds by default**) per affected task-host,
 separate from the task deadline. Timeout details in the failed host result's
 `details` distinguish deadline expiry, cancellation requested, local completion,
 connection close requested, and whether `close()` returned. The
@@ -84,6 +105,11 @@ and its filtered views. This guard is separate from the connection cache;
 closing or evicting a cached connection does not clear an unconfirmed host.
 If cleanup is still unconfirmed when the grace period ends, that runtime keeps
 the host unavailable; it does not infer completion from elapsed time.
+
+Tune this setting cautiously for backend latency. Longer observation can
+accommodate slow cleanup; shorter observation returns sooner but may leave
+completion unconfirmed. Neither guarantees clean connection termination or
+stopped remote work. See [Settings](settings.md) for configuration examples.
 
 Timeout details include `cleanup_elapsed_seconds`, measured after the task
 deadline, and `external_state_known: false`. The Python bridge also reports

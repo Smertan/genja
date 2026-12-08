@@ -263,7 +263,7 @@ fn connection_manager_creates_connections_lazily() {
         async fn open(
             &mut self,
             _params: &genja_core::inventory::ResolvedConnectionParams,
-        ) -> Result<(), String> {
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             Ok(())
         }
 

@@ -1314,8 +1314,14 @@ impl PluginConnection for PyConnectionPlugin {
     ///
     /// Always returns `Err` with a message indicating that factory instances cannot
     /// be opened directly.
-    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
-        Err("connection plugin factory instances cannot be opened directly".to_string())
+    async fn open(
+        &mut self,
+        _params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
+        Err(genja_core::inventory::ConnectionOpenError::new(
+            genja_core::inventory::ConnectionFailureKind::Permanent,
+            "connection plugin factory instances cannot be opened directly",
+        ))
     }
 
     /// Closes the factory instance and returns a minimal connection key.
@@ -1718,8 +1724,8 @@ impl PluginConnection for PyConnectionInstance {
     ///
     /// # Returns
     ///
-    /// Returns `Ok(())` if the connection was successfully opened. Returns `Err(String)`
-    /// containing an error message if:
+    /// Returns `Ok(())` if the connection was successfully opened. Returns an
+    /// `ConnectionOpenError` retaining explicit Python classification if:
     /// - The connection instance was not successfully created (has a creation error)
     /// - The connection object is missing from the instance
     /// - The Python connection's `open()` method raises an exception
@@ -1731,14 +1737,17 @@ impl PluginConnection for PyConnectionInstance {
     /// This function will return an error if the connection instance is invalid, if the
     /// Python `open()` method fails, or if any cross-language conversion fails during
     /// the opening process.
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(
+        &mut self,
+        params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         if let Some(error) = self.create_error.as_ref() {
-            return Err(format!(
-                "failed to create python connection plugin instance: {error}"
-            ));
+            return Err(
+                format!("failed to create python connection plugin instance: {error}").into(),
+            );
         }
         let Some(connection) = self.connection.as_ref() else {
-            return Err("python connection plugin instance is missing a connection".to_string());
+            return Err("python connection plugin instance is missing a connection".into());
         };
 
         let result = Python::attach(|py| {
@@ -1748,12 +1757,12 @@ impl PluginConnection for PyConnectionInstance {
             connection
                 .call_method1("open", (params_payload,))
                 .map(Bound::unbind)
-                .map_err(|err| python_plugin_hook_string_error(py, &self.name, "open", err))
+                .map_err(|err| python_connection_open_error(py, &self.name, err))
         })?;
         resolve_python_maybe_awaitable_async(result)
             .await
             .map_err(|err| {
-                Python::attach(|py| python_plugin_hook_string_error(py, &self.name, "open", err))
+                Python::attach(|py| python_connection_open_error(py, &self.name, err))
             })?;
         Ok(())
     }
@@ -2801,6 +2810,40 @@ fn python_plugin_hook_string_error(
     python_plugin_hook_error_message(py, plugin_name, hook_name, &err)
 }
 
+/// Classify typed Python opening exceptions before rendering their traceback.
+/// Ordinary exceptions and invalid enum values remain unclassified, including
+/// exceptions with coincidentally named attributes. Handles sync and awaited errors.
+fn python_connection_open_error(
+    py: Python<'_>,
+    plugin_name: &str,
+    error: PyErr,
+) -> genja_core::inventory::ConnectionOpenError {
+    use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+    let classification = (|| -> PyResult<ConnectionFailureKind> {
+        let module = PyModule::import(py, "genja.connection")?;
+        let exception_type = module.getattr("ConnectionOpenError")?;
+        let enum_type = module.getattr("ConnectionFailureKind")?;
+        let exception = error.value(py);
+        if !exception.is_instance(&exception_type)? {
+            return Ok(ConnectionFailureKind::Unclassified);
+        }
+        let kind = exception.getattr("kind")?;
+        if !kind.is_instance(&enum_type)? {
+            return Ok(ConnectionFailureKind::Unclassified);
+        }
+        Ok(match kind.getattr("value")?.extract::<String>()?.as_str() {
+            "transient" => ConnectionFailureKind::Transient,
+            "permanent" => ConnectionFailureKind::Permanent,
+            _ => ConnectionFailureKind::Unclassified,
+        })
+    })()
+    .unwrap_or(ConnectionFailureKind::Unclassified);
+    ConnectionOpenError::new(
+        classification,
+        python_plugin_hook_error_message(py, plugin_name, "open", &error),
+    )
+}
+
 fn python_plugin_hook_genja_error(
     py: Python<'_>,
     plugin_name: &str,
@@ -2964,6 +3007,48 @@ mod tests {
                     "{name} should be exported from the real genja.connection module"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn python_connection_open_error_retains_validated_classification() {
+        use genja_core::inventory::ConnectionFailureKind;
+        init_python();
+        Python::attach(|py| {
+            let module = PyModule::import(py, "genja.connection").unwrap();
+            let error_type = module.getattr("ConnectionOpenError").unwrap();
+            let kind_type = module.getattr("ConnectionFailureKind").unwrap();
+            for (name, expected) in [
+                ("TRANSIENT", ConnectionFailureKind::Transient),
+                ("PERMANENT", ConnectionFailureKind::Permanent),
+                ("UNCLASSIFIED", ConnectionFailureKind::Unclassified),
+            ] {
+                let kwargs = pyo3::types::PyDict::new(py);
+                kwargs
+                    .set_item("kind", kind_type.getattr(name).unwrap())
+                    .unwrap();
+                let exception = error_type
+                    .call(("backend opening failure",), Some(&kwargs))
+                    .unwrap();
+                let error = python_connection_open_error(py, "test", PyErr::from_value(exception));
+                assert_eq!(error.kind(), expected);
+                assert!(error.message().contains("backend opening failure"));
+                assert!(
+                    error
+                        .message()
+                        .contains("Python plugin 'test' failed in open")
+                );
+            }
+            let exception = error_type.call1(("invalid kind",)).unwrap();
+            exception.setattr("_kind", "transient").unwrap();
+            let error = python_connection_open_error(py, "test", PyErr::from_value(exception));
+            assert_eq!(error.kind(), ConnectionFailureKind::Unclassified);
+            let error = python_connection_open_error(
+                py,
+                "test",
+                pyo3::exceptions::PyRuntimeError::new_err("ordinary"),
+            );
+            assert_eq!(error.kind(), ConnectionFailureKind::Unclassified);
         });
     }
 

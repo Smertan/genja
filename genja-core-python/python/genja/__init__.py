@@ -39,6 +39,8 @@ from .genja import (
     Tasks,
 )
 from .connection import (
+    ConnectionFailureKind,
+    ConnectionOpenError,
     ConnectionBase,
     ConnectionKey,
     ConnectionPluginBase,
@@ -95,6 +97,8 @@ assert PluginManager is _CorePluginManager
 assert Settings is _CoreSettings
 
 __all__ = [
+    "ConnectionFailureKind",
+    "ConnectionOpenError",
     "HostTaskResult",
     "IdempotencyCheckResult",
     "IdempotencyMode",

@@ -50,6 +50,117 @@ changed result and confirms that a new authenticated session can be established.
 See [Session Verification](tasks.md#session-verification) for the task metadata,
 execution conditions, and failure behavior.
 
+## Opening Errors
+
+Connection authors classify opening failures from backend error information.
+Transient failures can be retried within the configured attempt limit after safe
+cleanup. Permanent and unclassified failures stop setup. Do not infer eligibility
+from diagnostic text or include credentials in messages. Classification alone
+does not establish safe termination, cleanup, or stopped remote work.
+
+| Opening error | Handling | Retry behavior |
+| --- | --- | --- |
+| Rust `ConnectionOpenError` with `Transient`, or Python `ConnectionOpenError` with `TRANSIENT` | Preserve explicit classification. | Eligible within attempt/deadline limits after confirmed cleanup. |
+| Rust `ConnectionOpenError` with `Permanent`, or Python `ConnectionOpenError` with `PERMANENT` | Preserve explicit classification. | Stop setup. |
+| Rust string converted with `ConnectionOpenError::from(message)` or `.into()` | Classify as `Unclassified`. | Stop setup. |
+| Custom Rust error type | Author must explicitly convert it to `ConnectionOpenError`; returning it directly does not compile. | Determined by the resulting classification. |
+| Python `ConnectionOpenError` with no `kind` argument, or with `UNCLASSIFIED` | Classify as unclassified. | Stop setup. |
+| Other Python exception, such as `RuntimeError` or a custom exception | Bridge maps it to unclassified, regardless of a `kind` attribute. | Stop setup. |
+| Invalid Python `ConnectionOpenError(kind="transient")` argument | Constructor raises `TypeError`; if it escapes `open()`, the bridge treats that exception as unclassified. | Stop setup. |
+
+=== ":fontawesome-brands-rust: Rust"
+
+    `Connection::open` and `PluginConnection::open` return
+    `Result<(), ConnectionOpenError>`. The manager and task resolver preserve
+    the classification. Use `ConnectionOpenError::from(message)` or convert a
+    `String` with `.into()` when eligibility is unknown.
+
+    ```rust
+    use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+
+    let error = ConnectionOpenError::new(
+        ConnectionFailureKind::Transient,
+        "Connection service temporarily unavailable",
+    );
+    ```
+
+    `ConnectionFailureKind` provides `Transient`, `Permanent`, and `Unclassified`.
+
+=== ":fontawesome-brands-python: Python"
+
+    Import `ConnectionFailureKind` and `ConnectionOpenError` from
+    `genja.connection`. Synchronous `open()` returns `None` on success;
+    async `open()` resolves to `None`. Both raise exceptions on failure.
+
+    This example maps backend exceptions inside a connection instance's method;
+    adapt the mappings to the errors your backend establishes:
+
+    ```python
+    from genja.connection import ConnectionFailureKind, ConnectionOpenError
+
+    def open(self, params):
+        try:
+            self.client.connect(params.hostname)
+        except ConnectionRefusedError as exc:
+            raise ConnectionOpenError(
+                "Connection service temporarily unavailable",
+                kind=ConnectionFailureKind.TRANSIENT,
+            ) from exc
+        except PermissionError as exc:
+            raise ConnectionOpenError(
+                "Connection access rejected",
+                kind=ConnectionFailureKind.PERMANENT,
+            ) from exc
+    ```
+
+    Classification is preserved when an exception is raised while awaiting
+    an async opening method:
+
+    ```python
+    async def open(self, params):
+        try:
+            await self.client.connect(params.hostname)
+        except ConnectionRefusedError as exc:
+            raise ConnectionOpenError(
+                "Connection service temporarily unavailable",
+                kind=ConnectionFailureKind.TRANSIENT,
+            ) from exc
+    ```
+
+    `ConnectionOpenError("message")` defaults to
+    `ConnectionFailureKind.UNCLASSIFIED`. When constructing this exception,
+    pass an enum member such as `kind=ConnectionFailureKind.TRANSIENT`.
+    Passing a string such as `kind="transient"` raises `TypeError`.
+    The exception's read-only `kind` property returns the enum member.
+
+    If `open()` raises another exception type, such as `RuntimeError`, Genja
+    records an unclassified opening failure. Adding a `kind` attribute to an
+    unrelated exception does not classify it. Diagnostics preserve the plugin name,
+    opening hook, traceback, and chained causes; only the raised opening
+    exception determines classification.
+
+Managed initial connection setup retries explicit transient failures within
+`max_connection_attempts` and enforces `connection_timeout` when configured.
+Each failed instance is closed before another attempt; timeout cleanup has a
+bounded observation budget. Opening must return only when its local opening
+work is complete, and `close()` must finish the relevant local cleanup. Genja
+does not infer completion of detached backend work from an async signature.
+Backend-specific cancellation and remote state are not guaranteed by this limit.
+
+`runner.cleanup_timeout` configures cumulative cleanup observation per task-host,
+defaulting to five seconds. Adjust cautiously: slow cleanup may need a longer
+wait, while a shorter wait may suit reliably quick cleanup. Changing this wait
+does not guarantee clean connection termination. Budget expiry without
+confirmation retains ownership protections and blocks further host work.
+See [Settings](settings.md) for configuration and validation.
+
+Initial setup diagnostics appear under each host's `execution_metadata.connection`,
+including successful opening and live cache reuse. Cache reuse counts as zero
+opening attempts; recovered setup retains its last failure. Task execution
+attempts and session-verification replacements have independent counts. Optional
+timeout and cleanup sections distinguish observation from guaranteed termination.
+See [Result Formats](tasks.md#result-formats) for the schema and omission rules.
+
 ## Inventory Connection Options
 
 Hosts, groups, and defaults may define `connection_options`. Genja merges these
@@ -129,7 +240,7 @@ impl PluginConnection for SshPlugin {
         Box::new(SshConnection::new(key.clone()))
     }
 
-    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         panic!("open() should not be called on factory")
     }
 
@@ -171,7 +282,7 @@ impl PluginConnection for SshConnection {
         panic!("create() should not be called on connection instance")
     }
 
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         // Actual SSH connection logic would go here
         self.alive = true;
         Ok(())

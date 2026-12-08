@@ -210,7 +210,7 @@
 //!         })
 //!     }
 //!
-//!     async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), String> {
+//!     async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 //!         // Establish connection
 //!         let _ = params;
 //!         self.connected = true;
@@ -1455,7 +1455,10 @@ inventory_a = "../this/path/does/not/exist.so"
             Box::new(Self { name: self.name })
         }
 
-        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+        async fn open(
+            &mut self,
+            _params: &ResolvedConnectionParams,
+        ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
             Ok(())
         }
 

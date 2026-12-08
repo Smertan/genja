@@ -44,7 +44,7 @@ field, expected fields, and a close-match suggestion:
 unknown settings field
   section: `runner`
   field: `worker_counts`
-  expected fields: `plugin`, `options`, `worker_count`, `max_task_depth`, `max_connection_attempts`, `task_timeout`, `task_retry`
+  expected fields: `plugin`, `options`, `worker_count`, `max_task_depth`, `max_connection_attempts`, `connection_timeout`, `cleanup_timeout`, `task_timeout`, `task_retry`
   suggestion: did you mean `worker_count`?
 ```
 
@@ -454,7 +454,9 @@ runner:
 | `options` | object | `{}` | none |
 | `worker_count` | number or null | `null` | none |
 | `max_task_depth` | number | `10` | none |
-| `max_connection_attempts` | number | `3` | none |
+| `max_connection_attempts` | positive integer | `3` | none |
+| `connection_timeout` | positive finite seconds or null | `null` | none |
+| `cleanup_timeout` | positive finite seconds or null | `5` when omitted or null | none |
 | `task_timeout` | positive seconds or null | `null` | none |
 | `task_retry.allow` | boolean | `false` | none |
 | `task_retry.max_attempts` | number | `1` | none |
@@ -478,8 +480,54 @@ does not receive an explicit depth. Rust task execution APIs currently require
 an explicit depth argument. Python task execution APIs can omit `max_depth` to
 use this setting.
 
-`max_connection_attempts` is part of shared runner configuration. Connection
-plugins or connection layers are responsible for interpreting retry behavior.
+`max_connection_attempts` must be at least one and represents a total initial
+opening-attempt limit, including the first. Managed initial connections retry
+explicit transient failures after confirmed cleanup, using fresh instances.
+Permanent and unclassified failures stop immediately. Live cache reuse consumes
+no opening attempts. Connection retries do not consume task attempts, use task
+retry delays, or rerun failed task application.
+
+`connection_timeout` is accepted in settings files and the Rust `RunnerConfig`
+builder/getter and bounds each managed opening attempt. It starts after acquiring
+shared connection access, before factory creation and authentication; lock waits
+and live cache reuse do not consume this timeout. Omission adds no per-attempt
+deadline. Values must be positive, finite seconds representable by the runtime
+clock; fractional values are accepted. Python supports
+`RunnerConfig(connection_timeout=0.5)` and the read-only `connection_timeout`
+property, which returns seconds or `None`. Omission or `None` adds no per-attempt
+deadline. Switching runners preserves this setting.
+
+The overall async task deadline still includes shared-access waits and wins when
+it expires first or ties. Connection timeouts also apply to blocking task bodies.
+After interruption, Genja observes opening completion and closure within one
+cumulative cleanup budget per task-host, shared with later task
+cleanup. Unconfirmed completion stops retries and keeps the host unavailable.
+Session-verification replacement retains its
+own attempt settings and waits; `connection_timeout` does not apply to it.
+
+`cleanup_timeout` controls total cleanup observation for one task on one host.
+It defaults to five seconds and accepts positive finite seconds, including
+fractions, in Rust, Python, and file settings. Zero and unlimited waits are not
+supported. Each task/subtask gets a fresh budget; connection retry cleanup and
+later cleanup within that task share it.
+
+Change this setting cautiously to match backend latency. Increase it when
+opening or closure needs longer to finish; decrease it when a shorter observation
+wait is appropriate. Shorter waits may report completion as unconfirmed more
+often, leaving the host unavailable. A longer wait still **does not guarantee
+clean connection termination**, stopped remote work, or rollback. Genja returns
+as soon as observed cleanup finishes and retains ownership protections otherwise.
+
+```yaml
+runner:
+  cleanup_timeout: 10  # Observation budget, not a termination guarantee.
+```
+
+In Rust, use `RunnerConfig::builder().cleanup_timeout(Duration::from_secs(10))`.
+In Python, use `RunnerConfig(cleanup_timeout=10.0)`; its `cleanup_timeout` property
+reports the effective value. Switching runners preserves this setting. Timeout
+results report the configured budget as `cleanup_grace_seconds` and actual
+cumulative observation time as `cleanup_elapsed_seconds`.
 
 `task_timeout` sets the runner default for one task on one host. A task's
 declared timeout takes precedence, followed by the invocation value and then

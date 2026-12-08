@@ -29,7 +29,10 @@ impl PluginConnection for PluginA {
         Box::new(PluginA::with_key(key.clone()))
     }
 
-    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), String> {
+    async fn open(
+        &mut self,
+        _params: &ResolvedConnectionParams,
+    ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         println!("Opening connection in Plugin A");
         self.alive = true;
         Ok(())

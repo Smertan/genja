@@ -124,8 +124,9 @@ that Python child tasks it spawned or remote operations stopped.
 
 After stopping the async task future and releasing its connection lock, Genja
 attempts to close its managed connection and makes that connection unavailable
-for reuse. Cleanup has a **5-second maximum observation period per affected
-task-host**, measured separately from the task deadline. This is a limit, not
+for reuse. Cleanup has a maximum observation period per affected task-host,
+configured by `runner.cleanup_timeout` (**five seconds by default**), measured
+separately from the task deadline. This is a limit, not
 a delay: return as soon as cleanup finishes. No connection means connection
 cleanup is not applicable.
 
@@ -150,7 +151,7 @@ Keep these facts separate in optional, host-scoped timeout diagnostics:
 | Future polling stopped | Genja dropped the Rust future; this does not confirm spawned work stopped. |
 | Local termination confirmed | Genja observed completion or cancellation acknowledgement for the relevant local work; do not infer it solely from dropping a future. |
 | Connection closure | Distinguish a close request from observed completion of `close()`. |
-| Cleanup elapsed time | Time spent observing cleanup after the deadline, up to the 5-second limit. |
+| Cleanup elapsed time | Time spent observing cleanup up to the configured cumulative limit. |
 | External state | Unknown unless a completed result or later safe verification establishes it. |
 
 An interrupted active task produces a non-retryable host timeout. Connection
@@ -167,9 +168,238 @@ timeout diagnostics when no relevant interruption occurred.
 | Python async task on an unsupported bridge path | Reject before connection setup or execution. |
 | Blocking Rust or Python task with an explicit timeout | Task-declared and invocation timeouts are rejected before connection setup or task execution; a runner default is ignored. |
 | Connection close completes within the observation period | Report both the close request and observed completion, with cleanup elapsed time distinct from the task deadline. |
-| Connection close or Python work remains active after five seconds | Return with local completion unconfirmed, keep the host unavailable for the invocation, and allow independent hosts to progress. |
+| Connection close or Python work remains active after the configured observation budget | Return with local completion unconfirmed, keep the host unavailable for the invocation, and allow independent hosts to progress. |
 | Synchronous Rust invocation of an async task | The temporary runtime returns within the deadline plus bounded cleanup; runtime shutdown does not wait indefinitely for cleanup work. |
 | Ordinary successful execution | Existing result serialization has no timeout diagnostics. |
+
+## Initial connection attempt contract for #177
+
+Status: phase-three managed connection retries and timeout enforcement for
+[#177](https://github.com/Smertan/genja/issues/177) are implemented, together with
+phase-two configuration and typed failures. Phase-four structured initial
+connection diagnostics and phase-five Python settings/classification exposure
+are implemented.
+This section supersedes the historical single-resolution description below for
+managed connections. Initial resolution has one required policy-aware method;
+there is no capability switch or legacy fallback. The #174 task deadline and #194 host eligibility
+contracts continue to apply. Connection attempts never retry a failed task
+application and never consult `TaskRetryPolicy`.
+
+### Settings and attempt accounting
+
+`runner.max_connection_attempts` is a positive total attempt limit, including
+the first attempt, independently resolved for each task-host execution. Keep
+the existing default of three; reject zero rather than silently normalizing it.
+`runner.connection_timeout` is optional positive, finite seconds, including
+fractions; omission adds no per-attempt deadline. Rust builders use `Duration`,
+consistent with `task_timeout`. Validate equivalent Rust, Python, and serialized
+inputs before connection work. Reject durations that cannot be represented by
+the runtime clock. This phase adds no task-authored or invocation override and
+no connection delay/backoff setting. Retries start immediately once safe.
+
+An opening attempt and its connection timer begin after acquiring shared
+lifecycle/connection access and finding that opening is necessary, before factory
+creation and opening/authentication. Lock waits and live cache reuse consume no
+opening attempts or connection timeout budget. Parameter validation precedes the
+attempt. The overall async task deadline still covers setup and lock waits;
+ordinary ordered roots and subtasks start sequentially with fresh deadlines,
+so waiting for an earlier task to finish does not consume the next task's budget.
+A task without a declared
+connection makes no attempt. Failure during preflight validation or an already
+expired overall deadline also records zero connection attempts. A declared
+connection that cannot be supplied is a permanent failure, not successful setup.
+
+Count attempts started, including interrupted attempts. Successful resolution
+enters the existing task attempt loop without incrementing its counter.
+Connection failure before task execution leaves task attempts at zero. Each
+subtask has its own limit; a task application retry does not replenish or rerun
+initial connection attempts.
+
+### Failure eligibility and backend support
+
+Carry typed classification across the backend, manager, and resolver boundaries:
+
+| Outcome | Another initial attempt? |
+| --- | --- |
+| Explicit transient transport/service failure | Yes, if attempts remain and the failed attempt is safe to leave behind. |
+| Permanent failure, including invalid parameters, missing plugin, rejected credentials, or unsupported operation | No. |
+| Unclassified failure, including legacy string-only errors | No; do not infer eligibility by matching message text. |
+| Per-attempt timeout | Only after local termination and required cleanup are confirmed, with attempts remaining. |
+| Overall task deadline | No, regardless of remaining connection attempts. |
+| Unconfirmed termination or cleanup | No; retain host-unavailable protection. |
+
+Backend adapters classify only failures they can establish; preserve the original
+diagnostic without exposing credentials. Phase two provides `ConnectionFailureKind`
+and `ConnectionOpenError`. `Connection::open`, `PluginConnection::open`,
+`ConnectionManager::open_connection`, and
+`TaskConnectionResolver::resolve_task_connection` return typed opening failures
+directly. The runtime preserves classification through initial resolution.
+
+This is an intentional breaking change during development, with no deprecation
+bridge or `*_classified` methods. Existing authors migrate opening signatures
+and use `ConnectionOpenError::from(message)` for unclassified failures or
+`ConnectionOpenError::new(kind, message)` for backend-established classification.
+Command execution and session-verification retry policy remain separate.
+
+Python exposes
+`genja.connection.ConnectionFailureKind` with `TRANSIENT`, `PERMANENT`, and
+`UNCLASSIFIED`, and `ConnectionOpenError(message, *, kind=UNCLASSIFIED)` as an
+exception with a validated enum-valued `kind`. Inspect that exception type and
+enum before rendering its diagnostic, for both synchronous and awaited failures.
+Other exceptions map to unclassified errors. Keep Python `open()` returning
+`None` (or an awaitable of `None`) and raising on failure. The bridge checks the
+raised exception type and enum identity before formatting the diagnostic; errors
+with unrelated `kind` attributes or invalid enum values remain unclassified.
+Tracebacks and exception chaining remain in the diagnostic. Python 3.10 support
+uses `str, Enum`, matching the other Python string enums in the package.
+Python `RunnerConfig.connection_timeout` accepts optional positive finite seconds
+with the same validation and omission behavior as Rust/file settings. Append the
+constructor argument after existing parameters to preserve positional calls.
+
+Timeout support requires bounded observation and evidence of the relevant local
+work's completion. An async signature alone does not establish support: synchronous
+work inside a future can block its poll, and dropping it can leave spawned work
+running. Managed opening isolates this work on an owned thread to bound caller
+observation, then reports whether local completion was confirmed. With no
+connection requirement, the setting is inapplicable.
+
+### Deadlines, cleanup, and host safety
+
+For async tasks, each attempt uses the earlier of its own monotonic cutoff and
+the existing task-host deadline. Never reset the overall deadline between attempts.
+If cutoffs coincide, report the task deadline as governing. Preserve a completed
+result observed before expiry, consistent with #174. Check the overall deadline
+again after cleanup and before starting another attempt or the task body.
+
+For blocking tasks, reject an explicit task/invocation `task_timeout` before
+connection setup; continue ignoring runner-default task timeouts. A supported
+`connection_timeout` applies independently of task body execution mode. Existing
+Python bridge restrictions remain until a bridge can satisfy these contracts.
+
+After interruption, make any affected connection unavailable for reuse. Distinguish
+stopping Rust future polling, requesting cancellation, observing local completion,
+requesting close, and observing close completion. None proves remote activity
+stopped. If an attempt expires while waiting for a lock, it must not evict or close
+another caller's connection.
+
+Use `runner.cleanup_timeout` as the cumulative maximum cleanup observation per
+task-host execution (five seconds by default), shared across connection attempts and later task cleanup;
+do not grant a fresh grace period per attempt. Cleanup time is reported separately
+from attempt execution time, but the overall task clock continues running during
+cleanup. After that deadline, observe cleanup only within the remaining grace
+budget and start no new work. Return immediately when cleanup is confirmed.
+
+This supersedes the fixed five-second limit. Rust builders accept positive
+`Duration`; serialized settings and Python accept positive finite seconds,
+including fractions. Reject zero, nonfinite, underflow, and clock-unrepresentable
+values. Omission or null selects five seconds; no unlimited mode or task/invocation
+override is added. Each root/subtask gets a fresh budget with the runner-selected
+limit. Runner switching preserves it. `cleanup_grace_seconds` reports the total
+configured budget and `cleanup_elapsed_seconds` the cumulative observed wait.
+
+Users/authors should tune cautiously for backend latency: longer observation can
+accommodate slow cleanup; shorter observation can return sooner with unconfirmed
+completion. Neither guarantees clean termination or stopped remote work. Budget
+expiry never releases unsafe lifecycle ownership or permits further host work.
+
+Managed opening uses an owned worker thread running on the caller's Tokio handle.
+It retains the lifecycle guard through opening and closure, including synchronous
+backend work. A success is published and explicitly accepted before ownership is
+released. A timeout or dropped caller declines acceptance; the worker observes
+natural opening completion and closes the instance. There is no forced backend
+cancellation. `open()` returning and `close()` finishing establish local completion
+under the backend contract; detached work is outside that evidence. Backend panics
+leave completion unconfirmed and retain the key's lifecycle gate. Runtime host
+guards prevent further work after unconfirmed completion. Other keys can proceed.
+
+For the initial implementation, require confirmed local termination and required
+cleanup before retrying a timed-out attempt. Backend isolation alone is not an
+exception in this version. Unconfirmed work stops retries and marks the host
+unavailable using the existing runtime guard; ordinary list continuation and
+recovery cannot bypass it. Preserve existing guard lifetime and release rules.
+Temporary runtime shutdown must not turn bounded observation into an unbounded wait.
+
+### Results and separate replacement flow
+
+Phase four stores a typed `ConnectionExecutionMetadata` summary under
+`HostExecutionMetadata.connection`. Existing task retry/timing fields remain
+at the top level; session-verification metadata remains separate. Both Rust
+serializers and Python result conversion preserve the same connection schema.
+The manager records attempts actually started, live cache reuse, final outcome,
+recovery, eligible exhaustion, final classification/diagnostic, optional deadline
+events, and initial cleanup observations. Summary storage is fresh per task-host;
+it is attached during result recording, so later task failures retain it.
+
+Omit the whole section when initial setup was not observed, and omit nested
+timeout/cleanup/failure fields when inapplicable. Preserve the last failure after
+successful recovery. Connection `recovered` and `retry_exhausted` serialize only
+when true; absence means false. Their Rust fields remain booleans, and top-level
+task retry serialization is unchanged. Collect no full attempt history.
+An opening worker completion
+acknowledgement distinguishes no-instance completion from an observed close.
+`connection.cleanup` snapshots initial setup only, even though its observation
+budget is shared with later task cleanup. Existing failed-host details remain
+available. No output filtering API is added; nested fields permit future selection.
+
+Expose optional host-scoped connection diagnostics in Rust, raw/human serialization,
+and Python: attempts started, configured limit, cache reuse where known, final
+connection outcome/classification, timeout source, connection-limit exhaustion,
+and termination/cleanup facts and elapsed observation time when applicable.
+Preserve diagnostics after eventual success. Exhaustion means an eligible failure
+reached the connection limit; permanent failure, deadline, or unsafe cleanup is
+a distinct stop reason. Connection diagnostics do not change task `attempts`,
+`retried`, or `retry_exhausted`. Successful connection recovery does not itself
+change the task's eventual status to a warning. Omit connection diagnostics when
+there was no connection requirement and preserve the outer result structure.
+
+Session-verification replacement retains its existing attempt limit and waits.
+Neither initial `max_connection_attempts` nor `connection_timeout` applies to it,
+and replacement failures never restart task application. The overall async task
+deadline still covers replacement and its waits. Keep replacement accounting
+separate from initial connection diagnostics.
+
+### Acceptance matrix for implementation
+
+| Scenario | Required observation |
+| --- | --- |
+| Transient failure then success | Two connection attempts, one task attempt after task execution, recovered failure remains inspectable. |
+| Eligible failures reach limit | Exactly the configured total attempts, connection exhaustion, zero task attempts. |
+| Permanent or unclassified failure | One connection attempt, no exhaustion-driven retry, zero task attempts. |
+| No connection / cached live connection | Zero opening attempts; cache reuse does not call backend open. |
+| Attempt expires before task deadline | Explicit connection timeout; retry only after confirmed termination and cleanup. |
+| Task deadline expires first or ties | Task timeout, no next attempt or task body. |
+| Task deadline expires during cleanup | Finish bounded observation, no next attempt or task body. |
+| Cleanup remains unconfirmed | Bounded return, unavailable host, no overlap or recovery bypass. |
+| Concurrent callers share a key | No competing cache lifecycle mutation; a timed-out waiter does not close another caller's connection. |
+| Repeated timeouts | One cumulative cleanup grace budget, independent connection and task counters. |
+| Blocking body | Explicit task timeout rejected before setup; supported connection timeout still enforced. |
+| Backend with synchronous/blocking opening | The owned opening worker keeps caller observation bounded; report unconfirmed completion if opening/cleanup outlives the budget. |
+| Session verification | Existing replacement counts/waits remain independent; overall deadline still applies. |
+
+### Acceptance review for #177
+
+The phase-six review maps the issue's acceptance criteria to these executable
+checks. It adds coverage without changing the public execution contract:
+
+| Acceptance area | Evidence |
+| --- | --- |
+| Total connection attempts; transient, permanent, and unclassified failures | `genja-core/tests/connection_attempt_policy.rs`: fresh-instance recovery and exhausted/permanent/unclassified failure tests. |
+| Connection and task counts remain independent | The same suite: `connection_retries_do_not_consume_task_attempts` and `task_application_failures_never_restart_initial_connection_setup`, including enabled and disabled task retries. |
+| Per-attempt timeout and no unsafe overlap | The same suite: confirmed timeout cleanup before retry, unconfirmed completion, blocking backend, caller-drop ownership, shared-access waits, and independent-key progress. |
+| Overall async deadline and blocking task rules | The same suite: already-expired deadline, expiry during opening/cleanup, blocking explicit timeout rejection, and blocking body connection timeout with a runner-default task timeout. Task deadline integration also has coverage in `genja-core/src/task.rs`'s deadline tests. |
+| Structured diagnostics and omission rules | The same suite: raw/human parity, cache reuse, recovery, exhaustion, optional false flags, missing-instance closure evidence, and absent connection metadata. Python result parity is covered in `python/tests/test_runtime.py`. |
+| Session-verification independence | `genja/src/lib.rs`: `run_verifies_replacement_sessions_across_serial_and_threaded_runners`, with separate initial and replacement counts; task deadline tests cover replacement expiry. |
+| Rust/Python settings, API, and error classification | Core settings tests, `python/tests/test_settings.py`, `python/tests/test_connection_plugins.py`, Python type fixtures, and the Rust bridge classification test. Python cases cover direct and awaited failures through synchronous and asynchronous invocation paths. Runner-switch tests check that task timeouts/retries survive alongside connection and cleanup limits. |
+
+Settings, runner, task, and connection guides describe the implemented behavior;
+the changelog records breaking API/result-shape migrations. Validation uses the
+repository's formatting, workspace-test, base-build, clippy, Python lint/type,
+and stub checks. Python and Python-backed Rust execution tests are run outside
+the agent harness per `AGENTS.md`. The managed worker bounds observation even
+for synchronous opening; there is no unsupported-backend capability switch.
+Completion evidence still relies on the backend's `open()`/`close()` contract,
+and never establishes remote cancellation or state. This draft record stays out
+of published navigation.
 
 ## Invocation and runner boundary
 

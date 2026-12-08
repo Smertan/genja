@@ -9,6 +9,30 @@ use pyo3::types::{PyAny, PyModule};
 
 use crate::task;
 
+/// Validate a positive seconds-based connection or cleanup observation limit.
+fn extract_connection_duration(
+    value: &Bound<'_, PyAny>,
+    field: &str,
+) -> PyResult<std::time::Duration> {
+    let error = || {
+        PyValueError::new_err(format!(
+            "{field} must be positive finite seconds representable by the runtime clock"
+        ))
+    };
+    if value.is_instance_of::<pyo3::types::PyBool>() {
+        return Err(error());
+    }
+    let seconds = value.extract::<f64>().map_err(|_| error())?;
+    let duration = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| error())?;
+    if !seconds.is_finite()
+        || duration.is_zero()
+        || std::time::Instant::now().checked_add(duration).is_none()
+    {
+        return Err(error());
+    }
+    Ok(duration)
+}
+
 /// Default task retry settings configured at runner scope.
 #[pyclass(name = "RunnerTaskRetryConfig", skip_from_py_object)]
 #[derive(Clone)]
@@ -379,12 +403,17 @@ impl PyRunnerConfig {
     ///   custom registered runners may also be used.
     /// * `worker_count` - Optional maximum worker count for runners that support parallelism.
     /// * `max_task_depth` - Optional maximum nested sub-task depth.
-    /// * `max_connection_attempts` - Optional maximum connection attempts per host.
+    /// * `max_connection_attempts` - Optional positive total connection attempt limit per host.
     /// * `task_retry` - Optional default retry behavior for task execution.
     /// * `task_timeout` - Optional per-task, per-host async timeout in seconds;
     ///   blocking tasks ignore this default.
+    /// * `cleanup_timeout` - Positive cumulative cleanup observation seconds per
+    ///   task-host; defaults to five. Tune cautiously; this does not guarantee termination.
+    /// * `connection_timeout` - Optional positive per-opening-attempt seconds;
+    ///   shared-access waits and live cache reuse do not consume this limit.
     #[new]
-    #[pyo3(signature = (plugin=None, worker_count=None, max_task_depth=None, max_connection_attempts=None, task_retry=None, task_timeout=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (plugin=None, worker_count=None, max_task_depth=None, max_connection_attempts=None, task_retry=None, task_timeout=None, cleanup_timeout=None, connection_timeout=None))]
     fn new(
         plugin: Option<String>,
         worker_count: Option<usize>,
@@ -392,6 +421,8 @@ impl PyRunnerConfig {
         max_connection_attempts: Option<usize>,
         task_retry: Option<PyRef<'_, PyRunnerTaskRetryConfig>>,
         task_timeout: Option<Bound<'_, PyAny>>,
+        cleanup_timeout: Option<Bound<'_, PyAny>>,
+        connection_timeout: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let mut builder = RunnerConfig::builder();
         if let Some(plugin) = plugin {
@@ -404,6 +435,11 @@ impl PyRunnerConfig {
             builder = builder.max_task_depth(max_task_depth);
         }
         if let Some(max_connection_attempts) = max_connection_attempts {
+            if max_connection_attempts == 0 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "max_connection_attempts must be greater than zero",
+                ));
+            }
             builder = builder.max_connection_attempts(max_connection_attempts);
         }
         if let Some(task_retry) = task_retry {
@@ -413,6 +449,14 @@ impl PyRunnerConfig {
             if !task_timeout.is_none() {
                 builder = builder.task_timeout(task::extract_task_timeout_seconds(&task_timeout)?);
             }
+        }
+        if let Some(value) = cleanup_timeout.filter(|value| !value.is_none()) {
+            builder =
+                builder.cleanup_timeout(extract_connection_duration(&value, "cleanup_timeout")?);
+        }
+        if let Some(value) = connection_timeout.filter(|value| !value.is_none()) {
+            builder = builder
+                .connection_timeout(extract_connection_duration(&value, "connection_timeout")?);
         }
         Ok(Self {
             inner: builder.build(),
@@ -437,7 +481,7 @@ impl PyRunnerConfig {
         self.inner.max_task_depth()
     }
 
-    /// Maximum connection attempts per host.
+    /// Positive total initial opening attempt limit for managed connections.
     #[getter]
     pub(crate) fn max_connection_attempts(&self) -> usize {
         self.inner.max_connection_attempts()
@@ -463,14 +507,31 @@ impl PyRunnerConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "RunnerConfig(plugin={:?}, worker_count={:?}, max_task_depth={}, max_connection_attempts={}, task_retry={}, task_timeout={:?})",
+            "RunnerConfig(plugin={:?}, worker_count={:?}, max_task_depth={}, max_connection_attempts={}, task_retry={}, task_timeout={:?}, cleanup_timeout={}, connection_timeout={:?})",
             self.plugin(),
             self.worker_count(),
             self.max_task_depth(),
             self.max_connection_attempts(),
             self.task_retry().__repr__(),
-            self.task_timeout()
+            self.task_timeout(),
+            self.cleanup_timeout(),
+            self.connection_timeout()
         )
+    }
+
+    /// Cumulative cleanup observation seconds per task-host, defaulting to five.
+    /// Tune cautiously; expiry may leave work active and does not guarantee termination.
+    #[getter]
+    pub(crate) fn cleanup_timeout(&self) -> f64 {
+        self.inner.cleanup_timeout().as_secs_f64()
+    }
+
+    /// Optional seconds per initial opening attempt, excluding shared access waits.
+    #[getter]
+    pub(crate) fn connection_timeout(&self) -> Option<f64> {
+        self.inner
+            .connection_timeout()
+            .map(|duration| duration.as_secs_f64())
     }
 }
 

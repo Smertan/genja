@@ -155,6 +155,8 @@ class RunnerConfig:
         max_connection_attempts: int | None = None,
         task_retry: RunnerTaskRetryConfig | None = None,
         task_timeout: float | None = None,
+        cleanup_timeout: float | None = None,
+        connection_timeout: float | None = None,
     ) -> None:
         """Create runner configuration.
 
@@ -164,9 +166,14 @@ class RunnerConfig:
             worker_count: Optional maximum worker count for runners that support
                 parallelism.
             max_task_depth: Optional maximum nested sub-task depth.
-            max_connection_attempts: Optional maximum connection attempts per host.
+            max_connection_attempts: Optional positive total connection attempt limit per host.
             task_retry: Optional default retry behavior for task execution.
             task_timeout: Optional per-task, per-host timeout in seconds.
+            cleanup_timeout: Positive cumulative cleanup observation seconds per
+                task-host, defaulting to five. Tune cautiously for backend latency;
+                changing this wait does not guarantee clean termination.
+            connection_timeout: Optional positive seconds per initial opening
+                attempt; excludes shared access waits and live cache reuse.
         """
         ...
 
@@ -187,7 +194,7 @@ class RunnerConfig:
 
     @property
     def max_connection_attempts(self) -> int:
-        """Maximum connection attempts per host."""
+        """Positive total initial opening attempt limit for managed connections."""
         ...
 
     @property
@@ -198,6 +205,16 @@ class RunnerConfig:
     @property
     def task_timeout(self) -> float | None:
         """Default per-task, per-host timeout in seconds, if configured."""
+        ...
+
+    @property
+    def cleanup_timeout(self) -> float:
+        """Cumulative cleanup observation seconds per task-host; no termination guarantee."""
+        ...
+
+    @property
+    def connection_timeout(self) -> float | None:
+        """Optional seconds per opening attempt, excluding shared access waits."""
         ...
 
 class RunnerTaskRetryConfig:

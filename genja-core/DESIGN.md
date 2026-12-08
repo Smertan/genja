@@ -56,3 +56,63 @@ the lifetime of the manager.
 tests. New async lifecycle methods should acquire `lock_connection_lifecycle`
 first and use the private `get_or_create_unlocked` helper while the lifecycle
 guard is held.
+
+## Initial Connection Attempt Safety (#177)
+
+Status: phase-three managed opening is implemented. The runtime-wide settings, counting,
+deadline, and result contract lives in
+[Initial connection attempt contract](../docs/design/execution-policy-baseline.md#initial-connection-attempt-contract-for-177).
+These additional invariants govern `open_connection_with_options`:
+
+- An attempt owns a specific connection instance, not merely a cache key.
+  Track ownership from factory creation through opening and cleanup, including
+  instances that have not yet been published in the cache.
+- Keep failed or interrupted instances unavailable for reuse. Before another
+  attempt opens a fresh instance, confirm termination of the previous local work
+  and any required cleanup. Retrying `open()` on partially initialized mutable
+  plugin state is not the default retry strategy.
+- Preserve the stable per-key lifecycle gate across open, eviction, and
+  replacement. Dropping a timed-out waiter must not release protection for work
+  that is still running: retain an owned operation guard or explicit unavailable
+  state until completion is established. The exact mechanism is an implementation
+  choice; holding an unobservable operation indefinitely must not block the caller's
+  bounded timeout result.
+- A caller timing out before it owns an instance must not close or evict another
+  caller's connection. Cleanup callbacks must check instance/generation ownership
+  before modifying the cache, so late completion cannot remove a newer instance.
+- A close request and a completed close are separate facts. Dropping an opening
+  future does not prove backend work terminated. Feed completion evidence into
+  the runtime's shared cleanup budget and host-unavailable guard.
+- Preserve concurrency across independent keys. Validate same-key contention,
+  timeout during lock acquisition/open, unpublished-instance cleanup, and late
+  completion with controlled barriers.
+
+Session-verification replacement continues to use its existing independent
+attempt settings. Any shared manager refactoring must preserve its fresh-instance
+semantics and lifecycle serialization without applying initial-connection limits
+or per-attempt timeouts to that flow.
+
+Opening workers own the lifecycle guard and their specific instance until the
+caller accepts success or opening and closure finish. Unpublished/failed instances
+are never reusable from the cache. Workers never evict by key, so late completion
+cannot remove a newer instance. Dropping the caller disconnects acceptance and
+causes eventual closure while the lifecycle gate remains held. A backend panic
+retains the gate permanently because cleanup cannot be established. The caller's
+observation remains bounded and the runtime marks that host unavailable.
+
+The worker uses the caller's Tokio handle so connection resources remain associated
+with the invocation runtime. `open()` returning and `close()` completing are the
+backend's local completion boundaries; this does not confirm detached work or
+remote state. Runtime shutdown does not join owned worker threads. Cleanup
+observation shares the runner-configured `cleanup_timeout` budget with the rest
+of that task-host (five seconds by default). Each task/subtask gets a fresh
+budget with the selected limit. This changes observation time only; it does not
+guarantee clean termination or release unsafe ownership on expiry.
+
+Initial opening options contain a shared summary slot, fresh for each task-host.
+The manager updates it on attempt start, cache reuse, recovery, and final failure.
+Result recording snapshots it into `execution_metadata.connection`; subsequent
+task execution and replacement sessions do not increment these counters. Workers
+acknowledge whether close returned, so factory failure without an instance cannot
+be mistaken for successful connection closure. Summary updates never call backend
+code while holding the summary mutex.

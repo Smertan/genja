@@ -140,6 +140,15 @@ Repository-specific instructions for AI coding agents working in this workspace.
 - Update relevant docs when public behavior, APIs, settings, or result shapes change.
 - Do not leave user-visible behavior changes undocumented.
 
+### Guide Tone And Scope
+
+- Write user-facing guides as explanations of current behavior, using plain language, present tense, and practical examples.
+- Avoid changelog wording such as "in this change", "now supports", "previously", or "remains unchanged". Describe what the API does rather than comparing implementations or versions.
+- Keep release history, legacy API comparisons, and breaking-change migration instructions in `CHANGELOG.md`. Keep implementation contracts in rustdoc and architectural rationale in design records.
+- Exception: an intentional major-release comparison or migration explanation may compare versions in a clearly labeled guide section. Make the compared versions explicit and distinguish historical behavior from the current API.
+- Explain supported behavior and limitations directly. Keep implementation phases and future work in design records or issues; do not present pending behavior as available in guides.
+- Review the guide text added or modified for the current task. Do not broaden a wording review into unrelated documentation rewrites unless requested.
+
 ### Code Documentation
 
 - Document newly added or changed public structs, enums, traits, functions, methods, modules, and trait methods.

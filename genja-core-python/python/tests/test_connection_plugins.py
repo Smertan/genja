@@ -1,8 +1,166 @@
 import sys
 import textwrap
+import asyncio
 
 import genja
+import pytest
+from genja.connection import ConnectionFailureKind, ConnectionOpenError
+from genja.task import Host, TaskSuccessResult, task
 from tests.fixtures.connection_plugins import ConnectionPlugin
+
+
+@task(name="classified_opening", connection_plugin_name="classified")
+class ClassifiedOpeningTask:
+    def start(self, task, host, context):
+        return TaskSuccessResult(summary="connected")
+
+
+def test_connection_error_enum_validation_and_public_exports():
+    assert genja.ConnectionFailureKind is ConnectionFailureKind
+    assert genja.ConnectionOpenError is ConnectionOpenError
+    error = ConnectionOpenError("diagnostic")
+    assert error.kind is ConnectionFailureKind.UNCLASSIFIED
+    assert str(error) == "diagnostic"
+    assert ConnectionFailureKind.TRANSIENT.value == "transient"
+    for invalid in ["transient", None, 1]:
+        with pytest.raises(TypeError, match="ConnectionFailureKind"):
+            ConnectionOpenError("diagnostic", kind=invalid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_open", [False, True])
+@pytest.mark.parametrize("invoke_async", [False, True])
+@pytest.mark.parametrize(
+    "failure", ["transient", "permanent", "unclassified", "ordinary", "lookalike"]
+)
+async def test_python_opening_failure_classification(async_open, invoke_async, failure):
+    attempts = []
+    closes = []
+
+    class LookalikeError(Exception):
+        kind = ConnectionFailureKind.TRANSIENT
+
+    def opening():
+        attempts.append("open")
+        if failure == "transient" and len(attempts) > 1:
+            return
+        try:
+            raise OSError("backend cause")
+        except OSError as cause:
+            if failure == "ordinary":
+                raise RuntimeError("ordinary failure") from cause
+            if failure == "lookalike":
+                raise LookalikeError("lookalike failure") from cause
+            raise ConnectionOpenError(
+                "classified failure", kind=ConnectionFailureKind(failure)
+            ) from cause
+
+    class SyncConnection:
+        def open(self, params):
+            opening()
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            closes.append("close")
+
+    class AsyncConnection:
+        async def open(self, params):
+            await asyncio.sleep(0)
+            opening()
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            closes.append("close")
+
+    class Plugin:
+        name = "classified"
+        group = "ConnectionPlugin"
+
+        def create(self, key):
+            return AsyncConnection() if async_open else SyncConnection()
+
+    plugins = genja.PluginManager()
+    plugins.register_plugin(Plugin())
+    runtime = genja.Genja.from_hosts(
+        {"host": Host(hostname="127.0.0.1")}, plugin_manager=plugins
+    ).with_runner("serial")
+    results = (
+        await runtime.run_task_async(ClassifiedOpeningTask)
+        if invoke_async
+        else runtime.run_task(ClassifiedOpeningTask)
+    )
+    host = results.to_dict(raw=True)["hosts"]["host"]
+    metadata = host["execution_metadata"]
+    connection = metadata["connection"]
+    expected_kind = failure if failure in {"transient", "permanent"} else "unclassified"
+    assert connection["last_failure"]["kind"] == expected_kind
+    assert "backend cause" in connection["last_failure"]["message"]
+    assert "failed in open" in connection["last_failure"]["message"]
+    assert len(closes) == 1
+    if failure == "transient":
+        assert "Passed" in host["outcome"]
+        assert connection["attempts"] == 2
+        assert connection["recovered"] is True
+        assert metadata["attempts"] == 1
+    else:
+        assert "Failed" in host["outcome"]
+        assert connection["attempts"] == 1
+        assert connection["stop_reason"] == f"{expected_kind}_failure"
+        assert metadata["attempts"] == 0
+
+
+def test_python_connection_timeout_reports_unconfirmed_opening():
+    import threading
+
+    release = threading.Event()
+    closed = threading.Event()
+
+    class Connection:
+        def open(self, params):
+            release.wait()
+
+        def close(self):
+            closed.set()
+
+        def is_alive(self):
+            return False
+
+    class Plugin:
+        name = "classified"
+        group = "ConnectionPlugin"
+
+        def create(self, key):
+            return Connection()
+
+    plugins = genja.PluginManager()
+    plugins.register_plugin(Plugin())
+    settings = genja.Settings(
+        runner=genja.RunnerConfig(connection_timeout=0.02, cleanup_timeout=0.02)
+    )
+    runtime = genja.Genja.from_hosts(
+        {"host": Host(hostname="127.0.0.1")}, settings=settings, plugin_manager=plugins
+    ).with_runner("serial")
+    try:
+        host = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
+            "host"
+        ]
+        connection = host["execution_metadata"]["connection"]
+        assert connection["attempts"] == 1
+        assert connection["timeout"]["attempt_timeouts"] == 1
+        assert connection["stop_reason"] == "cleanup_unconfirmed"
+        assert connection["cleanup"]["local_termination_confirmed"] is False
+        assert host["execution_metadata"]["attempts"] == 0
+        later = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
+            "host"
+        ]
+        assert "Skipped" in later["outcome"]
+    finally:
+        release.set()
+        assert closed.wait(timeout=2)
 
 
 def test_plugin_manager_register_plugin_accepts_python_connection_plugin():

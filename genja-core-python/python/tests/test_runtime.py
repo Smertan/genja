@@ -685,6 +685,34 @@ def test_genja_runtime_passes_python_connection_into_runtime_context():
     }
 
 
+def test_connection_execution_metadata_is_preserved_in_raw_and_normalized_results():
+    plugins = genja.PluginManager()
+    plugins.register_plugin(ConnectionPlugin())
+    runtime = genja.Genja.from_hosts(
+        {"router1": Host(hostname="10.0.0.1")}, plugin_manager=plugins
+    ).with_runner("serial")
+    first = runtime.run_task(RuntimeConnectionTask)
+    raw = first.to_dict(raw=True)["hosts"]["router1"]["execution_metadata"]
+    normal = first.to_dict()["hosts"]["router1"]["execution_metadata"]
+    assert raw["connection"] == normal["connection"]
+    assert normal["attempts"] == 1
+    assert normal["connection"]["attempts"] == 1
+    assert normal["connection"]["outcome"] == "opened"
+    assert "cleanup" not in normal["connection"]
+    assert "recovered" not in normal["connection"]
+    assert "retry_exhausted" not in normal["connection"]
+    second = runtime.run_task(RuntimeConnectionTask).to_dict()
+    cached = second["hosts"]["router1"]["execution_metadata"]["connection"]
+    assert cached["attempts"] == 0
+    assert cached["cache_reused"] is True
+    assert cached["outcome"] == "cache_reused"
+    assert "last_failure" not in cached
+    assert "recovered" not in cached
+    assert "retry_exhausted" not in cached
+    no_connection = runtime.run_task(RuntimeBackupTask).to_dict()
+    assert "connection" not in no_connection["hosts"]["router1"]["execution_metadata"]
+
+
 def test_genja_runtime_opens_python_connection_for_dry_run():
     calls: list[str] = []
 

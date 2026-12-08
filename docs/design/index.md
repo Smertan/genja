@@ -8,7 +8,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
 
 - [Execution policy baseline](execution-policy-baseline.md): original retry,
   deadline, verification, and validation design, with later revisions and the
-  implemented ordered-root failure and recovery contract for #194.
+  implemented ordered-root failure and recovery contract for #194, and the
+  implemented managed initial connection attempt contract and structured result
+  diagnostics and Python connection API for #177.
 - [Task retry policy contract](task-retry-policy-contract.md): retry policy
   selection, precedence, and safety rules.
 
