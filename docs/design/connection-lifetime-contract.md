@@ -1,0 +1,327 @@
+# Connection lifetime contract (#178)
+
+Status: phase-one design; not implemented. Settings, APIs, and defaults below
+describe the implementation target, not current runtime behavior.
+
+This record extends the execution-policy baseline's implemented
+[#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
+and [#177 managed opening](execution-policy-baseline.md#initial-connection-attempt-contract-for-177).
+The lifetime policy is internal. Public settings and managed connection access
+are sufficient; no public connection-lifetime policy trait is introduced.
+
+## Scope and ownership
+
+One high-level single-task or ordered task-list invocation creates one run scope.
+All selected hosts, root tasks, retries, checks, verification, and nested subtasks
+belong to that scope. Filtered runtime views share the connection manager and
+shutdown state, but concurrent invocations have distinct run identifiers.
+
+Run ownership permits reuse between tasks; it does not prevent idle eviction.
+An active usage lease protects one connection instance used by one task-host
+execution. A queued host holds no lease. A task without a connection holds none.
+Acquire a lease atomically with accepting an eligible opened or cached instance.
+Hold it throughout checks, attempts, retry waits, and verification, including
+periods when no commands are sent. Release it when that task-host execution ends.
+An opening operation has separate protected ownership before a lease exists.
+
+Nested execution carries the run identifier and acquires usage for the connection
+it actually uses. Parent and child lifetimes must not create a lease wait on
+themselves. Neither run ownership nor a lease holds the connection's command mutex
+for the entire task tree. Fresh-session verification explicitly transfers the
+requesting execution's usage to the replacement generation.
+
+Connections may be shared by concurrent runs when eligible. Finishing one run
+removes only its ownership. Default finalization never closes an instance still
+owned by another active run or used by an active operation. When the remaining
+owners finish, their finalization is responsible for closure. Within a live run,
+zero usage leases makes a connection eligible for idle eviction despite ownership.
+
+## Settings and reuse
+
+Proposed settings belong to `CoreConfig`, with matching Rust builders, Python
+`CoreConfig` constructor/getters, and serialized configuration:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `core.connection_idle_timeout` | `null` (disabled) | Optional idle expiry after final usage release. |
+| `core.max_idle_connections` | `null` (no count limit) | Optional maximum retained idle instances per shared manager. |
+| `core.reuse_connections_across_runs` | `false` | Retain eligible sessions after normal run completion, subject to idle expiry and any configured count limit. |
+
+Idle expiry is disabled by default so eligible connections can be reused across
+roots despite slow authentication, low worker counts, or intervening tasks on
+different host subsets. No idle count limit applies by default either, avoiding
+capacity-driven reconnects for large campus inventories. These defaults do not
+disable cleanup: with cross-run reuse disabled, normal finalization automatically
+attempts to close remaining eligible connections on success, failed results, and
+execution errors. Active concurrent users remain protected, and closure failures
+remain visible. Connection health and parameter matching still govern reuse.
+
+Operators can opt into a positive idle timeout (for example, 120 seconds) or a
+count limit for session or memory constraints. A configured timeout can expire
+between roots; a configured count limit can evict idle instances sooner. The count
+limit is independent of runner worker count and excludes active/opening connections.
+
+Rust uses `Option<Duration>` for idle timeout and defaults to `None`. Python uses
+`float | None` and defaults to `None`; serialized settings default to null. Omission
+or explicit null/None disables idle expiry and starts no idle timer. A supplied
+duration must be positive; Python and serialized settings accept positive finite
+seconds, including fractions. Reject zero, negative, nonfinite, underflow, and
+clock-unrepresentable durations. Zero is not equivalent to null/None.
+Capacity accepts an optional nonnegative integer: omission or null means
+no count limit, zero disables idle retention, and a positive value enables capacity
+eviction. Rust uses `Option<usize>` and Python uses `int | None` for capacity.
+The reuse setting is boolean. Cross-run reuse remains opt-in and requires a
+positive idle timeout to bound retention beyond a run; reject enabling it with a
+disabled timeout. Settings are
+fixed when the manager is constructed; filtered views share them, and switching
+runners preserves them. Conflicting settings for an injected shared manager must
+be rejected rather than silently changing another runtime's policy.
+
+The idle timeout is distinct from `runner.connection_timeout` (opening an
+instance), `task_timeout` (task-host execution), and `runner.cleanup_timeout`
+(bounded observation of cleanup). The current #177 contract makes cleanup
+observation configurable, with a five-second default; #178 does not restore a
+fixed five-second maximum or reset an interrupted task's cumulative budget.
+
+## Idle transitions and ordered scheduling
+
+When idle expiry is enabled, idle time starts only after the final active usage
+lease is released. Opening,
+actively leased, and closing instances never enter the idle pool. Reacquisition
+invalidates the pending expiry. Expiry and acquisition must serialize and recheck
+instance generation, usage, and idle epoch before selecting an action. When a
+count limit is configured, capacity eviction selects the oldest eligible idle
+instance. Active leases never count
+against idle capacity and are never evicted to satisfy it.
+
+Keep built-in root ordering: all eligible hosts finish one root before the next
+root starts. With an explicitly configured 120-second idle timeout, 50 hosts,
+10 workers, and two minutes per host, an early host's
+connection remains protected for its two-minute task. It becomes idle afterward
+and can expire 120 seconds later while other batches execute. That host reconnects
+for the next root. Ten subsecond command roots reuse eligible sessions if gaps
+and capacity allow it. Slow opening on other hosts can lengthen those gaps;
+opening itself is never subject to idle expiry.
+With the default disabled timeout and no count limit, unused healthy connections
+remain eligible for later roots until run finalization rather than expiring
+during other worker batches.
+
+When enabled, expiry runs while unrelated hosts execute; checking expiry only on the next
+acquisition is insufficient. A manager-owned maintenance service must survive
+individual invocations when cross-run reuse is enabled. Temporary synchronous
+Tokio runtimes cannot own its only timer. The service needs an explicit stop path
+and must not keep an otherwise unreferenced manager alive indefinitely.
+Runtime-affine backends may be retained across runs only with a runtime that
+outlives those runs. Unsupported cross-runtime retention must fail clearly;
+never retain a session whose required event loop has already been shut down.
+
+## Managed access and instance replacement
+
+Replace managed task contexts' exposed raw connection `Arc` with a managed
+handle. Its clones share the execution's authorization. When execution ends,
+invalidate that authorization; later access through an escaped handle fails with
+an expired-access error. An operation already admitted through the handle keeps
+its own tracked usage until it ends. Detached operations therefore cannot become
+invisible to cleanup. The synchronous closure accessor remains available; async
+access uses a guard that retains operation usage. Neither exposes a clonable raw
+connection `Arc`. Apply the same rules to blocking and Python connection access.
+
+Audit public manager `get`, `insert`, `get_or_create`, open, and close helpers:
+they must use tracked handles/entries or explicit unmanaged ownership isolated
+from the managed cache. Do not leave a compatibility path that bypasses tracking.
+This is a source-breaking change; document accessor and custom resolver migration.
+
+Reuse requires the same host/plugin key, matching resolved connection parameters,
+a healthy instance, and a reusable lifecycle state. Compare parameters without
+logging credentials. On mismatch or unhealthy state, retire the old generation
+and reopen through #177. Verification retains its separate replacement attempts.
+Replacement invalidates the requesting execution's old access, waits for its
+admitted operations, and does not close an instance leased by unrelated work.
+Waits respect the requesting task's deadline; other keys continue independently.
+
+Timeout invalidation immediately bars new acquisitions. Release the timed-out
+future's usage before requesting close, but retain protection for other admitted
+operations or concurrent executions. If these prevent closure within the existing
+cleanup budget, report unconfirmed cleanup and retain the host safety guard.
+No deadline permits closing underneath another active operation.
+
+## Cleanup, reporting, and shutdown
+
+Use one close operation and shared completion record per instance, regardless of
+whether timeout, eviction, replacement, finalization, or shutdown requests it.
+Closing and failed/unconfirmed cleanup remain unavailable for reuse. Do not retry
+close automatically or reopen the key until safety is established. Late completion
+must never mutate a newer generation. A successful local close is not evidence
+that remote activity stopped.
+
+Introduce `ConnectionCloseError` and change `Connection::close` and the dynamic
+plugin close interface to return `Result<ConnectionKey, ConnectionCloseError>`.
+Update all adapters and rebuild dynamic plugins. Python close may continue to
+return `None` or a connection key on success; synchronous/awaited exceptions and
+invalid non-None returns become close errors, preserving traceback and causes.
+Factory placeholders have no active session to close. Manager identity determines
+which instance closes; a plugin-returned key cannot select another cache entry.
+
+Normal high-level invocations always finalize after success, failed results, or
+execution errors. Finalization drops run ownership, requests eligible closes,
+and observes them before returning. Observe ordinary run cleanup for at most one
+`runner.cleanup_timeout` interval, starting at finalization; initiate independent
+closes concurrently with bounded concurrency rather than multiplying the wait by
+host count. Join existing timeout cleanup within its remaining task-host budget;
+normal finalization grants it no new budget. Capacity/idle close failures are
+recorded by the manager and included in the affected runs' cleanup reports.
+
+Define a public cleanup report containing instance host/plugin identity, reason,
+close-requested, close-returned, close-success, deferred-active-use, elapsed
+observation, and optional error. Never include resolved credentials. Cleanup
+reporting does not add fields to individual host outcomes or change their status.
+Failed or unconfirmed cleanup produces a
+typed run-cleanup error carrying the report, any collected task results, and the
+original execution error when present. Preserve original failed host results;
+do not rewrite them as cleanup failures. Python exposes the same report and
+partial results, preserving the original execution exception as the cause.
+Explicit shutdown returns the report, including active work it could not drain.
+
+### Cleanup summaries, accessors, and logs
+
+Expose one cleanup report per invocation, including successful runs. Provide
+structured summary and detail access in Rust and Python, analogous to
+`host_summary()`. Proposed names are `cleanup_summary()` and `cleanup_details()`;
+the report owner and final API signatures remain an open decision. Resolve this
+before implementing finalization: single-task calls currently return `TaskResults`,
+whereas task-list calls return a collection of root results. A run-level report
+containing task results is one option, with an explicit return-type migration.
+Do not duplicate the same cleanup report on every root or store it in a shared
+mutable "last report" slot that concurrent runs could overwrite.
+
+Keep task execution summaries and host outcomes separate from cleanup summaries.
+Cleanup counts connection instances, not hosts. Summaries include closed, failed,
+unconfirmed, deferred due to active usage, intentionally retained for cross-run
+reuse, and elapsed observation time. Each instance has one final disposition in
+the invocation snapshot; a returned close error is failed, a close still running
+is unconfirmed, and a close waiting for active usage is deferred. Details identify
+the instance's host/plugin, reason, and evidence. Late completion does not rewrite
+an already returned report. Preserve original execution errors and partial results
+alongside the same cleanup report when finalization fails.
+
+Emit one INFO summary through the existing logging system after run finalization,
+after the task summaries, including a run identifier for concurrent-run correlation.
+Emit a summary even when there were no connections to close. Illustrative message:
+
+```text
+finished run cleanup: run_id=... closed=98 failed=1 unconfirmed=0 deferred=1 retained=0 duration=450ms
+```
+
+Log failed or unconfirmed cleanup at WARN with host/plugin identity, run identity,
+and sanitized diagnostics. Normal deferral to another active run and explicit
+cross-run retention are separate from failures; their counts belong in the summary
+and their routine details may use DEBUG. Logging must not expose credentials.
+The summary is emitted once for the whole task-list invocation, not per root or
+host outcome, and agrees with the structured report at that observation boundary.
+Current-behavior guides and API docs must show both log output and programmatic
+access once the API is implemented.
+
+Provide Rust `shutdown`/`shutdown_async` and Python `close`/`aclose` plus synchronous
+and asynchronous context managers. Shutdown is manager-wide, idempotent, rejects
+new runs/acquisitions, stops idle maintenance, and closes retained idle instances.
+It waits for existing usage only within one cleanup observation interval; remaining
+work stays protected and schedules closure on final usage release. Repeated calls
+observe shared close records rather than issuing another close. A filtered view's
+shutdown affects its shared manager and must be documented accordingly.
+
+Python context exit always attempts cleanup. With an active body exception,
+preserve that exception and attach cleanup diagnostics; do not suppress it or
+replace it. Without a body exception, failed cleanup raises a cleanup error.
+Dropping an invocation releases ownership and schedules eligible cleanup; only an
+explicitly awaited finalization can report observed completion. `Drop` must not
+block, start a nested runtime, or promise cleanup after interpreter/runtime exit.
+
+## Graceful interruption and process termination
+
+Explicit shutdown is the primary cleanup path for an interrupted application;
+`Drop` is a best-effort fallback. Provide Rust and Python examples for normal
+completion, failed runs, Ctrl-C, service termination, and async cancellation.
+The library must not install process-wide signal handlers on construction or
+import. Rust applications can await Ctrl-C (and SIGTERM on supported platforms)
+through their chosen signal framework, then invoke `shutdown_async`. Python
+applications use `try`/`finally`, context managers, and `close`/`aclose`; document
+`KeyboardInterrupt`, `asyncio.CancelledError`, and application-owned SIGTERM
+handling. Platform and event-loop limitations must be explicit.
+
+On a shutdown request, atomically reject new invocations and stop admission of
+queued hosts, later roots, subtasks, retries, and connection attempts in existing
+invocations. Carry shutdown state to all runtime views and runners. Work that has
+already started is accounted for separately from queued work. Stop async future
+polling through the execution coordinator and request observable Python coroutine
+cancellation where supported. Preserve #174/#177 completion evidence and host
+safety rules. A shutdown request never proves that local or remote work stopped.
+Blocking bodies and uncooperative Python work cannot be forcibly terminated;
+retain their usage until completion is observed and report unfinished work.
+
+The existing shutdown observation interval is a total bound, including time spent
+draining or cancelling active work and observing close operations. Do not grant
+each host or shutdown stage another interval. Reuse existing close operations and
+remaining timeout budgets. Keep connections protected while active work remains;
+request closure on final usage release, and report deferred/unconfirmed cleanup
+when the caller's budget expires. Explicitly owned cleanup work must survive
+cancellation of a run waiter long enough for shutdown to observe it. Temporary
+runtime teardown must not turn bounded shutdown into an unbounded wait.
+
+Python exceptional exit must attempt cleanup even after coroutine cancellation;
+use cancellation-safe ownership and bounded observation rather than relying on an
+already-cancelled run future. Preserve `KeyboardInterrupt`/`CancelledError` and
+attach cleanup diagnostics. Repeated shutdown requests are idempotent. Document
+that a second forced interrupt can abandon cleanup; process signal escalation
+belongs to the application, not an implicit library handler.
+
+No cleanup is guaranteed after SIGKILL, process abort, fatal crashes, power loss,
+or immediate process exit. Rust unwinding may run destructors on the unwound
+stack but cannot guarantee completed asynchronous cleanup. OS resource release
+does not prove remote device work stopped or session state was cleaned up.
+An idle timer also stops when the process dies, so it is not crash recovery.
+Document device-side session timeouts as a separate operational safeguard.
+
+## Implementation phases and validation
+
+1. Establish this contract and core invariants (this phase).
+2. Add generation-aware entries, run identity, and managed task/operation leases.
+3. Unify fallible closure, invalidation, timeout cleanup, and fresh replacement.
+4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
+5. Integrate normal finalization, graceful interruption, explicit shutdown, and
+   Python context exit.
+6. Complete guides, migration notes, bindings/stubs, and release validation.
+
+Use controlled barriers and a controllable monotonic clock for lifecycle races.
+Cover short roots, nested subtasks, retained handles, long silent tasks, slow
+authentication, host revisits, and 50 hosts with 10 workers. Assert unchanged root
+ordering and idle capacity when worker count changes. Cover idle expiry during
+unrelated work, acquisition racing expiry, parameter changes, and independent keys.
+With default settings, verify that a task list over more than 64 hosts retains and
+reuses all eligible connections, including after gaps exceeding 120 seconds and
+intervening roots on other host subsets, then attempts cleanup at run completion.
+Verify omitted/null/None idle timeouts start no timer, zero is rejected, and an
+explicit positive timeout enables expiry. Validate that enabling cross-run reuse
+requires a positive timeout. Separately cover omitted/null, zero, and positive count
+limits, including oldest-idle eviction only when a count limit is configured.
+Exercise concurrent runs and filtered views, verification during shared usage,
+timeouts during opening/access/replacement, dropped callers, late completion,
+failed/blocked/panicking close, and repeated shutdown/context exit after exceptions.
+Assert one close per instance and preservation of original failures/partial results.
+Test shutdown admission races, cancellation during opening/command execution,
+Python cancellation acknowledgement and suppression, blocking work beyond the
+shutdown budget, repeated shutdown requests, and original-exception preservation.
+Use subprocess tests for application-owned Ctrl-C/SIGTERM handling so test-runner
+signal state is unaffected. Assert the total observation bound, no new queued work,
+and truthful reporting of incomplete cleanup. Forced-termination tests must not
+assert that destructors or plugin close callbacks ran.
+Capture logs to verify one cleanup summary per invocation, including task lists
+and empty cleanup, and agreement with structured counts/details. Cover multiple
+plugins on one host, concurrent-run correlation, retained versus deferred entries,
+failure/timeout diagnostics, credential redaction, unchanged host outcomes, and
+access to reports on successful as well as failed runs.
+
+Run repository Rust tests excluding `genja-core-python`, the no-default-features
+check, formatting, and clippy. Run Python lint, typecheck, and check-stubs when
+bindings change. A maintainer runs `pdm run test` and `pdm run test-rust` outside
+the harness. Update current-behavior guides and breaking migration changelog
+entries as behavior lands; do not publish proposed settings as working features.

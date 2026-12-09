@@ -1,5 +1,33 @@
 # Genja Core Design Notes
 
+## Connection Lifetime Implementation Target (#178)
+
+Status: proposed; the sections below describe the existing manager. The shared
+runtime/API contract lives in
+[Connection lifetime contract](../docs/design/connection-lifetime-contract.md).
+
+Implementation must preserve these manager invariants:
+
+- Each cached instance has a generation and explicit opening, reusable, closing,
+  or unavailable state. A cache key alone never authorizes late cleanup.
+- Stable per-key lifecycle gates serialize acquire, retire, replace, and close.
+  Keep metadata transitions short; never call backend code under a map or metadata
+  guard. Document lock order and avoid awaiting usage release while holding a
+  lock required by that release.
+- Track run ownership separately from task-host and admitted-operation usage.
+  Idle eligibility requires zero usage; normal finalization additionally respects
+  other live run owners. Opening and closing instances are never idle candidates.
+- Acquisition and idle eviction atomically validate generation, lease count, and
+  idle epoch. An old timer or completion cannot evict a newer/reacquired entry.
+- Every exposed managed connection access participates in usage tracking. Ending
+  a task revokes escaped handles without hiding already admitted operations.
+- All close triggers share one instance-owned operation and completion record.
+  Failed/unconfirmed close retains unavailable state and lifecycle protection;
+  observation timeout does not establish completion or authorize reuse.
+- Maintenance ownership must outlive temporary invocation runtimes where supported
+  without creating a manager/service reference cycle. Shutdown and final usage
+  release cooperate to finish closure without interrupting active users.
+
 ## Connection Manager Lifecycle Locking
 
 `ConnectionManager` stores two per-connection-key structures:

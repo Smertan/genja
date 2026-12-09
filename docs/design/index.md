@@ -13,6 +13,8 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   diagnostics and Python connection API for #177.
 - [Task retry policy contract](task-retry-policy-contract.md): retry policy
   selection, precedence, and safety rules.
+- [Connection lifetime contract](connection-lifetime-contract.md): proposed run
+  ownership, usage leases, bounded idle reuse, and automatic cleanup for #178.
 
 Crate-specific records remain beside their code:
 
