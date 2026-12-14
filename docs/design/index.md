@@ -13,10 +13,13 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   diagnostics and Python connection API for #177.
 - [Task retry policy contract](task-retry-policy-contract.md): retry policy
   selection, precedence, and safety rules.
-- [Connection lifetime contract](connection-lifetime-contract.md): proposed run
-  ownership, usage leases, bounded idle reuse, and automatic cleanup for #178.
+- [Connection lifetime contract](connection-lifetime-contract.md): implemented
+  managed lease foundation and proposed idle retention, run cleanup, and shutdown
+  behavior for #178; Python execution validation is pending.
 
 Crate-specific records remain beside their code:
 
-- `genja-core/DESIGN.md`: connection-manager lifecycle locking.
+- `genja-core/DESIGN.md`: connection-manager lifecycle locking and managed usage
+  leases. Open the [local preview and flowcharts](genja-core-preview.md#managed-connection-entry-flow)
+  for connection acquisition, command access, and retirement.
 - `genja-core-derive/DESIGN.md`: historical macro-surface baseline audit.

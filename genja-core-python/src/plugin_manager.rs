@@ -47,8 +47,8 @@ use async_trait::async_trait;
 use genja::plugins::built_in_plugin_manager;
 use genja_core::InventoryLoadError;
 use genja_core::inventory::{
-    Connection, ConnectionKey, Defaults, Group, Host, Inventory, ResolvedConnectionParams,
-    Transform, TransformFunction, TransformFunctionOptions,
+    ConnectionKey, Defaults, Group, Host, Inventory, ResolvedConnectionParams, Transform,
+    TransformFunction, TransformFunctionOptions,
 };
 use genja_core::settings::{RunnerConfig, Settings};
 use genja_core::task::{
@@ -56,7 +56,6 @@ use genja_core::task::{
     TaskProcessorContext, TaskResults, Tasks,
 };
 use genja_plugin_manager::PluginManager;
-use genja_plugin_manager::connection_factory::PluginConnectionAdapter;
 use genja_plugin_manager::plugin_types::{
     AsyncPluginInventory, Plugin, PluginConnection, PluginInventory, PluginProcessor, PluginRunner,
     PluginTransformFunction, Plugins,
@@ -1457,50 +1456,6 @@ impl PyConnectionInstance {
             },
         }
     }
-}
-
-/// Extracts the underlying Python connection object from a runtime connection.
-///
-/// This function attempts to unwrap a runtime `Connection` trait object to retrieve
-/// the original Python connection object that may be wrapped inside. It performs a
-/// series of downcasts to traverse the adapter layers, first converting the connection
-/// to a `PluginConnectionAdapter`, then extracting the inner `PyConnectionInstance`,
-/// and finally returning the wrapped Python object. This is useful when Python code
-/// needs direct access to the connection object that was originally created by a
-/// Python connection plugin.
-///
-/// The function uses type downcasting to safely navigate through the adapter pattern
-/// used by the plugin system. If any downcast fails (indicating the connection is not
-/// a Python-based connection), the function returns `None`.
-///
-/// # Parameters
-///
-/// * `connection` - A reference to a trait object implementing the `Connection` trait.
-///   This is typically a runtime connection that may or may not be backed by a Python
-///   connection plugin. The function will attempt to extract the Python object if the
-///   connection was created by a Python plugin.
-///
-/// # Returns
-///
-/// Returns `Some(Py<PyAny>)` containing a reference to the Python connection object
-/// if the provided connection is backed by a Python plugin and all downcasts succeed.
-/// Returns `None` if:
-/// - The connection is not a `PluginConnectionAdapter`
-/// - The adapter does not contain a `PyConnectionInstance`
-/// - The Python connection instance does not have a connection object
-/// - Any downcast in the chain fails
-pub(crate) fn python_connection_from_runtime_connection(
-    connection: &dyn Connection,
-) -> Option<Py<PyAny>> {
-    let adapter = (connection as &dyn std::any::Any).downcast_ref::<PluginConnectionAdapter>()?;
-    let py_connection = (adapter.inner_plugin_connection() as &dyn std::any::Any)
-        .downcast_ref::<PyConnectionInstance>()?;
-    Python::attach(|py| {
-        py_connection
-            .connection
-            .as_ref()
-            .map(|connection| connection.clone_ref(py))
-    })
 }
 
 /// Resolves a Python value that may be awaitable (async) or synchronous.

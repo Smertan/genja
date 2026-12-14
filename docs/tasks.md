@@ -95,7 +95,7 @@ ordered results, host-specific blocking, and recovery.
             connection = context.connection()
             show_version = None
             if connection is not None:
-                show_version = await connection.execute_command("show version")
+                show_version = await connection.execute_command_async("show version")
 
             return TaskSuccessResult(
                 summary=f"collected facts from {host.hostname}",
@@ -360,8 +360,8 @@ sub-tasks for execution trees such as deploy, validate, and collect logs.
 
 ## Task Metadata
 
-The Rust macro and Python decorator declare a task's identity and optional
-capabilities. Their settings are grouped below; follow the links for behavior
+Task metadata declares a task's identity and optional capabilities. The settings
+are grouped below; follow the links for behavior
 and full examples.
 
 === ":fontawesome-brands-rust: Rust"
@@ -628,7 +628,7 @@ The first execution has attempt `1`, the first retry has attempt `2`, and so on.
     Use the context to inspect the current attempt or resolved connection:
 
     - `current_attempt()`: the 1-based attempt currently running
-    - `connection()`: returns the resolved connection, if any
+    - `connection()`: returns a revocable managed connection handle, if any
     - `has_connection()`: reports whether a connection was resolved
 
     ```rust
@@ -652,10 +652,16 @@ The first execution has attempt `1`, the first retry has attempt `2`, and so on.
     connection:
 
     - `current_attempt`: the 1-based attempt currently running
-    - `connection()`: returns the resolved connection object or `None`
+    - `connection()`: returns a managed `TaskConnection` or `None`
     - `has_connection()`: returns `True` when a connection was resolved
 
     Depth bookkeeping stays internal to the runtime.
+
+    Use `execute_command(...)` in blocking tasks and await
+    `execute_command_async(...)` in async tasks. Operations use exclusive tracked
+    access to the shared connection. The handle exposes `key` and `is_alive()`;
+    plugin instances and custom plugin attributes are not exposed. Retaining a
+    handle after its task-host execution ends does not extend its authorization.
 
     ```python
     from genja.task import Host, TaskInfo, TaskRuntimeContext, TaskSuccessResult
@@ -933,6 +939,9 @@ The authored fields are `allow` (whether retries are permitted),
 (built-in algorithm). Exponential retry also accepts `factor` (multiplier)
 and `max_delay_ms` (per-wait cap).
 
+`delay_ms` is the base delay; the selected algorithm determines later waits.
+`TaskSpec.overrides.retry` replaces authored retry metadata for that root only.
+
 === ":fontawesome-brands-rust: Rust"
 
     Use `retry(...)` in the task macro:
@@ -1005,81 +1014,83 @@ and `max_delay_ms` (per-wait cap).
     ```
 
     Python supports the built-in retry policies. Custom `TaskRetryPolicy`
-    implementations are available to Rust callers only.
+    implementations are not exposed by the Python API.
 
-`delay_ms` is the base delay; the selected algorithm determines later waits.
-`TaskSpec.overrides.retry` replaces authored retry metadata for that root only.
+### Custom Retry Policies { #custom-retry-policies-rust-only }
 
-### Custom Retry Policies (Rust only)
-
-**Rust only:** Python tasks can select the built-in retry policies, but cannot
-provide a custom `TaskRetryPolicy` implementation.
-
-The selected runner must support custom policies. The built-in `serial` and
-`threaded` runners do; a custom Rust runner must declare support or Genja
-returns an error before running the task. See
-[Custom Retry Policy Support](plugins/runners.md#custom-retry-policy-support) for runner
-authors.
-
-Implement `TaskRetryPolicy` to choose a wait after an eligible failure. The
-runtime checks retry authorization, the task's attempt limit, and the
-failure's `retryable` flag before calling the policy:
-
-```rust
-use genja_core::task::{TaskRetryContext, TaskRetryDecision, TaskRetryPolicy};
-use std::time::Duration;
-
-struct ImmediateRetry;
-
-impl TaskRetryPolicy for ImmediateRetry {
-    fn decide(&self, _context: &TaskRetryContext<'_>) -> TaskRetryDecision {
-        TaskRetryDecision::RetryAfter(Duration::ZERO)
-    }
-}
-
-// One task tree, with synchronous or asynchronous invocation:
-let results = genja.run_task_with_retry_policy(my_task, 1, ImmediateRetry)?;
-// genja.run_task_with_retry_policy_async(my_task, 1, ImmediateRetry).await?;
-```
-
-For a task that supports dry-run, pass runtime options alongside the policy:
-
-```rust
-use genja::TaskRunOptions;
-
-let options = TaskRunOptions::new(1).with_dry_run(true);
-let results = genja.run_task_with_retry_policy_and_options(
-    my_dry_run_task,
-    options,
-    ImmediateRetry,
-)?;
-```
-
-The async form is `run_task_with_retry_policy_and_options_async(...)`.
-
-For a list, add each task with its own policy directly:
-
-```rust
-use genja_core::task::{ExponentialRetry, Tasks};
-
-let mut tasks = Tasks::new();
-tasks.add_task_with_retry_policy(RetryableBackup, ImmediateRetry);
-tasks.add_task_with_retry_policy(
-    RetryableBackup,
-    ExponentialRetry::new(3, 60_000)?,
-);
-let results = genja.run_tasks(tasks, 1)?;
-```
-
-`add_task(task)` still adds a task without an invocation policy. For a policy
-shared as a fallback across the list, use `run_tasks_with_retry_policy(...)`
-or its async form. To combine a list-wide fallback with dry-run, use
-`run_tasks_with_retry_policy_and_options(...)` or its async form.
-`TaskDefinition::with_retry_policy(...)` remains available
-when a caller already has a task definition to customize.
 Subtasks inherit their parent's algorithm unless they select a built-in
 policy themselves. Each task retains its own `allow`, `max_attempts`, and
 `delay_ms` values and tracks attempts separately for each host.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    The selected runner must support custom policies. The built-in `serial` and
+    `threaded` runners do; a custom Rust runner must declare support or Genja
+    returns an error before running the task. See
+    [Custom Retry Policy Support](plugins/runners.md#custom-retry-policy-support) for runner
+    authors.
+
+    Implement `TaskRetryPolicy` to choose a wait after an eligible failure. The
+    runtime checks retry authorization, the task's attempt limit, and the
+    failure's `retryable` flag before calling the policy:
+
+    ```rust
+    use genja_core::task::{TaskRetryContext, TaskRetryDecision, TaskRetryPolicy};
+    use std::time::Duration;
+
+    struct ImmediateRetry;
+
+    impl TaskRetryPolicy for ImmediateRetry {
+        fn decide(&self, _context: &TaskRetryContext<'_>) -> TaskRetryDecision {
+            TaskRetryDecision::RetryAfter(Duration::ZERO)
+        }
+    }
+
+    // One task tree, with synchronous or asynchronous invocation:
+    let results = genja.run_task_with_retry_policy(my_task, 1, ImmediateRetry)?;
+    // genja.run_task_with_retry_policy_async(my_task, 1, ImmediateRetry).await?;
+    ```
+
+    For a task that supports dry-run, pass runtime options alongside the policy:
+
+    ```rust
+    use genja::TaskRunOptions;
+
+    let options = TaskRunOptions::new(1).with_dry_run(true);
+    let results = genja.run_task_with_retry_policy_and_options(
+        my_dry_run_task,
+        options,
+        ImmediateRetry,
+    )?;
+    ```
+
+    The async form is `run_task_with_retry_policy_and_options_async(...)`.
+
+    For a list, add each task with its own policy directly:
+
+    ```rust
+    use genja_core::task::{ExponentialRetry, Tasks};
+
+    let mut tasks = Tasks::new();
+    tasks.add_task_with_retry_policy(RetryableBackup, ImmediateRetry);
+    tasks.add_task_with_retry_policy(
+        RetryableBackup,
+        ExponentialRetry::new(3, 60_000)?,
+    );
+    let results = genja.run_tasks(tasks, 1)?;
+    ```
+
+    `add_task(task)` still adds a task without an invocation policy. For a policy
+    shared as a fallback across the list, use `run_tasks_with_retry_policy(...)`
+    or its async form. To combine a list-wide fallback with dry-run, use
+    `run_tasks_with_retry_policy_and_options(...)` or its async form.
+    `TaskDefinition::with_retry_policy(...)` remains available
+    when a caller already has a task definition to customize.
+
+=== ":fontawesome-brands-python: Python"
+
+    Select built-in retry policies through task or runner settings. The Python
+    API does not expose custom `TaskRetryPolicy` implementations.
 
 ### Idempotency Checks
 
@@ -1125,7 +1136,7 @@ The check hook must match the task execution mode:
             context: &TaskRuntimeContext,
         ) -> Result<IdempotencyCheck, TaskError> {
             let connection = context.connection().expect("ssh connection is configured");
-            let mut connection = connection.lock().await;
+            let mut connection = connection.lock().await.map_err(TaskError::new)?;
             let running = connection
                 .execute_command("show running-config | include ^ntp server")
                 .await?;
@@ -1151,7 +1162,7 @@ The check hook must match the task execution mode:
         ) -> Result<HostTaskResult, TaskError> {
             let desired = "ntp server 192.0.2.10";
             let connection = context.connection().expect("ssh connection is configured");
-            let mut connection = connection.lock().await;
+            let mut connection = connection.lock().await.map_err(TaskError::new)?;
             connection
                 .execute_command(format!("configure terminal\n{desired}\nend"))
                 .await?;
@@ -1201,7 +1212,7 @@ The check hook must match the task execution mode:
             context: TaskRuntimeContext,
         ) -> IdempotencyCheckResult:
             connection = context.connection()
-            running = await connection.execute_command(
+            running = await connection.execute_command_async(
                 "show running-config | include ^ntp server"
             )
 
@@ -1227,7 +1238,7 @@ The check hook must match the task execution mode:
         ) -> TaskSuccessResult:
             connection = context.connection()
             desired = f"ntp server {task.options['server']}"
-            await connection.execute_command(f"configure terminal\n{desired}\nend")
+            await connection.execute_command_async(f"configure terminal\n{desired}\nend")
 
             return TaskSuccessResult(
                 changed=True,
@@ -1351,8 +1362,13 @@ for the Rust and Python mode names.
 
 Dry-run is an execution mode requested by the runtime. Task authors opt in by
 declaring support and implementing the matching dry-run entrypoint.
+If dry-run is requested for a task that does not declare support, Genja records
+a host failure before calling the task body.
 
 === ":fontawesome-brands-rust: Rust"
+
+    Declaring dry-run support without the matching dry-run method fails during
+    macro expansion.
 
     ```rust
     use genja::Genja;
@@ -1403,6 +1419,9 @@ declaring support and implementing the matching dry-run entrypoint.
     ```
 
 === ":fontawesome-brands-python: Python"
+
+    Declaring dry-run support without the matching dry-run method fails during
+    task decoration.
 
     ```python
     import genja as genja_lib
@@ -1468,11 +1487,6 @@ account for parent dry-run behavior explicitly.
 Dry-run also does not run session verification. Session verification proves
 post-change access after an applied change, and dry-run reports planned behavior
 without applying that change.
-
-If dry-run is requested for a task that does not declare support, Genja records a
-clear host failure before calling `start(...)` or `start_async(...)`. Declaring
-dry-run support without the matching dry-run method fails during macro expansion
-or Python task decoration.
 
 ### Processors
 
@@ -1567,8 +1581,8 @@ reusing a live cached connection has zero connection `attempts`,
 connection outcome. Successful connection recovery does not itself produce a
 task warning or increment task attempt counters.
 
-The connection section uses the same schema in raw/human Rust JSON and Python
-`to_dict()`/`to_json()` output:
+The connection section uses the same schema across normalized and raw serialized
+results:
 
 | Field | Meaning |
 | --- | --- |
@@ -1583,8 +1597,8 @@ The connection section uses the same schema in raw/human Rust JSON and Python
 | `cleanup` | When needed: observation budget and elapsed seconds, local completion and last instance close observations. This covers initial setup only; the budget is shared with later task cleanup. |
 
 Optional fields are omitted when inapplicable. Connection `recovered` and
-`retry_exhausted` are serialized only when true; Rust callers always receive
-booleans. Top-level task `retried` and `retry_exhausted` fields are serialized as
+`retry_exhausted` are serialized only when true. Top-level task `retried` and
+`retry_exhausted` fields are serialized as
 booleans, including false values. The connection summary records the last failure
 without a per-attempt history. Consumers can select `execution_metadata.connection` or individual
 nested fields when processing results, without parsing diagnostic text.
@@ -1605,6 +1619,9 @@ is reported in the failure details.
     })?;
     println!("{raw_json}");
     ```
+
+    Connection `recovered` and `retry_exhausted` are booleans in the Rust metadata
+    API even when false values are omitted from serialized output.
 
     Per-host timing and retry data are on
     `HostTaskResult.execution_metadata`, outside success and failure payloads.

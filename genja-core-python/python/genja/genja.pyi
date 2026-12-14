@@ -3,6 +3,24 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable, ClassVar
 
 from .task import GenjaTaskProtocol
+from .connection import ConnectionKey
+
+class TaskConnection:
+    """Revocable task connection with serialized, tracked backend operations."""
+
+    @property
+    def key(self) -> ConnectionKey:
+        """Inventory host and connection plugin identity."""
+        ...
+    def is_alive(self) -> bool:
+        """Check backend liveness; expired task access raises RuntimeError."""
+        ...
+    def execute_command(self, command: str) -> str:
+        """Run a command with exclusive access, blocking the calling thread."""
+        ...
+    def execute_command_async(self, command: str) -> Awaitable[str]:
+        """Await a command; cancelling its waiter does not release active backend usage."""
+        ...
 
 def _validate_task_id(task_id: str) -> None: ...
 def _validate_task_version(version: str) -> None: ...

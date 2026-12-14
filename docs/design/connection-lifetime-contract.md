@@ -1,7 +1,11 @@
 # Connection lifetime contract (#178)
 
-Status: phase-one design; not implemented. Settings, APIs, and defaults below
-describe the implementation target, not current runtime behavior.
+Status: phase-two lease foundation implemented. Generation-aware managed
+entries, run identity, task-host leases, and admitted-operation guards are wired
+into Rust and Python execution. Rust validation passes; Python execution tests
+require a maintainer run outside the harness. Idle settings, automatic
+run finalization, shutdown APIs, and cleanup reports below remain implementation
+targets and are not current runtime behavior.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -130,6 +134,17 @@ Audit public manager `get`, `insert`, `get_or_create`, open, and close helpers:
 they must use tracked handles/entries or explicit unmanaged ownership isolated
 from the managed cache. Do not leave a compatibility path that bypasses tracking.
 This is a source-breaking change; document accessor and custom resolver migration.
+
+The phase-two implementation uses `Inventory::managed_connections()` for built-in
+execution and leaves `Inventory::connections()` as an isolated unmanaged cache.
+Both share factory configuration and aggregate counters. Legacy custom resolvers
+can use compatibility lease methods, but retain responsibility for raw references
+outside Genja; they cannot access sessions in the built-in managed cache. A
+`ConnectionRun` is created per runtime resolver and cloned across roots/subtasks.
+Task-host execution owns a `ConnectionLease`; contexts receive revocable handles.
+Python receives a managed `TaskConnection` with command, identity, and liveness
+methods rather than the plugin object. Standalone raw-context constructors are
+explicit unmanaged adapters, separate from high-level execution lease ownership.
 
 Reuse requires the same host/plugin key, matching resolved connection parameters,
 a healthy instance, and a reusable lifecycle state. Compare parameters without
@@ -283,8 +298,9 @@ Document device-side session timeouts as a separate operational safeguard.
 
 ## Implementation phases and validation
 
-1. Establish this contract and core invariants (this phase).
-2. Add generation-aware entries, run identity, and managed task/operation leases.
+1. Establish this contract and core invariants (complete).
+2. Add generation-aware entries, run identity, and managed task/operation leases
+   (implemented; Python execution validation pending).
 3. Unify fallible closure, invalidation, timeout cleanup, and fresh replacement.
 4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
@@ -325,3 +341,18 @@ check, formatting, and clippy. Run Python lint, typecheck, and check-stubs when
 bindings change. A maintainer runs `pdm run test` and `pdm run test-rust` outside
 the harness. Update current-behavior guides and breaking migration changelog
 entries as behavior lands; do not publish proposed settings as working features.
+
+### Phase-two validation evidence
+
+- `genja-core/tests/connection_leases.rs`: shared generations with independent
+  authorization, mutex waiters and cancellation, external-work guards, parameter
+  invalidation, replacement with concurrent users, raw-cache isolation, close
+  panic quarantine, and caller-drop cleanup during fresh opening.
+- `genja/src/lib.rs`: ordered roots and nested subtasks reuse generations with one
+  run owner in serial/threaded execution; retained handles expire and a canceled
+  invocation retains admitted usage while its blocking body continues.
+- `genja-core-python/python/tests/test_managed_connections.py`: expired Python
+  task handles and exclusive command operations across concurrent invocations.
+  Maintainer execution is pending under the repository's test policy.
+- Python type fixtures cover blocking and async managed command access. Existing
+  workspace tests cover retry, deadline, fresh verification, and runner ordering.

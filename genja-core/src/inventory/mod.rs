@@ -5,6 +5,8 @@
 //!
 //! **Key points**
 //! - Inventory is immutable from the public API. Use builders to construct it.
+//! - The shared managed connection pool tracks run ownership, task-host leases,
+//!   and admitted operations. Legacy raw cache helpers use isolated sessions.
 //! - Hosts and groups are stored in `CustomTreeMap` keyed by name.
 //! - Defaults share the same fields as groups, minus `groups` and `defaults`.
 //! - Transforms are applied lazily when accessing hosts, groups, or defaults.

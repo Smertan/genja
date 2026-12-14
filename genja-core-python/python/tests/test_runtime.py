@@ -6,13 +6,14 @@ from tests.fixtures.inventory_plugins import AsyncInventoryPlugin, StaticInvento
 from genja.inventory import Defaults, Group, Host as InventoryHost, Inventory
 from genja.task import (
     Host,
+    TaskConnection,
     TaskMessage,
     TaskMessageLevel,
     TaskFailureResult,
     TaskSuccessResult,
     task,
 )
-from tests.fixtures.connection_plugins import ConnectionPlugin, TestConnection
+from tests.fixtures.connection_plugins import ConnectionPlugin
 
 
 def test_genja_from_settings_file_rejects_invalid_path():
@@ -231,14 +232,13 @@ class RuntimeParentTask:
 @task(name="runtime_connection", connection_plugin_name="ssh")
 class RuntimeConnectionTask:
     def start(self, task, host, context):
-        assert isinstance(context.connection(), TestConnection)
+        assert isinstance(context.connection(), TaskConnection)
         connection = context.connection()
         return TaskSuccessResult(
             summary=f"connected to {host.hostname}",
             metadata={
                 "connection_alive": connection.is_alive(),
                 "connection_hostname": connection.key.hostname,
-                "opened_with": connection.opened_with,
             },
         )
 
@@ -671,17 +671,10 @@ def test_genja_runtime_passes_python_connection_into_runtime_context():
     results = runtime.run_task(RuntimeConnectionTask)
     data = results.to_dict()
 
+    assert results.passed_hosts == ["router1"], data["hosts"]["router1"]
     assert data["hosts"]["router1"]["outcome"]["Passed"]["metadata"] == {
         "connection_alive": True,
         "connection_hostname": "router1",
-        "opened_with": {
-            "hostname": "10.0.0.1",
-            "port": 22,
-            "username": "admin",
-            "password": "secret",
-            "platform": "ios",
-            "extras": None,
-        },
     }
 
 
@@ -730,7 +723,7 @@ def test_genja_runtime_opens_python_connection_for_dry_run():
             calls.append("dry_run")
             assert task.supports_dry_run is True
             assert context.dry_run is True
-            assert isinstance(context.connection(), TestConnection)
+            assert isinstance(context.connection(), TaskConnection)
             connection = context.connection()
             return TaskSuccessResult(
                 changed=True,
@@ -738,7 +731,6 @@ def test_genja_runtime_opens_python_connection_for_dry_run():
                 metadata={
                     "connection_alive": connection.is_alive(),
                     "connection_hostname": connection.key.hostname,
-                    "opened_with": connection.opened_with,
                 },
             )
 
@@ -765,17 +757,10 @@ def test_genja_runtime_opens_python_connection_for_dry_run():
 
     assert calls == ["dry_run"]
     assert data["hosts"]["router1"]["execution_metadata"]["dry_run"] is True
+    assert results.passed_hosts == ["router1"], data["hosts"]["router1"]
     assert data["hosts"]["router1"]["outcome"]["Passed"]["metadata"] == {
         "connection_alive": True,
         "connection_hostname": "router1",
-        "opened_with": {
-            "hostname": "10.0.0.1",
-            "port": 22,
-            "username": "admin",
-            "password": "secret",
-            "platform": "ios",
-            "extras": None,
-        },
     }
 
 
@@ -797,4 +782,4 @@ def test_genja_builder_registers_plugin_and_builds_runtime():
     )
 
     results = runtime.run_task(RuntimeConnectionTask)
-    assert results.passed_hosts == ["router1"]
+    assert results.passed_hosts == ["router1"], results.to_dict()

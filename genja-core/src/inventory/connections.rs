@@ -11,6 +11,11 @@ mod attempts;
 pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
 mod metadata;
 pub use metadata::*;
+mod leases;
+pub use leases::{
+    ConnectionAccessError, ConnectionGuard, ConnectionHandle, ConnectionLease, ConnectionRun,
+    ConnectionUsage, ConnectionUsageGuard, ManagedConnectionPool,
+};
 
 /// Backend-established eligibility for retrying an initial connection failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -791,7 +796,7 @@ pub struct ConnectionCounters {
 pub struct ConnectionManager {
     connections_map: DashMap<ConnectionKey, Arc<Mutex<dyn Connection>>>,
     connection_locks: DashMap<ConnectionKey, Arc<Mutex<()>>>,
-    connection_factory: RwLock<Option<Arc<ConnectionFactory>>>,
+    connection_factory: Arc<RwLock<Option<Arc<ConnectionFactory>>>>,
     counters: Arc<DashMap<String, ConnectionCounters>>,
 }
 
@@ -813,11 +818,23 @@ impl fmt::Debug for ConnectionManager {
 }
 
 impl ConnectionManager {
+    /// Create an isolated managed task cache sharing this manager's factory and counters.
+    ///
+    /// Legacy raw helpers remain in this manager's separate unmanaged cache.
+    pub fn managed_pool(&self) -> ManagedConnectionPool {
+        ManagedConnectionPool::new(Self {
+            connections_map: DashMap::new(),
+            connection_locks: DashMap::new(),
+            connection_factory: Arc::clone(&self.connection_factory),
+            counters: Arc::clone(&self.counters),
+        })
+    }
+
     pub fn with_connection_factory(factory: Arc<ConnectionFactory>) -> Self {
         Self {
             connections_map: DashMap::new(),
             connection_locks: DashMap::new(),
-            connection_factory: RwLock::new(Some(factory)),
+            connection_factory: Arc::new(RwLock::new(Some(factory))),
             counters: Arc::new(DashMap::new()),
         }
     }
@@ -1378,7 +1395,7 @@ impl Default for ConnectionManager {
         Self {
             connections_map: DashMap::new(),
             connection_locks: DashMap::new(),
-            connection_factory: RwLock::new(None),
+            connection_factory: Arc::new(RwLock::new(None)),
             counters: Arc::new(DashMap::new()),
         }
     }

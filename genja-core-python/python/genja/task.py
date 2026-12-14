@@ -169,6 +169,7 @@ from .genja import (
     IdempotencyCheckResult,
     IdempotencyMode,
     SessionVerificationConfig,
+    TaskConnection,
     TaskFailureKind,
     TaskMessage,
     TaskMessageLevel,
@@ -1016,7 +1017,10 @@ class TaskRuntimeContext:
     This class encapsulates runtime execution context information provided to
     task entrypoint methods during execution. It includes depth tracking for
     nested task execution, depth limits, dry-run state, and the resolved
-    connection object that the task can use to interact with the target host.
+    managed connection that the task can use to interact with the target host.
+    Connection operations are serialized and tracked. Retaining the connection
+    after task execution does not extend its authorization. Plugin instances and
+    their custom attributes are not exposed through this context.
 
     Task code can inspect the current retry attempt through
     ``current_attempt``, dry-run state through ``dry_run``, and the resolved
@@ -1032,7 +1036,7 @@ class TaskRuntimeContext:
         max_depth: int | None = None,
         current_attempt: int = 1,
         dry_run: bool = False,
-        connection: Any | None = None,
+        connection: TaskConnection | None = None,
     ) -> None:
         self._current_depth = current_depth
         self._max_depth = max_depth
@@ -1049,7 +1053,13 @@ class TaskRuntimeContext:
         """Whether the current task entrypoint is running in dry-run mode."""
         return self._dry_run
 
-    def connection(self) -> Any | None:
+    def connection(self) -> TaskConnection | None:
+        """Return managed command access, valid only during the task execution.
+
+        Use ``execute_command`` in blocking tasks and await
+        ``execute_command_async`` in async tasks. Expired access raises
+        ``RuntimeError``. Use ``key`` for host/plugin identity.
+        """
         return self._connection
 
     def has_connection(self) -> bool:
@@ -1976,6 +1986,7 @@ class TaskSkipResult(_GenjaModel):
 
 
 __all__ = [
+    "TaskConnection",
     "task",
     "CustomTaskFactory",
     "ExplicitInputSchema",

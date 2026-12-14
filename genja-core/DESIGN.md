@@ -2,9 +2,121 @@
 
 ## Connection Lifetime Implementation Target (#178)
 
-Status: proposed; the sections below describe the existing manager. The shared
+Status: phase-two lease foundation implemented; Python execution validation
+requires a maintainer run. The shared
 runtime/API contract lives in
 [Connection lifetime contract](../docs/design/connection-lifetime-contract.md).
+
+`leases.rs` provides generation-aware entries, run ownership, revocable task-host
+leases, and guards for admitted operations. `Inventory` lazily initializes one
+shared managed pool, with a separate raw backend cache sharing factory/counters
+with its legacy manager. The legacy cache described below is unmanaged; its raw
+helpers cannot retrieve managed execution sessions.
+
+Pool gates serialize acquisition/replacement. Entry usage mutexes protect short
+metadata transitions and are released before awaiting a command mutex or backend
+work. Operation admission and task revocation use the same usage mutex. Dropping
+a command guard releases its backend mutex before decrementing operation usage.
+Retirement marks the generation unavailable before waiting for leases/operations;
+one owned worker closes it and publishes shared completion. It never needs a pool
+gate to release usage. Conditional removal checks entry identity so late retirement
+cannot remove a replacement. Unconfirmed retirement keeps the generation fenced.
+
+High-level task-host lease ownership spans retries and checks and ends before
+subtasks execute. Context/handle clones do not extend authorization. Opening keeps
+the existing #177 worker ownership, with no new outer timeout around its cleanup.
+Python command waiters use an owned operation task so cancelling their wait does
+not release the command mutex or usage while backend work is still running.
+Blocking bodies retain separate admitted-work guards in their actual worker
+closures. Python coroutine wrappers retain completion tokens through `finally`;
+dropping a Rust waiter cannot release their usage before Python exits. These
+tokens do not extend authorization for new commands after the task lease ends.
+
+### Managed Connection Entry Flow
+
+This diagram describes the implemented phase-two entry path. Each high-level
+invocation creates one run identity. Only a host execution that actually requests
+a connection acquires a lease; queued hosts do not enter this acquisition path.
+
+```mermaid
+flowchart TD
+    Run["High-level task or task-list invocation"] --> Scope["Create one ConnectionRun shared by roots and subtasks"]
+    Scope --> Host["Runner starts a task-host execution"]
+    Host --> Required{"Task declares a connection plugin?"}
+    Required -->|No| Without["Execute without a connection lease"]
+    Required -->|Yes| Resolve["Resolve host/plugin key and connection parameters"]
+    Resolve --> Pool["Inventory.managed_connections: shared managed pool"]
+    Pool --> Gate["Acquire per-key pool gate within task deadline"]
+    Gate --> Cached{"Managed generation exists?"}
+    Cached -->|No| Open["Backend opening policy: reuse live session or open with #177 limits"]
+    Cached -->|Yes| Eligible{"Healthy, matching parameters, and not retiring?"}
+    Eligible -->|Yes| Open
+    Eligible -->|No| Retire["Start or join owned retirement; bar new leases"]
+    Retire --> Wait["Wait for existing leases and admitted work, then observe close"]
+    Wait --> Confirmed{"Local retirement confirmed?"}
+    Confirmed -->|Yes| Open
+    Confirmed -->|No or deadline| Unsafe["Return failure; keep generation unavailable"]
+    Open --> Opened{"Opening or cache reuse succeeds?"}
+    Opened -->|No| Failure["Return setup failure with connection diagnostics"]
+    Opened -->|Yes| Generation["Bind the returned instance to its tracked generation"]
+    Generation --> Lease{"Atomically acquire a task-host lease before retirement?"}
+    Lease -->|No| Retire
+    Lease -->|Yes| Access["Register run ownership, release gate, and pass revocable handle to task"]
+    Access --> Execute["Run checks, attempts, retry waits, and verification"]
+    Legacy["Explicit legacy Inventory.connections helpers"] --> Raw["Separate unmanaged raw cache"]
+```
+
+The managed backend and legacy cache share factory configuration and aggregate
+counters, but not sessions. The backend opening policy performs the final cache
+and liveness check; reusing a live instance consumes no opening attempt. Setup
+waits can fail at the task deadline before ownership is acquired, without closing
+another caller's connection. Unconfirmed opening or retirement marks the host
+unavailable through the runtime resolver. Fresh-session verification follows its
+separate replacement path: revoke old execution access before waiting for the
+pool gate, retire the old generation, and open a fresh instance under owned
+worker protection.
+
+### Connection Use, Release, and Retirement
+
+Leases protect execution lifetime. Operation guards additionally protect admitted
+work, including mutex waiters and language-bridge work that outlives its Rust
+waiter. The command mutex provides exclusive backend access.
+
+```mermaid
+flowchart TD
+    Call["Task uses its ConnectionHandle"] --> Authorized{"Execution authorization still valid?"}
+    Authorized -->|No| Expired["Return expired-access error"]
+    Authorized -->|Yes| Admit["Record admitted operation usage"]
+    Admit --> Mutex["Wait for exclusive connection mutex"]
+    Mutex --> Command["Execute backend operation"]
+    Command --> Unlock["Release mutex, then release operation usage"]
+
+    Finish["Task-host execution ends or its owner is dropped"] --> Revoke["Release lease and revoke its cloned handles"]
+    Revoke --> Cached["Eligible session remains cached; no automatic close in phase two"]
+
+    Request["Timeout or explicit retirement request"] --> Fence["Mark generation retiring and revoke requesting execution access"]
+    Fence --> Unused{"All leases and admitted work released?"}
+    Unused -->|No| Wait["Keep session protected while users finish"]
+    Wait --> Unused
+    Unlock -.->|Usage released| Unused
+    Revoke -.->|Lease released| Unused
+    Unused -->|Yes| Close["One owned worker calls backend close"]
+    Close --> Confirmed{"Local close confirmed?"}
+    Confirmed -->|Yes| Remove["Remove only the expected generation"]
+    Confirmed -->|No| Quarantine["Keep generation unavailable; report unconfirmed cleanup"]
+```
+
+The release arrows into the retirement check represent progress for an already
+requested retirement; releasing usage alone does not initiate closure. Backend
+work is never performed under the short usage-metadata mutex. Canceling a mutex
+waiter releases its operation usage; admitted work that continues independently
+keeps its own guard until actual completion. Cleanup observation can time out
+while the owned retirement continues. A timeout observer also waits for any
+owned replacement holding the key's pool gate before claiming completion.
+
+Idle timers, normal end-of-run cleanup, shutdown APIs, and cleanup summary logs
+remain later phases of the shared lifetime contract. They are not implemented
+steps in these diagrams.
 
 Implementation must preserve these manager invariants:
 

@@ -105,7 +105,8 @@ pub use genja_cli as cli;
 pub use genja_core;
 pub use genja_core::GenjaError;
 use genja_core::inventory::{
-    Connection, ConnectionKey, Host, Hosts, Inventory, ResolvedConnectionParams,
+    Connection, ConnectionHandle, ConnectionKey, ConnectionLease, ConnectionRun, Host, Hosts,
+    Inventory, ResolvedConnectionParams,
 };
 use genja_core::settings::RunnerConfig;
 use genja_core::task::{
@@ -174,6 +175,7 @@ pub mod plugins;
 struct RuntimeTaskConnectionResolver {
     inventory: Arc<Inventory>,
     unavailable_hosts: Arc<StdMutex<HashMap<String, usize>>>,
+    run: ConnectionRun,
 }
 
 impl RuntimeTaskConnectionResolver {
@@ -188,6 +190,7 @@ impl RuntimeTaskConnectionResolver {
         Self {
             inventory,
             unavailable_hosts,
+            run: ConnectionRun::new(),
         }
     }
 
@@ -221,6 +224,76 @@ impl RuntimeTaskConnectionResolver {
 
 #[async_trait]
 impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
+    async fn resolve_task_connection_lease(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        options: &genja_core::inventory::ConnectionOpenOptions,
+    ) -> Result<Option<ConnectionLease>, genja_core::inventory::ConnectionOpenError> {
+        use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+        let Some((key, params)) = self
+            .task_connection_key_and_params(task, hostname)
+            .map_err(|error| {
+                ConnectionOpenError::new(ConnectionFailureKind::Permanent, error.to_string())
+            })?
+        else {
+            return Ok(None);
+        };
+        let result = self
+            .inventory
+            .managed_connections()
+            .acquire(&key, &params, options, &self.run)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.local_termination_confirmed())
+        {
+            self.mark_host_unavailable_after_timeout(hostname);
+        }
+        result
+    }
+
+    async fn replace_task_connection_lease(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        previous: Option<&ConnectionHandle>,
+    ) -> Result<Option<ConnectionLease>, GenjaError> {
+        if self.host_unavailable_after_timeout(hostname) {
+            return Err(GenjaError::Message(
+                "connection cleanup is unconfirmed for this host".into(),
+            ));
+        }
+        let Some((key, params)) = self.task_connection_key_and_params(task, hostname)? else {
+            return Ok(None);
+        };
+        let result = self
+            .inventory
+            .managed_connections()
+            .replace(&key, &params, &self.run, previous)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.local_termination_confirmed())
+        {
+            self.mark_host_unavailable_after_timeout(hostname);
+        }
+        result.map_err(|error| GenjaError::Message(error.to_string()))
+    }
+
+    fn request_task_connection_close_handle(
+        &self,
+        _task: &dyn Task,
+        _hostname: &str,
+        connection: Option<ConnectionHandle>,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        Some(
+            self.inventory
+                .managed_connections()
+                .request_close(connection?),
+        )
+    }
+
     async fn resolve_task_connection(
         &self,
         task: &dyn Task,
@@ -2559,7 +2632,7 @@ mod tests {
             context: &TaskRuntimeContext,
         ) -> Result<HostTaskResult, TaskError> {
             let alive = if let Some(connection) = context.connection() {
-                let guard = connection.lock().await;
+                let guard = connection.lock().await.map_err(TaskError::new)?;
                 guard.is_alive()
             } else {
                 false
@@ -2698,7 +2771,7 @@ mod tests {
             self.saw_dry_run_context
                 .store(context.dry_run(), Ordering::SeqCst);
             let alive = if let Some(connection) = context.connection() {
-                let guard = connection.lock().await;
+                let guard = connection.lock().await.map_err(TaskError::new)?;
                 guard.is_alive()
             } else {
                 false
@@ -4735,6 +4808,194 @@ mod tests {
                 .expect("router1 result should exist")
                 .is_passed()
         );
+    }
+
+    #[test]
+    fn managed_leases_span_roots_and_subtasks_without_authorizing_retained_handles() {
+        use genja_core::inventory::ConnectionHandle;
+        use std::sync::Mutex as StdMutex;
+
+        struct LeaseTask {
+            name: &'static str,
+            seen: Arc<StdMutex<Vec<(String, ConnectionHandle)>>>,
+            children: Vec<Arc<dyn Task>>,
+        }
+        impl TaskInfo for LeaseTask {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn connection_plugin_name(&self) -> Option<&str> {
+                Some("test")
+            }
+            fn options(&self) -> Option<&Value> {
+                None
+            }
+        }
+        #[async_trait]
+        impl Task for LeaseTask {
+            async fn start_async(
+                &self,
+                _: &Host,
+                context: &TaskRuntimeContext,
+            ) -> Result<HostTaskResult, TaskError> {
+                let handle = context.connection().unwrap().clone();
+                assert_eq!(handle.usage().leases, 1);
+                assert_eq!(handle.usage().runs, 1);
+                let prior = self.seen.lock().unwrap().clone();
+                for (_, previous) in prior {
+                    assert!(previous.lock().await.is_err());
+                    if previous.key() == handle.key() {
+                        assert_eq!(previous.generation(), handle.generation());
+                    }
+                }
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((self.name.to_owned(), handle));
+                Ok(HostTaskResult::passed(TaskSuccess::new()))
+            }
+            fn sub_tasks(&self) -> Vec<Arc<dyn Task>> {
+                self.children.clone()
+            }
+            fn execution_mode(&self) -> TaskExecutionMode {
+                TaskExecutionMode::Async
+            }
+        }
+
+        for runner in ["serial", "threaded"] {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let mut plugins = PluginManager::new();
+            plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+            let settings = Settings::builder()
+                .runner(
+                    RunnerConfig::builder()
+                        .plugin(runner)
+                        .worker_count(1)
+                        .build(),
+                )
+                .build();
+            let genja = Genja::builder(test_inventory())
+                .with_settings(settings)
+                .with_plugin_manager(plugins)
+                .build()
+                .unwrap();
+            let mut tasks = Tasks::new();
+            tasks.add_task(LeaseTask {
+                name: "root",
+                seen: seen.clone(),
+                children: vec![Arc::new(LeaseTask {
+                    name: "child",
+                    seen: seen.clone(),
+                    children: vec![],
+                })],
+            });
+            tasks.add_task(LeaseTask {
+                name: "second",
+                seen: seen.clone(),
+                children: vec![],
+            });
+            let results = genja.run_tasks(tasks, 1).unwrap();
+            assert_eq!(results.len(), 2);
+            assert_eq!(
+                results[0].sub_task("child").unwrap().passed_hosts().len(),
+                2
+            );
+            let handles = seen.lock().unwrap();
+            assert_eq!(handles.len(), 6);
+            for (_, handle) in handles.iter() {
+                assert_eq!(handle.usage().leases, 0);
+                assert_eq!(handle.usage().runs, 0);
+            }
+            assert_eq!(
+                genja
+                    .inventory
+                    .as_ref()
+                    .unwrap()
+                    .connections()
+                    .connection_counters_for("test")
+                    .unwrap()
+                    .create_calls,
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_invocation_preserves_usage_while_its_blocking_body_still_runs() {
+        use genja_core::inventory::ConnectionHandle;
+        use std::sync::Mutex as StdMutex;
+
+        struct HoldingTask {
+            entered: StdMutex<Option<tokio::sync::oneshot::Sender<ConnectionHandle>>>,
+            release: StdMutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl TaskInfo for HoldingTask {
+            fn name(&self) -> &str {
+                "holding"
+            }
+            fn connection_plugin_name(&self) -> Option<&str> {
+                Some("test")
+            }
+        }
+        #[async_trait]
+        impl Task for HoldingTask {
+            fn start(
+                &self,
+                _: &Host,
+                context: &BlockingTaskRuntimeContext,
+            ) -> Result<HostTaskResult, TaskError> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(context.connection().unwrap().handle())
+                    .unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                Ok(HostTaskResult::passed(TaskSuccess::new()))
+            }
+            fn execution_mode(&self) -> TaskExecutionMode {
+                TaskExecutionMode::Blocking
+            }
+        }
+        let mut plugins = PluginManager::new();
+        plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+        let genja = Arc::new(
+            Genja::builder(single_host_inventory())
+                .with_plugin_manager(plugins)
+                .build()
+                .unwrap(),
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let runtime = genja.clone();
+        let invocation = tokio::spawn(async move {
+            runtime
+                .run_task_async(
+                    HoldingTask {
+                        entered: StdMutex::new(Some(entered_tx)),
+                        release: StdMutex::new(release_rx),
+                    },
+                    0,
+                )
+                .await
+        });
+        let handle = entered_rx.await.unwrap();
+        invocation.abort();
+        assert!(invocation.await.unwrap_err().is_cancelled());
+        assert_eq!(handle.usage().leases, 0);
+        assert_eq!(handle.usage().operations, 1);
+        assert!(handle.lock().await.is_err());
+        let mut closed = genja
+            .inventory
+            .as_ref()
+            .unwrap()
+            .managed_connections()
+            .request_close(handle.clone());
+        assert!(closed.try_recv().is_err());
+        release_tx.send(()).unwrap();
+        assert!(closed.await.unwrap());
+        assert_eq!(handle.usage().operations, 0);
     }
 
     #[test]

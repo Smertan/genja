@@ -108,14 +108,14 @@ router2
 
 ## Run A Task
 
-Rust callers can use either:
-
-- `run_task(...)` from synchronous code
-- `run_task_async(...)` from inside `#[tokio::main]` or another active Tokio runtime
-
-The sync wrapper returns an error if it is called from an active Tokio runtime.
-
 === ":fontawesome-brands-rust: Rust"
+
+    Use either:
+
+    - `run_task(...)` from synchronous code
+    - `run_task_async(...)` from inside `#[tokio::main]` or another active Tokio runtime
+
+    The sync wrapper returns an error if it is called from an active Tokio runtime.
 
     ```rust
     use genja::genja_core::inventory::Host;
@@ -240,7 +240,7 @@ The sync wrapper returns an error if it is called from an active Tokio runtime.
             connection = context.connection()
             show_version = None
             if connection is not None:
-                show_version = await connection.execute_command("show version")
+                show_version = await connection.execute_command_async("show version")
 
             return TaskSuccessResult(
                 summary=f"collected facts from {host.hostname}",

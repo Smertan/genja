@@ -1,5 +1,5 @@
 use ::genja::Genja as RuntimeGenja;
-use ::genja_core::inventory::{ConnectionKey, Host, Hosts};
+use ::genja_core::inventory::{ConnectionHandle, ConnectionKey, ConnectionUsageGuard, Host, Hosts};
 use ::genja_core::task::{
     HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, SessionVerificationConfig,
     SubtaskContinuation, Task, TaskConnectionResolver, TaskDefinition, TaskError,
@@ -9,7 +9,7 @@ use ::genja_core::task::{
     validate_explicit_task_id, validate_task_version,
 };
 use async_trait::async_trait;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyModule};
 use pyo3_async_runtimes::tokio::future_into_py;
@@ -18,8 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::plugin_manager::{
-    python_connection_from_runtime_connection, resolve_python_cancellable_awaitable_async,
-    resolve_python_maybe_awaitable_async,
+    resolve_python_cancellable_awaitable_async, resolve_python_maybe_awaitable_async,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -637,12 +636,144 @@ struct PythonBackedTask {
     async_loop: Option<Arc<Py<PyAny>>>,
 }
 
+/// Managed connection access exposed to Python tasks instead of a raw plugin instance.
+#[pyclass(name = "TaskConnection", module = "genja.genja")]
+struct PyTaskConnection {
+    handle: ConnectionHandle,
+    runtime: tokio::runtime::Handle,
+}
+
+#[pymethods]
+impl PyTaskConnection {
+    /// Identity of the inventory host and connection plugin.
+    #[getter]
+    fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("hostname", &self.handle.key().hostname)?;
+        kwargs.set_item("plugin_name", &self.handle.key().plugin_name)?;
+        PyModule::import(py, "genja.connection")?
+            .getattr("ConnectionKey")?
+            .call((), Some(&kwargs))
+            .map(Bound::unbind)
+    }
+
+    /// Whether the backend is alive; expired task access raises RuntimeError.
+    fn is_alive(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| {
+            self.runtime.block_on(async {
+                let guard = self
+                    .handle
+                    .lock()
+                    .await
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                Ok(guard.is_alive())
+            })
+        })
+    }
+
+    /// Execute a command with exclusive tracked access, blocking this Python caller.
+    fn execute_command(&self, py: Python<'_>, command: String) -> PyResult<String> {
+        py.detach(|| {
+            self.runtime
+                .block_on(execute_managed_python_command(self.handle.clone(), command))
+        })
+    }
+
+    /// Await a command with exclusive tracked access.
+    ///
+    /// Cancelling the waiter does not release usage while backend work is running.
+    fn execute_command_async<'py>(
+        &self,
+        py: Python<'py>,
+        command: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let runtime = self.runtime.clone();
+        future_into_py(py, async move {
+            runtime
+                .spawn(execute_managed_python_command(handle, command))
+                .await
+                .map_err(|error| {
+                    PyRuntimeError::new_err(format!("connection operation failed: {error}"))
+                })?
+        })
+    }
+}
+
+async fn execute_managed_python_command(
+    handle: ConnectionHandle,
+    command: String,
+) -> PyResult<String> {
+    let mut guard = handle
+        .lock()
+        .await
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    guard
+        .execute_command(&command)
+        .await
+        .map_err(PyRuntimeError::new_err)
+}
+
+fn python_task_connection(handle: ConnectionHandle) -> Result<Py<PyAny>, TaskError> {
+    Python::attach(|py| {
+        Py::new(
+            py,
+            PyTaskConnection {
+                handle,
+                runtime: tokio::runtime::Handle::current(),
+            },
+        )
+        .map(Py::into_any)
+        .map_err(python_task_error)
+    })
+}
+
+/// Private completion token held by the actual Python coroutine, not its waiter.
+#[pyclass]
+struct PythonTaskUsage {
+    usage: std::sync::Mutex<Option<ConnectionUsageGuard>>,
+}
+
+#[pymethods]
+impl PythonTaskUsage {
+    /// Release lifetime protection when the Python coroutine exits.
+    fn finish(&self) {
+        self.usage
+            .lock()
+            .expect("Python task usage poisoned")
+            .take();
+    }
+}
+
+fn wrap_python_task_usage(
+    py: Python<'_>,
+    value: Py<PyAny>,
+    handle: Option<&ConnectionHandle>,
+) -> PyResult<Py<PyAny>> {
+    let Some(handle) = handle else {
+        return Ok(value);
+    };
+    let usage = handle
+        .retain_usage()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let token = Py::new(
+        py,
+        PythonTaskUsage {
+            usage: std::sync::Mutex::new(Some(usage)),
+        },
+    )?;
+    PyModule::import(py, "genja._cancellable")?
+        .call_method1("run_with_usage", (value, token))
+        .map(Bound::unbind)
+}
+
 struct PythonTaskRunContext {
     current_depth: usize,
     max_depth: Option<usize>,
     current_attempt: usize,
     dry_run: bool,
     connection: Option<Py<PyAny>>,
+    connection_handle: Option<ConnectionHandle>,
     async_work_state: Option<Arc<::genja_core::task::AsyncWorkState>>,
 }
 
@@ -657,6 +788,7 @@ impl PythonTaskRunContext {
             current_attempt: context.current_attempt(),
             dry_run: context.dry_run(),
             connection,
+            connection_handle: context.connection().map(|connection| connection.handle()),
             async_work_state: None,
         }
     }
@@ -668,6 +800,7 @@ impl PythonTaskRunContext {
             current_attempt: context.current_attempt(),
             dry_run: context.dry_run(),
             connection,
+            connection_handle: context.connection().cloned(),
             async_work_state: context.async_work_state().cloned(),
         }
     }
@@ -727,13 +860,10 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &::genja_core::task::BlockingTaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = match context.connection() {
-            Some(connection) => Some(connection.with_connection(|connection| {
-                Ok(python_connection_from_runtime_connection(connection))
-            })?),
-            None => None,
-        }
-        .flatten();
+        let python_connection = context
+            .connection()
+            .map(|connection| python_task_connection(connection.handle()))
+            .transpose()?;
         self.run_python_blocking(
             host,
             PythonTaskRunContext::from_blocking(context, python_connection),
@@ -746,13 +876,10 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &::genja_core::task::BlockingTaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = match context.connection() {
-            Some(connection) => Some(connection.with_connection(|connection| {
-                Ok(python_connection_from_runtime_connection(connection))
-            })?),
-            None => None,
-        }
-        .flatten();
+        let python_connection = context
+            .connection()
+            .map(|connection| python_task_connection(connection.handle()))
+            .transpose()?;
         self.run_python_blocking(
             host,
             PythonTaskRunContext::from_blocking(context, python_connection),
@@ -765,13 +892,10 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &::genja_core::task::BlockingTaskRuntimeContext,
     ) -> Result<IdempotencyCheck, TaskError> {
-        let python_connection = match context.connection() {
-            Some(connection) => Some(connection.with_connection(|connection| {
-                Ok(python_connection_from_runtime_connection(connection))
-            })?),
-            None => None,
-        }
-        .flatten();
+        let python_connection = context
+            .connection()
+            .map(|connection| python_task_connection(connection.handle()))
+            .transpose()?;
         self.run_python_check_blocking(
             host,
             PythonTaskRunContext::from_blocking(context, python_connection),
@@ -784,12 +908,11 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &TaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = if let Some(connection) = context.connection() {
-            let guard = connection.lock().await;
-            python_connection_from_runtime_connection(&*guard)
-        } else {
-            None
-        };
+        let python_connection = context
+            .connection()
+            .cloned()
+            .map(python_task_connection)
+            .transpose()?;
         self.run_python(
             host,
             PythonTaskRunContext::from_async(context, python_connection),
@@ -803,12 +926,11 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &TaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = if let Some(connection) = context.connection() {
-            let guard = connection.lock().await;
-            python_connection_from_runtime_connection(&*guard)
-        } else {
-            None
-        };
+        let python_connection = context
+            .connection()
+            .cloned()
+            .map(python_task_connection)
+            .transpose()?;
         self.run_python(
             host,
             PythonTaskRunContext::from_async(context, python_connection),
@@ -822,12 +944,11 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &TaskRuntimeContext,
     ) -> Result<IdempotencyCheck, TaskError> {
-        let python_connection = if let Some(connection) = context.connection() {
-            let guard = connection.lock().await;
-            python_connection_from_runtime_connection(&*guard)
-        } else {
-            None
-        };
+        let python_connection = context
+            .connection()
+            .cloned()
+            .map(python_task_connection)
+            .transpose()?;
         self.run_python_check(
             host,
             PythonTaskRunContext::from_async(context, python_connection),
@@ -939,9 +1060,11 @@ impl PythonBackedTask {
             )
             .map_err(python_task_error)?;
 
-            instance
+            let value = instance
                 .call_method1(method_name, (task_payload, host_payload, context_payload))
                 .map(Bound::unbind)
+                .map_err(python_task_error)?;
+            wrap_python_task_usage(py, value, context.connection_handle.as_ref())
                 .map_err(python_task_error)
         })?;
         let result = match (self.async_loop.as_deref(), async_work_state) {
@@ -1038,9 +1161,11 @@ impl PythonBackedTask {
             )
             .map_err(python_task_error)?;
 
-            instance
+            let value = instance
                 .call_method1(method_name, (task_payload, host_payload, context_payload))
                 .map(Bound::unbind)
+                .map_err(python_task_error)?;
+            wrap_python_task_usage(py, value, context.connection_handle.as_ref())
                 .map_err(python_task_error)
         })?;
         let result = match (self.async_loop.as_deref(), async_work_state) {
@@ -1875,6 +2000,7 @@ fn resolve_task_list_run_options(
 }
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyTaskConnection>()?;
     module.add_class::<PyHostTaskResult>()?;
     module.add_class::<PyIdempotencyMode>()?;
     module.add_class::<PyTaskMessageLevel>()?;

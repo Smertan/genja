@@ -23,6 +23,10 @@
 //!   Optional `execution_metadata.connection` summaries retain initial connection
 //!   attempts, cache reuse, recovery, and cleanup observations after success or failure.
 //!   Existing top-level attempt fields count task execution only.
+//! - **Managed Connections**: Task contexts expose revocable connection handles.
+//!   Task-host leases span checks and retries; command guards serialize operations
+//!   and retain admitted usage independently of task authorization. Blocking and
+//!   Python work remain tracked when they outlive a dropped Rust waiter.
 //! - **Retry Policies**: [`TaskRetryPolicy`] receives a read-only
 //!   [`TaskRetryContext`] and returns a [`TaskRetryDecision`]. Built-in
 //!   [`NoRetry`], [`FixedRetry`], and [`ExponentialRetry`] implementations
@@ -643,7 +647,10 @@
 //!
 //! Tasks can define sub-tasks that execute after the parent task completes. This
 //!
-use crate::inventory::{Connection, ConnectionCleanupBudget, ConnectionOpenOptions, Host};
+use crate::inventory::{
+    Connection, ConnectionCleanupBudget, ConnectionHandle, ConnectionLease, ConnectionOpenOptions,
+    Host,
+};
 use crate::settings::RunnerConfig;
 use crate::types::{CustomTreeMap, NatString};
 use async_recursion::async_recursion;
@@ -3640,13 +3647,8 @@ async fn verify_replacement_session(
     config: &SessionVerificationConfig,
     task_attempt: usize,
     deadline: Option<TaskDeadline>,
-) -> Result<
-    (
-        SessionVerificationMetadata,
-        Option<Arc<Mutex<dyn Connection>>>,
-    ),
-    HostTaskResult,
-> {
+    previous: Option<&ConnectionHandle>,
+) -> Result<(SessionVerificationMetadata, Option<ConnectionLease>), HostTaskResult> {
     let max_attempts = config.max_attempts();
     let mut last_error = None;
 
@@ -3667,7 +3669,7 @@ async fn verify_replacement_session(
         }
         match within_deadline(
             deadline,
-            connection_resolver.replace_task_connection(task, hostname),
+            connection_resolver.replace_task_connection_lease(task, hostname, previous),
         )
         .await
         {
@@ -3756,7 +3758,7 @@ async fn run_replacement_idempotency_post_check(
     task: Arc<dyn Task>,
     host: &Host,
     original_result: HostTaskResult,
-    replacement_connection: Option<Arc<Mutex<dyn Connection>>>,
+    replacement_connection: Option<ConnectionHandle>,
     execution_context: TaskExecutionContext,
     attempt: usize,
     control: AsyncTaskControl,
@@ -3779,7 +3781,7 @@ async fn run_replacement_idempotency_post_check(
     let check_result = match task.execution_mode() {
         TaskExecutionMode::Async => {
             let mut runtime_context =
-                TaskRuntimeContext::new(execution_context, replacement_connection)
+                TaskRuntimeContext::from_handle(execution_context, replacement_connection)
                     .with_current_attempt(attempt);
             if let Some(state) = async_work_state {
                 runtime_context = runtime_context.with_async_work_state(state);
@@ -3797,14 +3799,27 @@ async fn run_replacement_idempotency_post_check(
             }
         }
         TaskExecutionMode::Blocking => {
-            let blocking_context = BlockingTaskRuntimeContext::new(
+            let execution_usage = match replacement_connection
+                .as_ref()
+                .map(ConnectionHandle::retain_usage)
+                .transpose()
+            {
+                Ok(usage) => usage,
+                Err(error) => return HostTaskResult::failed(TaskFailure::new(error)),
+            };
+            let blocking_context = BlockingTaskRuntimeContext::from_handle(
                 execution_context,
                 replacement_connection,
                 Handle::current(),
             )
             .with_current_attempt(attempt);
             let host = host.clone();
-            match task::spawn_blocking(move || task.check(&host, &blocking_context)).await {
+            match task::spawn_blocking(move || {
+                let _execution_usage = execution_usage;
+                task.check(&host, &blocking_context)
+            })
+            .await
+            {
                 Ok(result) => {
                     if let Some(timeout_result) = deadline_failure_if_expired(
                         deadline,
@@ -3853,6 +3868,7 @@ async fn verify_after_retries(
     task: &Arc<dyn Task>,
     mut host_result: HostTaskResult,
     context: VerificationContext<'_>,
+    cleanup_connection: &mut Option<ConnectionHandle>,
 ) -> HostTaskResult {
     let VerificationContext {
         hostname,
@@ -3888,10 +3904,12 @@ async fn verify_after_retries(
         config,
         attempts,
         deadline,
+        cleanup_connection.as_ref(),
     )
     .await
     {
         Ok((metadata, replacement_connection)) => {
+            *cleanup_connection = replacement_connection.as_ref().map(ConnectionLease::handle);
             host_result = with_session_verification_metadata(host_result, metadata);
             if let Some(timeout_result) =
                 deadline_failure_if_expired(deadline, "fresh_session_verification", attempts, true)
@@ -3903,7 +3921,7 @@ async fn verify_after_retries(
                     Arc::clone(task),
                     host,
                     host_result,
-                    replacement_connection,
+                    cleanup_connection.clone(),
                     execution,
                     attempts,
                     AsyncTaskControl {
@@ -3960,7 +3978,7 @@ struct PostRetryFinalization<'a> {
     verification: VerificationContext<'a>,
     recording: HostResultRecording<'a>,
     settings: RetrySettings,
-    connection_for_cleanup: Option<Arc<Mutex<dyn Connection>>>,
+    connection_for_cleanup: Option<ConnectionHandle>,
 }
 
 fn record_host_result(
@@ -4077,7 +4095,7 @@ fn record_host_result(
 async fn run_task_attempt(
     task: Arc<dyn Task>,
     host: &Host,
-    connection: Option<Arc<Mutex<dyn Connection>>>,
+    connection: Option<ConnectionHandle>,
     execution_context: TaskExecutionContext,
     attempt: usize,
     dry_run: bool,
@@ -4097,9 +4115,10 @@ async fn run_task_attempt(
         TaskExecutionMode::Async => {
             let phase = std::sync::atomic::AtomicU8::new(if dry_run { 3 } else { 0 });
             let work = async {
-                let mut runtime_context = TaskRuntimeContext::new(execution_context, connection)
-                    .with_current_attempt(attempt)
-                    .with_dry_run(dry_run);
+                let mut runtime_context =
+                    TaskRuntimeContext::from_handle(execution_context, connection)
+                        .with_current_attempt(attempt)
+                        .with_dry_run(dry_run);
                 if let Some(state) = async_work_state {
                     runtime_context = runtime_context.with_async_work_state(state);
                 }
@@ -4182,13 +4201,25 @@ async fn run_task_attempt(
             } else {
                 0
             }));
+            let execution_usage = match connection
+                .as_ref()
+                .map(ConnectionHandle::retain_usage)
+                .transpose()
+            {
+                Ok(usage) => usage,
+                Err(error) => return HostTaskResult::failed(TaskFailure::new(error)),
+            };
             let work_phase = Arc::clone(&phase);
-            let blocking_context =
-                BlockingTaskRuntimeContext::new(execution_context, connection, Handle::current())
-                    .with_current_attempt(attempt)
-                    .with_dry_run(dry_run);
+            let blocking_context = BlockingTaskRuntimeContext::from_handle(
+                execution_context,
+                connection,
+                Handle::current(),
+            )
+            .with_current_attempt(attempt)
+            .with_dry_run(dry_run);
             let host = host.clone();
             match task::spawn_blocking(move || {
+                let _execution_usage = execution_usage;
                 if dry_run {
                     task.dry_run(&host, &blocking_context)
                 } else {
@@ -4286,7 +4317,7 @@ struct TaskRetryLoop<'a> {
     task: Arc<dyn Task>,
     hostname: &'a str,
     host: &'a Host,
-    connection: Option<Arc<Mutex<dyn Connection>>>,
+    connection: Option<ConnectionHandle>,
     processor_context: &'a TaskProcessorContext,
     processors: &'a [Arc<dyn TaskProcessor>],
     depth: usize,
@@ -4772,7 +4803,7 @@ async fn observe_timeout_cleanup(
     task: &dyn Task,
     hostname: &str,
     resolver: Option<&dyn TaskConnectionResolver>,
-    connection: Option<Arc<Mutex<dyn Connection>>>,
+    connection: Option<ConnectionHandle>,
     async_work_state: Option<&AsyncWorkState>,
     cleanup_budget: &ConnectionCleanupBudget,
 ) {
@@ -4803,7 +4834,7 @@ async fn observe_timeout_cleanup(
     let close_receiver = external_work_finished
         .then(|| {
             resolver.and_then(|resolver| {
-                resolver.request_task_connection_close(task, hostname, connection)
+                resolver.request_task_connection_close_handle(task, hostname, connection)
             })
         })
         .flatten();
@@ -4959,7 +4990,7 @@ fn preflight_task_timeout(
 
 /// Outcome of initial connection setup before task attempts begin.
 enum InitialConnectionResolution {
-    Ready(Option<Arc<Mutex<dyn Connection>>>),
+    Ready(Option<ConnectionLease>),
     Finished {
         result: Box<HostTaskResult>,
         finished_at: SystemTime,
@@ -5028,7 +5059,7 @@ async fn resolve_initial_connection(
 ) -> InitialConnectionResolution {
     let connection = if let Some(resolver) = resolver {
         match resolver
-            .resolve_task_connection(task, hostname, options)
+            .resolve_task_connection_lease(task, hostname, options)
             .await
         {
             Ok(connection) => connection,
@@ -5048,7 +5079,7 @@ async fn resolve_initial_connection(
             task,
             hostname,
             resolver,
-            connection.clone(),
+            connection.as_ref().map(ConnectionLease::handle),
             async_work_state,
             &options.cleanup,
         )
@@ -5074,14 +5105,15 @@ async fn finalize_after_retries(
         verification,
         recording,
         settings,
-        connection_for_cleanup,
+        mut connection_for_cleanup,
     } = context;
     let hostname = verification.hostname;
     let resolver = verification.connection_resolver;
     let attempts = verification.attempts;
     let async_work_state = verification.async_work_state.clone();
 
-    let mut host_result = verify_after_retries(task, host_result, verification).await;
+    let mut host_result =
+        verify_after_retries(task, host_result, verification, &mut connection_for_cleanup).await;
     let finished_at = SystemTime::now();
     observe_timeout_cleanup(
         &mut host_result,
@@ -5364,20 +5396,42 @@ impl TaskExecutionContext {
 #[derive(Debug, Clone)]
 pub struct TaskRuntimeContext {
     execution: TaskExecutionContext,
-    connection: Option<Arc<Mutex<dyn Connection>>>,
+    connection: Option<ConnectionHandle>,
+    owned_lease: Option<Arc<ConnectionLease>>,
     async_work_state: Option<Arc<AsyncWorkState>>,
     current_attempt: usize,
     dry_run: bool,
 }
 
 impl TaskRuntimeContext {
+    /// Construct a standalone context around an explicitly unmanaged connection.
+    ///
+    /// High-level execution uses externally owned leases through `from_handle`.
+    /// Raw references retained by this constructor's caller remain its responsibility.
     pub fn new(
         execution: TaskExecutionContext,
         connection: Option<Arc<Mutex<dyn Connection>>>,
     ) -> Self {
+        let lease = connection.map(|connection| {
+            Arc::new(ConnectionLease::unmanaged(
+                crate::inventory::ConnectionKey::new("", ""),
+                connection,
+            ))
+        });
+        let mut context = Self::from_handle(execution, lease.as_ref().map(|lease| lease.handle()));
+        context.owned_lease = lease;
+        context
+    }
+
+    /// Construct access whose authorization is owned by an execution lease.
+    pub fn from_handle(
+        execution: TaskExecutionContext,
+        connection: Option<ConnectionHandle>,
+    ) -> Self {
         Self {
             execution,
             connection,
+            owned_lease: None,
             async_work_state: None,
             current_attempt: 1,
             dry_run: false,
@@ -5416,7 +5470,11 @@ impl TaskRuntimeContext {
         self
     }
 
-    pub fn connection(&self) -> Option<&Arc<Mutex<dyn Connection>>> {
+    /// Return revocable access to this execution's connection.
+    ///
+    /// Clones share authorization and cannot extend the execution's lifetime.
+    /// Lock acquisition fails after the execution owner releases its lease.
+    pub fn connection(&self) -> Option<&ConnectionHandle> {
         self.connection.as_ref()
     }
 
@@ -5443,7 +5501,7 @@ impl TaskRuntimeContext {
             return Ok(None);
         };
 
-        let mut guard = connection.blocking_lock();
+        let mut guard = connection.blocking_lock().map_err(TaskError::new)?;
 
         f(&mut *guard).map(Some)
     }
@@ -5453,7 +5511,7 @@ impl TaskRuntimeContext {
             return Ok(None);
         };
 
-        let mut guard = connection.lock().await;
+        let mut guard = connection.lock().await.map_err(TaskError::new)?;
         guard
             .execute_command(command)
             .await
@@ -5464,7 +5522,8 @@ impl TaskRuntimeContext {
 
 #[derive(Clone)]
 pub struct BlockingTaskConnection {
-    inner: Arc<Mutex<dyn Connection>>,
+    inner: ConnectionHandle,
+    _owned_lease: Option<Arc<ConnectionLease>>,
     runtime_handle: Handle,
 }
 
@@ -5475,27 +5534,47 @@ impl fmt::Debug for BlockingTaskConnection {
 }
 
 impl BlockingTaskConnection {
+    /// Adapt an explicitly unmanaged connection for standalone blocking access.
     pub fn new(inner: Arc<Mutex<dyn Connection>>, runtime_handle: Handle) -> Self {
-        Self {
+        let lease = Arc::new(ConnectionLease::unmanaged(
+            crate::inventory::ConnectionKey::new("", ""),
             inner,
+        ));
+        Self {
+            inner: lease.handle(),
+            _owned_lease: Some(lease),
             runtime_handle,
         }
+    }
+
+    /// Wrap managed task access for blocking operations.
+    pub fn from_handle(inner: ConnectionHandle, runtime_handle: Handle) -> Self {
+        Self {
+            inner,
+            _owned_lease: None,
+            runtime_handle,
+        }
+    }
+
+    /// Clone revocable task access without exposing the backend connection.
+    pub fn handle(&self) -> ConnectionHandle {
+        self.inner.clone()
     }
 
     pub fn with_connection<R>(
         &self,
         f: impl FnOnce(&mut dyn Connection) -> Result<R, TaskError>,
     ) -> Result<R, TaskError> {
-        let mut guard = self.inner.blocking_lock();
+        let mut guard = self.inner.blocking_lock().map_err(TaskError::new)?;
         f(&mut *guard)
     }
 
     pub fn execute_command(&self, command: &str) -> Result<String, TaskError> {
         let command = command.to_string();
-        let connection = Arc::clone(&self.inner);
+        let connection = self.inner.clone();
         self.runtime_handle
             .block_on(async move {
-                let mut guard = connection.lock().await;
+                let mut guard = connection.lock().await.map_err(|error| error.to_string())?;
                 guard.execute_command(&command).await
             })
             .map_err(|err| TaskError::new(std::io::Error::other(err)))
@@ -5511,6 +5590,7 @@ pub struct BlockingTaskRuntimeContext {
 }
 
 impl BlockingTaskRuntimeContext {
+    /// Construct a standalone blocking context around an unmanaged connection.
     pub fn new(
         execution: TaskExecutionContext,
         connection: Option<Arc<Mutex<dyn Connection>>>,
@@ -5520,6 +5600,21 @@ impl BlockingTaskRuntimeContext {
             execution,
             connection: connection
                 .map(|connection| BlockingTaskConnection::new(connection, runtime_handle)),
+            current_attempt: 1,
+            dry_run: false,
+        }
+    }
+
+    /// Construct blocking access owned by the task-host execution lease.
+    pub fn from_handle(
+        execution: TaskExecutionContext,
+        connection: Option<ConnectionHandle>,
+        runtime_handle: Handle,
+    ) -> Self {
+        Self {
+            execution,
+            connection: connection
+                .map(|connection| BlockingTaskConnection::from_handle(connection, runtime_handle)),
             current_attempt: 1,
             dry_run: false,
         }
@@ -5722,6 +5817,28 @@ pub trait TaskConnectionResolver: Send + Sync {
         options: &crate::inventory::ConnectionOpenOptions,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>;
 
+    /// Resolve execution-owned access. Built-in resolvers use an isolated managed cache.
+    ///
+    /// This compatibility default wraps a custom resolver's unmanaged connection.
+    /// The resolver remains responsible for raw references retained outside Genja.
+    async fn resolve_task_connection_lease(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        options: &ConnectionOpenOptions,
+    ) -> Result<Option<ConnectionLease>, crate::inventory::ConnectionOpenError> {
+        Ok(self
+            .resolve_task_connection(task, hostname, options)
+            .await?
+            .map(|connection| {
+                ConnectionLease::unmanaged(
+                    task.get_connection_key(hostname)
+                        .unwrap_or_else(|| crate::inventory::ConnectionKey::new(hostname, "")),
+                    connection,
+                )
+            }))
+    }
+
     /// Replace the connection required by `task` for `hostname`.
     ///
     /// Implementations that support replacement should not call `open()` on the
@@ -5740,6 +5857,28 @@ pub trait TaskConnectionResolver: Send + Sync {
         Err(crate::GenjaError::NotImplemented(
             "task connection replacement is not supported by this resolver",
         ))
+    }
+
+    /// Replace a generation and revoke the requesting execution's old access.
+    async fn replace_task_connection_lease(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        previous: Option<&ConnectionHandle>,
+    ) -> Result<Option<ConnectionLease>, crate::GenjaError> {
+        if let Some(previous) = previous {
+            previous.revoke();
+        }
+        Ok(self
+            .replace_task_connection(task, hostname)
+            .await?
+            .map(|connection| {
+                ConnectionLease::unmanaged(
+                    task.get_connection_key(hostname)
+                        .unwrap_or_else(|| crate::inventory::ConnectionKey::new(hostname, "")),
+                    connection,
+                )
+            }))
     }
 
     /// Request closure of a timed-out task's connection without blocking the caller.
@@ -5761,6 +5900,20 @@ pub trait TaskConnectionResolver: Send + Sync {
             let _ = sender.send(true);
         });
         Some(receiver)
+    }
+
+    /// Retire a timeout target after its execution authorization is revoked.
+    ///
+    /// Managed resolvers must additionally wait for other leases and admitted work.
+    fn request_task_connection_close_handle(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        connection: Option<ConnectionHandle>,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        let connection = connection?;
+        connection.revoke();
+        self.request_task_connection_close(task, hostname, Some(connection.legacy_connection()))
     }
 
     /// Return whether local cleanup left this host unsafe for further work.
@@ -6525,6 +6678,8 @@ impl TaskDefinition {
             return Ok(());
         }
 
+        let connection_lease = connection;
+        let connection = connection_lease.as_ref().map(ConnectionLease::handle);
         let connection_for_cleanup = connection.clone();
         let (host_result, attempts) = TaskRetryLoop {
             task: Arc::clone(&task),
@@ -6564,6 +6719,7 @@ impl TaskDefinition {
             },
         )
         .await?;
+        drop(connection_lease);
         Self::continue_after_host_result(
             task.as_ref(),
             host_execution,

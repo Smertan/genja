@@ -1,0 +1,645 @@
+//! Managed connection identity, run ownership, and revocable usage leases.
+
+use super::{
+    Connection, ConnectionKey, ConnectionManager, ConnectionOpenError, ConnectionOpenOptions,
+    ResolvedConnectionParams,
+};
+use std::collections::HashSet;
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Identity and ownership for one high-level invocation, shared by its task tree.
+#[derive(Clone, Debug)]
+pub struct ConnectionRun(Arc<RunState>);
+
+#[derive(Debug)]
+struct RunState {
+    id: u64,
+    entries: Mutex<Vec<Weak<Entry>>>,
+}
+
+impl ConnectionRun {
+    /// Start an independent invocation. Cloning preserves its identity.
+    pub fn new() -> Self {
+        Self(Arc::new(RunState {
+            id: next_id(),
+            entries: Mutex::default(),
+        }))
+    }
+
+    /// Stable identifier for this invocation.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    fn register(&self, entry: &Arc<Entry>) {
+        let mut entries = self.0.entries.lock().expect("run ownership poisoned");
+        let mut usage = entry.usage.lock().expect("connection usage poisoned");
+        if usage.runs.insert(self.id()) {
+            entries.push(Arc::downgrade(entry));
+        }
+    }
+}
+
+impl Default for ConnectionRun {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RunState {
+    fn drop(&mut self) {
+        for entry in self
+            .entries
+            .get_mut()
+            .expect("run ownership poisoned")
+            .iter()
+            .filter_map(Weak::upgrade)
+        {
+            entry
+                .usage
+                .lock()
+                .expect("connection usage poisoned")
+                .runs
+                .remove(&self.id);
+        }
+    }
+}
+
+/// Failure to use a handle after its task-host execution has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionAccessError;
+
+impl fmt::Display for ConnectionAccessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("connection access expired: its task-host execution has ended")
+    }
+}
+
+impl std::error::Error for ConnectionAccessError {}
+
+#[derive(Debug, Default)]
+struct Usage {
+    leases: HashSet<u64>,
+    operations: usize,
+    runs: HashSet<u64>,
+    retiring: bool,
+}
+
+#[derive(Default)]
+struct Retirement {
+    started: bool,
+    completed: Option<bool>,
+}
+
+struct Entry {
+    generation: u64,
+    key: ConnectionKey,
+    params: Option<ResolvedConnectionParams>,
+    connection: Arc<AsyncMutex<dyn Connection>>,
+    usage: Mutex<Usage>,
+    retirement: Mutex<Retirement>,
+    changed: Notify,
+}
+
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionEntry")
+            .field("generation", &self.generation)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Entry {
+    fn new(
+        key: ConnectionKey,
+        params: Option<ResolvedConnectionParams>,
+        connection: Arc<AsyncMutex<dyn Connection>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            generation: next_id(),
+            key,
+            params,
+            connection,
+            usage: Mutex::default(),
+            retirement: Mutex::default(),
+            changed: Notify::new(),
+        })
+    }
+
+    async fn wait_unused(&self) {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let usage = self.usage.lock().expect("connection usage poisoned");
+                if usage.leases.is_empty() && usage.operations == 0 {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_retired(&self) -> bool {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(completed) = self
+                .retirement
+                .lock()
+                .expect("connection retirement poisoned")
+                .completed
+            {
+                return completed;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Read-only usage snapshot for a specific connection generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionUsage {
+    /// Number of task-host executions still authorized to use the instance.
+    pub leases: usize,
+    /// Operations admitted before task access was revoked, including mutex waiters.
+    pub operations: usize,
+    /// Live invocations that have used this instance.
+    pub runs: usize,
+    /// Whether new acquisitions are barred while retirement is pending.
+    pub retiring: bool,
+}
+
+/// Cloneable access to a connection during one task-host execution.
+///
+/// Clones share authorization, not additional leases. An admitted operation owns
+/// usage independently of the handle and remains protected after authorization ends.
+#[derive(Clone, Debug)]
+pub struct ConnectionHandle {
+    entry: Arc<Entry>,
+    lease_id: u64,
+}
+
+impl ConnectionHandle {
+    /// Identity of the connection's host and plugin.
+    pub fn key(&self) -> &ConnectionKey {
+        &self.entry.key
+    }
+
+    /// Generation identity; replacement always receives a different value.
+    pub fn generation(&self) -> u64 {
+        self.entry.generation
+    }
+
+    /// Snapshot usage without exposing backend objects or resolved credentials.
+    pub fn usage(&self) -> ConnectionUsage {
+        let usage = self.entry.usage.lock().expect("connection usage poisoned");
+        ConnectionUsage {
+            leases: usage.leases.len(),
+            operations: usage.operations,
+            runs: usage.runs.len(),
+            retiring: usage.retiring,
+        }
+    }
+
+    /// Retain admitted external work without holding the command mutex.
+    ///
+    /// Runtime/language bridges use this while work can outlive its Rust waiter.
+    /// The guard protects lifetime but does not extend authorization for new calls.
+    pub fn retain_usage(&self) -> Result<ConnectionUsageGuard, ConnectionAccessError> {
+        let mut usage = self.entry.usage.lock().expect("connection usage poisoned");
+        if !usage.leases.contains(&self.lease_id) {
+            return Err(ConnectionAccessError);
+        }
+        usage.operations += 1;
+        Ok(ConnectionUsageGuard(self.entry.clone()))
+    }
+
+    /// Acquire exclusive backend access while tracking both waiting and active use.
+    pub async fn lock(&self) -> Result<ConnectionGuard, ConnectionAccessError> {
+        let operation = self.retain_usage()?;
+        let guard = self.entry.connection.clone().lock_owned().await;
+        Ok(ConnectionGuard {
+            guard,
+            _operation: operation,
+        })
+    }
+
+    /// Acquire backend access from a blocking task.
+    ///
+    /// Like Tokio's blocking lock, this must not run on an async runtime thread.
+    pub fn blocking_lock(&self) -> Result<ConnectionGuard, ConnectionAccessError> {
+        let operation = self.retain_usage()?;
+        let guard = self.entry.connection.clone().blocking_lock_owned();
+        Ok(ConnectionGuard {
+            guard,
+            _operation: operation,
+        })
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.entry
+            .usage
+            .lock()
+            .expect("connection usage poisoned")
+            .leases
+            .remove(&self.lease_id);
+        self.entry.changed.notify_waiters();
+    }
+
+    // Only the compatibility resolver bridge may extract an unmanaged backend.
+    pub(crate) fn legacy_connection(&self) -> Arc<AsyncMutex<dyn Connection>> {
+        self.entry.connection.clone()
+    }
+}
+
+/// Lifetime protection for admitted work, independent of exclusive command access.
+pub struct ConnectionUsageGuard(Arc<Entry>);
+
+impl Drop for ConnectionUsageGuard {
+    fn drop(&mut self) {
+        self.0
+            .usage
+            .lock()
+            .expect("connection usage poisoned")
+            .operations -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
+/// Exclusive backend guard that keeps admitted usage alive until the lock releases.
+pub struct ConnectionGuard {
+    // Field drop order releases the command mutex before releasing operation usage.
+    guard: OwnedMutexGuard<dyn Connection>,
+    _operation: ConnectionUsageGuard,
+}
+
+impl Deref for ConnectionGuard {
+    type Target = dyn Connection;
+    fn deref(&self) -> &Self::Target {
+        &*self.guard
+    }
+}
+impl DerefMut for ConnectionGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.guard
+    }
+}
+
+/// Execution-owned lease; dropping it revokes every cloned handle for that execution.
+#[derive(Debug)]
+pub struct ConnectionLease {
+    handle: ConnectionHandle,
+    _run: Option<ConnectionRun>,
+}
+
+impl ConnectionLease {
+    fn new(entry: Arc<Entry>, run: Option<&ConnectionRun>) -> Self {
+        Self::try_new(entry, run).expect("new connection entry is reusable")
+    }
+
+    fn try_new(entry: Arc<Entry>, run: Option<&ConnectionRun>) -> Option<Self> {
+        let lease_id = next_id();
+        {
+            let mut usage = entry.usage.lock().expect("connection usage poisoned");
+            if usage.retiring {
+                return None;
+            }
+            usage.leases.insert(lease_id);
+        }
+        if let Some(run) = run {
+            run.register(&entry);
+        }
+        Some(Self {
+            handle: ConnectionHandle { entry, lease_id },
+            _run: run.cloned(),
+        })
+    }
+
+    /// Adapt a custom resolver's explicitly unmanaged connection.
+    ///
+    /// The caller retains responsibility for any raw references outside Genja.
+    /// Built-in invocations use the isolated managed pool instead.
+    pub fn unmanaged(key: ConnectionKey, connection: Arc<AsyncMutex<dyn Connection>>) -> Self {
+        Self::new(Entry::new(key, None, connection), None)
+    }
+
+    /// Clone task access without extending its authorization beyond this lease.
+    pub fn handle(&self) -> ConnectionHandle {
+        self.handle.clone()
+    }
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        self.handle.revoke();
+    }
+}
+
+#[derive(Debug)]
+struct PoolState {
+    backend: ConnectionManager,
+    entries: dashmap::DashMap<ConnectionKey, Arc<Entry>>,
+    gates: dashmap::DashMap<ConnectionKey, Arc<AsyncMutex<()>>>,
+}
+
+/// Managed task sessions isolated from legacy raw manager cache helpers.
+///
+/// Uses the same factory and counters as its source manager. Leases track
+/// execution, operations, and run identity; idle policy and run cleanup are
+/// implemented in later lifetime phases.
+#[derive(Clone, Debug)]
+pub struct ManagedConnectionPool(Arc<PoolState>);
+
+impl ManagedConnectionPool {
+    pub(crate) fn new(backend: ConnectionManager) -> Self {
+        Self(Arc::new(PoolState {
+            backend,
+            entries: dashmap::DashMap::new(),
+            gates: dashmap::DashMap::new(),
+        }))
+    }
+
+    fn gate(&self, key: &ConnectionKey) -> Arc<AsyncMutex<()>> {
+        self.0
+            .gates
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// Open or reuse a generation, then atomically authorize one task-host execution.
+    pub async fn acquire(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        options: &ConnectionOpenOptions,
+        run: &ConnectionRun,
+    ) -> Result<Option<ConnectionLease>, ConnectionOpenError> {
+        let gate = self.gate(key);
+        let _gate = match options.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), gate.lock_owned())
+                .await
+                .map_err(|_| managed_deadline_error())?,
+            None => gate.lock_owned().await,
+        };
+        loop {
+            let old = self.0.entries.get(key).map(|entry| entry.value().clone());
+            if let Some(entry) = old {
+                let retiring = entry
+                    .usage
+                    .lock()
+                    .expect("connection usage poisoned")
+                    .retiring;
+                let healthy = if retiring || entry.params.as_ref() != Some(params) {
+                    false
+                } else {
+                    match options.deadline {
+                        Some(deadline) => {
+                            tokio::time::timeout_at(deadline.into(), entry.connection.lock())
+                                .await
+                                .map_err(|_| managed_deadline_error())?
+                                .is_alive()
+                        }
+                        None => entry.connection.lock().await.is_alive(),
+                    }
+                };
+                if retiring || !healthy || entry.params.as_ref() != Some(params) {
+                    self.start_retirement(&entry);
+                    self.observe_retirement(&entry, options).await?;
+                }
+            }
+            let connection = self
+                .0
+                .backend
+                .open_connection_with_options(key, params, options)
+                .await?;
+            let Some(connection) = connection else {
+                return Ok(None);
+            };
+            let mut entry = self
+                .0
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    Entry::new(key.clone(), Some(params.clone()), connection.clone())
+                })
+                .clone();
+            if !Arc::ptr_eq(&entry.connection, &connection) {
+                let fresh = Entry::new(key.clone(), Some(params.clone()), connection);
+                self.0.entries.insert(key.clone(), fresh.clone());
+                entry = fresh;
+            }
+            if let Some(lease) = ConnectionLease::try_new(entry.clone(), Some(run)) {
+                return Ok(Some(lease));
+            }
+            self.observe_retirement(&entry, options).await?;
+        }
+    }
+
+    async fn observe_retirement(
+        &self,
+        entry: &Entry,
+        options: &ConnectionOpenOptions,
+    ) -> Result<(), ConnectionOpenError> {
+        let completed = match options.deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), entry.wait_retired())
+                .await
+                .ok(),
+            None => Some(entry.wait_retired().await),
+        };
+        if completed == Some(true) {
+            return Ok(());
+        }
+        let mut error = if completed.is_none() {
+            managed_deadline_error()
+        } else {
+            ConnectionOpenError::from("managed connection retirement is unconfirmed")
+        };
+        error.local_termination_confirmed = false;
+        Err(error)
+    }
+
+    fn start_retirement(&self, entry: &Arc<Entry>) {
+        entry
+            .usage
+            .lock()
+            .expect("connection usage poisoned")
+            .retiring = true;
+        let mut retirement = entry
+            .retirement
+            .lock()
+            .expect("connection retirement poisoned");
+        if retirement.started {
+            return;
+        }
+        retirement.started = true;
+        let backend = self.clone();
+        let entry = entry.clone();
+        let runtime = tokio::runtime::Handle::current();
+        // The owned worker continues after a waiter drops. Backend code runs
+        // outside the async executor, and failed retirement fences this generation.
+        std::thread::spawn(move || {
+            let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.block_on(entry.wait_unused());
+                backend
+                    .0
+                    .backend
+                    .close_connection_if_current(&entry.key, &entry.connection)
+            }))
+            .unwrap_or(false);
+            if closed {
+                backend
+                    .0
+                    .entries
+                    .remove_if(&entry.key, |_, current| Arc::ptr_eq(current, &entry));
+            }
+            entry
+                .retirement
+                .lock()
+                .expect("connection retirement poisoned")
+                .completed = Some(closed);
+            entry.changed.notify_waiters();
+        });
+    }
+
+    /// Replace a generation after revoking the requesting execution's old access.
+    pub async fn replace(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        run: &ConnectionRun,
+        previous: Option<&ConnectionHandle>,
+    ) -> Result<Option<ConnectionLease>, ConnectionOpenError> {
+        if let Some(previous) = previous {
+            previous.revoke();
+        }
+        // A contender holding the gate may itself be waiting for our old lease.
+        // Release authorization first; admitted operations remain independently tracked.
+        let gate = self.gate(key).lock_owned().await;
+        let entry = self.0.entries.get(key).map(|entry| entry.value().clone());
+        if let Some(entry) = entry {
+            self.start_retirement(&entry);
+            if !entry.wait_retired().await {
+                return Err(unconfirmed_error(
+                    "managed connection retirement is unconfirmed",
+                ));
+            }
+        }
+        let pool = self.clone();
+        let key = key.clone();
+        let params = params.clone();
+        let run = run.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (accept, accepted) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("genja-connection-replace".into())
+            .spawn(move || {
+                let _context = runtime.enter();
+                let mut gate = Some(gate);
+                let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // Exactly one fresh opening per verification attempt. Task initial
+                    // retry limits and per-attempt timeout are not applied here.
+                    let options = ConnectionOpenOptions {
+                        max_attempts: 1,
+                        ..Default::default()
+                    };
+                    let connection = match runtime.block_on(
+                        pool.0
+                            .backend
+                            .open_connection_with_options(&key, &params, &options),
+                    ) {
+                        Ok(Some(connection)) => connection,
+                        Ok(None) => {
+                            let _ = tx.send(Ok(None));
+                            return;
+                        }
+                        Err(error) => {
+                            if !error.local_termination_confirmed() {
+                                std::mem::forget(gate.take());
+                            }
+                            let _ = tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    let entry = Entry::new(key.clone(), Some(params), connection);
+                    let lease = ConnectionLease::new(entry.clone(), Some(&run));
+                    pool.0.entries.insert(key, entry.clone());
+                    let sent = tx.send(Ok(Some(lease))).is_ok();
+                    if !(sent && accepted.recv().is_ok()) {
+                        pool.start_retirement(&entry);
+                        if !runtime.block_on(entry.wait_retired()) {
+                            std::mem::forget(gate.take());
+                        }
+                    }
+                }));
+                if completed.is_err() {
+                    std::mem::forget(gate.take());
+                }
+            })
+            .map_err(|error| ConnectionOpenError::from(error.to_string()))?;
+        let result = rx
+            .await
+            .map_err(|_| unconfirmed_error("connection replacement worker failed"))?;
+        if result.as_ref().is_ok_and(Option::is_some) {
+            accept
+                .send(())
+                .map_err(|_| unconfirmed_error("connection replacement acceptance failed"))?;
+        }
+        result
+    }
+
+    /// Request timeout retirement without closing beneath another active user.
+    ///
+    /// Call from a running Tokio runtime. The receiver reports local closure only;
+    /// dropping it leaves the owned retirement operation running.
+    ///
+    /// # Panics
+    /// Panics when called outside a Tokio runtime.
+    pub fn request_close(&self, handle: ConnectionHandle) -> tokio::sync::oneshot::Receiver<bool> {
+        handle.revoke();
+        self.start_retirement(&handle.entry);
+        let runtime = tokio::runtime::Handle::current();
+        let gate = self.gate(handle.key());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = runtime.block_on(async {
+                // A replacement may own this key after retiring the old instance.
+                // Do not report cleanup finished while that opening is unconfirmed.
+                let _gate = gate.lock_owned().await;
+                handle.entry.wait_retired().await
+            });
+            let _ = tx.send(result);
+        });
+        rx
+    }
+}
+
+fn managed_deadline_error() -> ConnectionOpenError {
+    let mut error = ConnectionOpenError::new(
+        super::ConnectionFailureKind::Permanent,
+        "task deadline expired waiting for managed connection usage",
+    );
+    error.task_deadline_expired = true;
+    error
+}
+
+fn unconfirmed_error(message: &str) -> ConnectionOpenError {
+    let mut error = ConnectionOpenError::from(message);
+    error.local_termination_confirmed = false;
+    error
+}

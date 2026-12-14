@@ -58,15 +58,11 @@ cleanup. Permanent and unclassified failures stop setup. Do not infer eligibilit
 from diagnostic text or include credentials in messages. Classification alone
 does not establish safe termination, cleanup, or stopped remote work.
 
-| Opening error | Handling | Retry behavior |
-| --- | --- | --- |
-| Rust `ConnectionOpenError` with `Transient`, or Python `ConnectionOpenError` with `TRANSIENT` | Preserve explicit classification. | Eligible within attempt/deadline limits after confirmed cleanup. |
-| Rust `ConnectionOpenError` with `Permanent`, or Python `ConnectionOpenError` with `PERMANENT` | Preserve explicit classification. | Stop setup. |
-| Rust string converted with `ConnectionOpenError::from(message)` or `.into()` | Classify as `Unclassified`. | Stop setup. |
-| Custom Rust error type | Author must explicitly convert it to `ConnectionOpenError`; returning it directly does not compile. | Determined by the resulting classification. |
-| Python `ConnectionOpenError` with no `kind` argument, or with `UNCLASSIFIED` | Classify as unclassified. | Stop setup. |
-| Other Python exception, such as `RuntimeError` or a custom exception | Bridge maps it to unclassified, regardless of a `kind` attribute. | Stop setup. |
-| Invalid Python `ConnectionOpenError(kind="transient")` argument | Constructor raises `TypeError`; if it escapes `open()`, the bridge treats that exception as unclassified. | Stop setup. |
+| Classification | Retry behavior |
+| --- | --- |
+| Transient | Eligible within attempt/deadline limits after confirmed cleanup. |
+| Permanent | Stop setup. |
+| Unclassified | Stop setup. |
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -86,11 +82,24 @@ does not establish safe termination, cleanup, or stopped remote work.
 
     `ConnectionFailureKind` provides `Transient`, `Permanent`, and `Unclassified`.
 
+    | Opening error | Handling |
+    | --- | --- |
+    | `ConnectionOpenError` | Preserve its explicit classification. |
+    | String converted with `ConnectionOpenError::from(message)` or `.into()` | Classify as `Unclassified`. |
+    | Custom error type | Explicitly convert it to `ConnectionOpenError`; returning it directly does not compile. |
+
 === ":fontawesome-brands-python: Python"
 
     Import `ConnectionFailureKind` and `ConnectionOpenError` from
     `genja.connection`. Synchronous `open()` returns `None` on success;
     async `open()` resolves to `None`. Both raise exceptions on failure.
+
+    | Opening error | Handling |
+    | --- | --- |
+    | `ConnectionOpenError` with `TRANSIENT` or `PERMANENT` | Preserve its explicit classification. |
+    | `ConnectionOpenError` with no `kind` argument, or with `UNCLASSIFIED` | Classify as unclassified. |
+    | Other exception, such as `RuntimeError` or a custom exception | Classify as unclassified, regardless of a `kind` attribute. |
+    | Invalid `ConnectionOpenError(kind="transient")` argument | Raise `TypeError`; if it escapes `open()`, classify it as unclassified. |
 
     This example maps backend exceptions inside a connection instance's method;
     adapt the mappings to the errors your backend establishes:
@@ -200,220 +209,243 @@ The resolved connection payload contains:
 - `platform`
 - `extras`
 
-## Rust Connection Plugins
+## Connection Plugins
 
-Rust connection plugins implement `PluginConnection`. The trait is async because
-`open(...)` and `execute_command(...)` may perform network I/O.
+=== ":fontawesome-brands-rust: Rust"
 
-Required methods:
+    Rust connection plugins implement `PluginConnection`. There is one interface;
+    there is no separate synchronous connection-plugin trait.
 
-- `create(...)`
-- `open(...)`
-- `close(...)`
-- `is_alive()`
+    | Method | Execution | Implementation |
+    | --- | --- | --- |
+    | `create(...)` | Synchronous | Required |
+    | `open(...)` | Async | Required |
+    | `execute_command(...)` | Async | Default provided; override to support commands |
+    | `close(...)` | Synchronous | Required |
+    | `is_alive()` | Synchronous | Required |
+    | `group()` | Synchronous | Default provided |
 
-Optional defaulted methods:
+    The async methods may perform network I/O. An implementation can use a
+    blocking backend, but an `async fn` signature alone does not make blocking
+    backend calls nonblocking.
 
-- `execute_command(...)`
-- `group()`
+    Task invocation is a separate choice: `run_task(...)` and `run_tasks(...)`
+    provide synchronous calling APIs and create a Tokio runtime internally. They
+    use the same connection-plugin interface as the async invocation APIs.
 
-```rust
-use genja::async_trait;
-use genja::genja_core::inventory::{ConnectionKey, ResolvedConnectionParams};
-use genja::genja_plugin_manager::plugin_types::{Plugin, PluginConnection, Plugins};
-use genja::genja_plugin_manager::PluginManager;
+    ```rust
+    use genja::async_trait;
+    use genja::genja_core::inventory::{ConnectionKey, ResolvedConnectionParams};
+    use genja::genja_plugin_manager::plugin_types::{Plugin, PluginConnection, Plugins};
+    use genja::genja_plugin_manager::PluginManager;
 
-// Factory: Creates connection instances
-#[derive(Debug)]
-struct SshPlugin;
+    // Factory: Creates connection instances
+    #[derive(Debug)]
+    struct SshPlugin;
 
-impl Plugin for SshPlugin {
-    fn name(&self) -> String {
-        "ssh".to_string()
-    }
-}
-
-#[async_trait]
-impl PluginConnection for SshPlugin {
-    // Factory only needs create() - other methods can panic or return defaults
-    fn create(&self, key: &ConnectionKey) -> Box<dyn PluginConnection> {
-        Box::new(SshConnection::new(key.clone()))
-    }
-
-    async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
-        panic!("open() should not be called on factory")
-    }
-
-    fn close(&mut self) -> ConnectionKey {
-        panic!("close() should not be called on factory")
-    }
-
-    fn is_alive(&self) -> bool {
-        false // Factory itself is not a connection
-    }
-}
-
-// Instance: Manages a specific host connection
-#[derive(Debug)]
-struct SshConnection {
-    key: ConnectionKey,
-    alive: bool,
-}
-
-impl SshConnection {
-    fn new(key: ConnectionKey) -> Self {
-        Self {
-            key,
-            alive: false,
+    impl Plugin for SshPlugin {
+        fn name(&self) -> String {
+            "ssh".to_string()
         }
     }
-}
 
-impl Plugin for SshConnection {
-    fn name(&self) -> String {
-        "ssh".to_string()
-    }
-}
-
-#[async_trait]
-impl PluginConnection for SshConnection {
-    fn create(&self, key: &ConnectionKey) -> Box<dyn PluginConnection> {
-        // Instance shouldn't create new instances
-        panic!("create() should not be called on connection instance")
-    }
-
-    async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
-        // Actual SSH connection logic would go here
-        self.alive = true;
-        Ok(())
-    }
-
-    async fn execute_command(&mut self, command: &str) -> Result<String, String> {
-        if !self.alive {
-            return Err("Connection not open".to_string());
+    #[async_trait]
+    impl PluginConnection for SshPlugin {
+        // Factory only needs create() - other methods can panic or return defaults
+        fn create(&self, key: &ConnectionKey) -> Box<dyn PluginConnection> {
+            Box::new(SshConnection::new(key.clone()))
         }
-        Ok(format!("ran {command}"))
+
+        async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
+            panic!("open() should not be called on factory")
+        }
+
+        fn close(&mut self) -> ConnectionKey {
+            panic!("close() should not be called on factory")
+        }
+
+        fn is_alive(&self) -> bool {
+            false // Factory itself is not a connection
+        }
     }
 
-    fn close(&mut self) -> ConnectionKey {
-        self.alive = false;
-        self.key.clone()
+    // Instance: Manages a specific host connection
+    #[derive(Debug)]
+    struct SshConnection {
+        key: ConnectionKey,
+        alive: bool,
     }
 
-    fn is_alive(&self) -> bool {
-        self.alive
+    impl SshConnection {
+        fn new(key: ConnectionKey) -> Self {
+            Self {
+                key,
+                alive: false,
+            }
+        }
     }
-}
 
-// Register only the factory
-let mut plugins = PluginManager::new();
-plugins.register_plugin(Plugins::Connection(Box::new(SshPlugin)));
-```
+    impl Plugin for SshConnection {
+        fn name(&self) -> String {
+            "ssh".to_string()
+        }
+    }
 
-`create(...)` returns a per-host connection instance. The registered plugin acts
-as the factory; the returned `SshConnection` instance handles `open`, command
-execution, liveness checks, and `close`.
+    #[async_trait]
+    impl PluginConnection for SshConnection {
+        fn create(&self, key: &ConnectionKey) -> Box<dyn PluginConnection> {
+            // Instance shouldn't create new instances
+            panic!("create() should not be called on connection instance")
+        }
 
-## Python Connection Plugins
+        async fn open(&mut self, params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
+            // Actual SSH connection logic would go here
+            self.alive = true;
+            Ok(())
+        }
 
-Python connection plugins extend `ConnectionPluginBase` and return a
-`ConnectionBase` instance from `create(...)`.
+        async fn execute_command(&mut self, command: &str) -> Result<String, String> {
+            if !self.alive {
+                return Err("Connection not open".to_string());
+            }
+            Ok(format!("ran {command}"))
+        }
 
-```python
-import genja as genja_lib
-from genja.connection import (
-    ConnectionBase,
-    ConnectionKey,
-    ConnectionPluginBase,
-    ResolvedConnectionParams,
-)
+        fn close(&mut self) -> ConnectionKey {
+            self.alive = false;
+            self.key.clone()
+        }
 
+        fn is_alive(&self) -> bool {
+            self.alive
+        }
+    }
 
-class SshConnection(ConnectionBase):
-    def __init__(self, key: ConnectionKey):
-        self.key = key
-        self.alive = False
+    // Register only the factory
+    let mut plugins = PluginManager::new();
+    plugins.register_plugin(Plugins::Connection(Box::new(SshPlugin)));
+    ```
 
-    def open(self, params: ResolvedConnectionParams) -> None:
-        self.alive = True
+    `create(...)` returns a per-host connection instance. The registered plugin acts
+    as the factory; the returned `SshConnection` instance handles `open`, command
+    execution, liveness checks, and `close`.
 
-    def execute_command(self, command: str) -> str:
-        return f"ran {command}"
+=== ":fontawesome-brands-python: Python"
 
-    def close(self) -> ConnectionKey:
-        self.alive = False
-        return self.key
+    Python connection plugins extend `ConnectionPluginBase` and return a
+    `ConnectionBase` instance from `create(...)`.
 
-    def is_alive(self) -> bool:
-        return self.alive
-
-
-class SshPlugin(ConnectionPluginBase):
-    name = "ssh"
-
-    def create(self, key: ConnectionKey) -> SshConnection:
-        return SshConnection(key)
-
-
-plugins = genja_lib.PluginManager()
-plugins.register_plugin(SshPlugin())
-```
-
-### Async Variant
-
-Python connection factories and instance methods may be synchronous or
-asynchronous. Async implementations use the same base classes:
-
-```python
-from genja.connection import (
-    ConnectionBase,
-    ConnectionKey,
-    ConnectionPluginBase,
-    ResolvedConnectionParams,
-)
+    ```python
+    import genja as genja_lib
+    from genja.connection import (
+        ConnectionBase,
+        ConnectionKey,
+        ConnectionPluginBase,
+        ResolvedConnectionParams,
+    )
 
 
-class AsyncSshConnection(ConnectionBase):
-    def __init__(self, key: ConnectionKey):
-        self.key = key
-        self.alive = False
+    class SshConnection(ConnectionBase):
+        def __init__(self, key: ConnectionKey):
+            self.key = key
+            self.alive = False
 
-    async def open(self, params: ResolvedConnectionParams) -> None:
-        self.alive = True
+        def open(self, params: ResolvedConnectionParams) -> None:
+            self.alive = True
 
-    async def execute_command(self, command: str) -> str:
-        return f"ran {command}"
+        def execute_command(self, command: str) -> str:
+            return f"ran {command}"
 
-    async def close(self) -> ConnectionKey:
-        self.alive = False
-        return self.key
+        def close(self) -> ConnectionKey:
+            self.alive = False
+            return self.key
 
-    async def is_alive(self) -> bool:
-        return self.alive
+        def is_alive(self) -> bool:
+            return self.alive
 
 
-class AsyncSshPlugin(ConnectionPluginBase):
-    name = "ssh"
+    class SshPlugin(ConnectionPluginBase):
+        name = "ssh"
 
-    async def create(self, key: ConnectionKey) -> AsyncSshConnection:
-        return AsyncSshConnection(key)
-```
+        def create(self, key: ConnectionKey) -> SshConnection:
+            return SshConnection(key)
+
+
+    plugins = genja_lib.PluginManager()
+    plugins.register_plugin(SshPlugin())
+    ```
+
+    ### Async Variant
+
+    Python connection factories and instance methods may be synchronous or
+    asynchronous. Async implementations use the same base classes:
+
+    ```python
+    from genja.connection import (
+        ConnectionBase,
+        ConnectionKey,
+        ConnectionPluginBase,
+        ResolvedConnectionParams,
+    )
+
+
+    class AsyncSshConnection(ConnectionBase):
+        def __init__(self, key: ConnectionKey):
+            self.key = key
+            self.alive = False
+
+        async def open(self, params: ResolvedConnectionParams) -> None:
+            self.alive = True
+
+        async def execute_command(self, command: str) -> str:
+            return f"ran {command}"
+
+        async def close(self) -> ConnectionKey:
+            self.alive = False
+            return self.key
+
+        async def is_alive(self) -> bool:
+            return self.alive
+
+
+    class AsyncSshPlugin(ConnectionPluginBase):
+        name = "ssh"
+
+        async def create(self, key: ConnectionKey) -> AsyncSshConnection:
+            return AsyncSshConnection(key)
+    ```
 
 ## Runtime Context
 
 When a task declares a connection plugin, the runtime passes a
-`TaskRuntimeContext` value into `start(...)`. That context is created for the
+`TaskRuntimeContext` value into its entrypoint. That context is created for the
 current task execution on the current host.
 
-The connection plugin result is accessed from the runtime context:
+A task-host execution holds a usage lease through its checks, retries, and
+verification. Queued hosts hold no lease. Connection operations take an
+exclusive mutex separately from that lease, so concurrent invocations can
+share a session without executing managed command operations simultaneously.
+Handles retained after execution lose authorization; operations already
+admitted remain tracked until they finish.
 
-- Rust: `TaskRuntimeContext::connection()`
-- Python: `TaskRuntimeContext.connection()`
-
-The connection accessors are the relevant public task-facing API for
-connection-aware Python tasks.
+Releasing a task lease leaves an eligible session cached; task completion
+does not close it.
 
 === ":fontawesome-brands-rust: Rust"
+
+    `TaskRuntimeContext::connection()` returns a managed handle. Handles return
+    a fallible guard from `lock().await`; use
+    `context.execute_command(...).await` for individual commands.
+
+    `Inventory::managed_connections()` provides the execution pool. Legacy
+    `Inventory::connections()` helpers operate on a separate unmanaged cache
+    with the same factory and aggregate counters. Raw custom resolvers remain
+    responsible for references they retain outside Genja; their compatibility
+    lease tracks only the task access Genja owns.
+
+    Pool `request_close(handle)` retires a specific generation and returns a
+    receiver for observing local closure. Call it from a running Tokio runtime;
+    it waits for other leases and admitted operations.
 
     ```rust
     use genja::genja_core::inventory::Host;
@@ -432,6 +464,11 @@ connection-aware Python tasks.
     ```
 
 === ":fontawesome-brands-python: Python"
+
+    `TaskRuntimeContext.connection()` returns a managed
+    `genja.task.TaskConnection` or `None`. It exposes `key`, `is_alive()`, blocking
+    `execute_command(...)`, and awaitable `execute_command_async(...)`. Tasks do
+    not receive the underlying plugin object or plugin-specific attributes.
 
     ```python
     from genja.task import Host, TaskInfo, TaskRuntimeContext, TaskSuccessResult
