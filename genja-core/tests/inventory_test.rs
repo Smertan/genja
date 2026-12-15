@@ -267,8 +267,8 @@ fn connection_manager_creates_connections_lazily() {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
-            ConnectionKey::new("router1.lab", "ssh2")
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+            Ok(ConnectionKey::new("router1.lab", "ssh2"))
         }
     }
 

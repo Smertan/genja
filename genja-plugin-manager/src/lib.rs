@@ -217,9 +217,9 @@
 //!         Ok(())
 //!     }
 //!
-//!     fn close(&mut self) -> ConnectionKey {
+//!     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 //!         self.connected = false;
-//!         self.key.clone()
+//!         Ok(self.key.clone())
 //!     }
 //!
 //!     fn is_alive(&self) -> bool {
@@ -1462,8 +1462,8 @@ inventory_a = "../this/path/does/not/exist.so"
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
-            ConnectionKey::new("dummy", "conn")
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+            Ok(ConnectionKey::new("dummy", "conn"))
         }
 
         fn is_alive(&self) -> bool {

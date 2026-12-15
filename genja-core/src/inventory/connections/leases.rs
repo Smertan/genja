@@ -99,6 +99,7 @@ struct Usage {
 struct Retirement {
     started: bool,
     completed: Option<bool>,
+    error: Option<super::ConnectionCloseError>,
 }
 
 struct Entry {
@@ -470,6 +471,12 @@ impl ManagedConnectionPool {
             ConnectionOpenError::from("managed connection retirement is unconfirmed")
         };
         error.local_termination_confirmed = false;
+        error.cleanup_error = entry
+            .retirement
+            .lock()
+            .expect("connection retirement poisoned")
+            .error
+            .clone();
         Err(error)
     }
 
@@ -493,25 +500,32 @@ impl ManagedConnectionPool {
         // The owned worker continues after a waiter drops. Backend code runs
         // outside the async executor, and failed retirement fences this generation.
         std::thread::spawn(move || {
-            let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 runtime.block_on(entry.wait_unused());
                 backend
                     .0
                     .backend
                     .close_connection_if_current(&entry.key, &entry.connection)
-            }))
-            .unwrap_or(false);
+            }));
+            let (closed, error) = match result {
+                Ok(Ok(closed)) => (closed, None),
+                Ok(Err(error)) => (false, Some(error)),
+                Err(_) => (false, None),
+            };
             if closed {
                 backend
                     .0
                     .entries
                     .remove_if(&entry.key, |_, current| Arc::ptr_eq(current, &entry));
             }
-            entry
-                .retirement
-                .lock()
-                .expect("connection retirement poisoned")
-                .completed = Some(closed);
+            {
+                let mut retirement = entry
+                    .retirement
+                    .lock()
+                    .expect("connection retirement poisoned");
+                retirement.completed = Some(closed);
+                retirement.error = error;
+            }
             entry.changed.notify_waiters();
         });
     }
@@ -534,9 +548,14 @@ impl ManagedConnectionPool {
         if let Some(entry) = entry {
             self.start_retirement(&entry);
             if !entry.wait_retired().await {
-                return Err(unconfirmed_error(
-                    "managed connection retirement is unconfirmed",
-                ));
+                let mut error = unconfirmed_error("managed connection retirement is unconfirmed");
+                error.cleanup_error = entry
+                    .retirement
+                    .lock()
+                    .expect("connection retirement poisoned")
+                    .error
+                    .clone();
+                return Err(error);
             }
         }
         let pool = self.clone();

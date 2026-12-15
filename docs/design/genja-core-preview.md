@@ -4,8 +4,9 @@
 
 ## Connection Lifetime Implementation Target (#178)
 
-Status: phase-two lease foundation implemented; Python execution validation
-requires a maintainer run. The shared
+Status: phase-two lease foundation validated, including maintainer-run Python
+tests. Phase-3.1 fallible close APIs are implemented; their Python execution
+validation requires a maintainer run. The shared
 runtime/API contract lives in
 [Connection lifetime contract](connection-lifetime-contract.md).
 
@@ -23,6 +24,15 @@ Retirement marks the generation unavailable before waiting for leases/operations
 one owned worker closes it and publishes shared completion. It never needs a pool
 gate to release usage. Conditional removal checks entry identity so late retirement
 cannot remove a replacement. Unconfirmed retirement keeps the generation fenced.
+
+`Connection::close` returns `Result<ConnectionKey, ConnectionCloseError>`. A failed
+close never confirms local cleanup. Opening workers retain the original opening
+error, attach the typed close error, and keep the lifecycle gate fenced instead
+of retrying. Managed retirement records its close error in the shared completion
+state and keeps the generation unavailable; later acquisition/replacement surfaces
+that diagnostic through `ConnectionOpenError::cleanup_error`. The returned plugin
+key cannot remove another instance. Raw close helpers return errors and retain
+their unmanaged ownership contract. Structured close reporting is phase 3.2 work.
 
 High-level task-host lease ownership spans retries and checks and ends before
 subtasks execute. Context/handle clones do not extend authorization. Opening keeps
@@ -255,6 +265,7 @@ Initial opening options contain a shared summary slot, fresh for each task-host.
 The manager updates it on attempt start, cache reuse, recovery, and final failure.
 Result recording snapshots it into `execution_metadata.connection`; subsequent
 task execution and replacement sessions do not increment these counters. Workers
-acknowledge whether close returned, so factory failure without an instance cannot
-be mistaken for successful connection closure. Summary updates never call backend
+acknowledge whether close returned and preserve its error separately, so factory
+failure without an instance cannot be mistaken for closure. A close error leaves
+local termination unconfirmed and prevents retry. Summary updates never call backend
 code while holding the summary mutex.

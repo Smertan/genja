@@ -38,6 +38,8 @@ Changed packages:
 
 ### Changed
 
+- **Breaking:** Rust `Connection::close` and `PluginConnection::close` return `Result<ConnectionKey, ConnectionCloseError>`. Return `Ok(key)` on success, propagate backend close errors, handle the `Result` from raw manager close helpers, and rebuild dynamic connection plugins. Python `close()` must return a `genja.connection.ConnectionKey` instance, synchronously or through an awaitable; return the instance's stored key instead of `None` or construct `ConnectionKey(**payload)` instead of returning a dictionary. Raise exceptions on failure. Exceptions and invalid returns fail cleanup instead of implying success. Failed opening cleanup preserves the opening error and blocks retries; failed managed retirement keeps its generation unavailable. Refs: #178
+
 - **Breaking:** `ConnectionOpenOptions` now includes a `metadata` summary slot. Use `..Default::default()` when constructing options or supply a fresh slot per task-host. Strict result-schema consumers should accept optional `execution_metadata.connection`. Refs: #177
 - **Breaking:** `ConnectionCleanupBudget::LIMIT` is now `DEFAULT_LIMIT`; use `budget.limit()` to read the configured observation limit instead of assuming five seconds. Refs: #177
 - **Breaking:** `TaskConnectionResolver::resolve_task_connection` now requires `ConnectionOpenOptions`; update implementations to accept these options and delegate managed opening to `ConnectionManager::open_connection_with_options()`. The legacy resolver fallback and policy capability switch have been removed. Refs: #177

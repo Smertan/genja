@@ -189,7 +189,7 @@ type Opened = Result<Arc<Mutex<dyn Connection>>, ConnectionOpenError>;
 struct OpeningWorker {
     opened: oneshot::Receiver<Opened>,
     accept: std::sync::mpsc::Sender<()>,
-    finished: oneshot::Receiver<bool>,
+    finished: oneshot::Receiver<Result<bool, ConnectionCloseError>>,
 }
 
 fn spawn_opening(
@@ -210,6 +210,7 @@ fn spawn_opening(
             let _runtime_context = runtime.enter();
             // Catch panics only to keep cleanup ownership. A panic is never evidence
             // of successful termination/closure: no completion acknowledgement is sent.
+            let mut cleanup_failed = false;
             let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let connection = match existing {
                     Some(guard) => {
@@ -233,7 +234,7 @@ fn spawn_opening(
                         ConnectionFailureKind::Permanent,
                         "required connection plugin supplied no instance",
                     )));
-                    let _ = finished_tx.send(false);
+                    let _ = finished_tx.send(Ok(false));
                     return;
                 };
                 let mut guard = connection.blocking_lock();
@@ -247,18 +248,21 @@ fn spawn_opening(
                 let successful = result.is_ok();
                 let sent = opened_tx.send(result.map(|()| connection.clone())).is_ok();
                 let close_required = !(successful && sent && accepted.recv().is_ok());
-                if close_required {
-                    guard.close();
+                let cleanup = if close_required {
                     counters
                         .entry(key.plugin_name.clone())
                         .or_default()
                         .close_calls += 1;
-                }
+                    guard.close().map(|_| true)
+                } else {
+                    Ok(false)
+                };
+                cleanup_failed = cleanup.is_err();
                 drop(guard);
-                let _ = finished_tx.send(close_required);
+                let _ = finished_tx.send(cleanup);
             }));
-            if completed.is_err() {
-                // A panicking backend cannot confirm cleanup. Keep this key fenced
+            if completed.is_err() || cleanup_failed {
+                // Failed or panicking closure cannot confirm cleanup. Keep this key fenced
                 // even if another invocation was already waiting for its lifecycle lock.
                 std::mem::forget(lifecycle);
             }
@@ -422,8 +426,11 @@ impl ConnectionManager {
             let cleanup_started = Instant::now();
             let cleanup_observation =
                 tokio::time::timeout(options.cleanup.remaining(), finished).await;
-            let close_observed = matches!(cleanup_observation, Ok(Ok(true)));
-            error.local_termination_confirmed = matches!(cleanup_observation, Ok(Ok(_)));
+            let close_observed = matches!(cleanup_observation, Ok(Ok(Ok(true) | Err(_))));
+            error.local_termination_confirmed = matches!(cleanup_observation, Ok(Ok(Ok(_))));
+            if let Ok(Ok(Err(close_error))) = cleanup_observation {
+                error.cleanup_error = Some(close_error);
+            }
             options.cleanup.record(cleanup_started.elapsed());
             error.cleanup_elapsed = options.cleanup.elapsed();
             error.attempts = attempt;

@@ -56,6 +56,9 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
             ) from cause
 
     class SyncConnection:
+        def __init__(self, key):
+            self.key = key
+
         def open(self, params):
             opening()
 
@@ -64,8 +67,12 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
 
         def close(self):
             closes.append("close")
+            return self.key
 
     class AsyncConnection:
+        def __init__(self, key):
+            self.key = key
+
         async def open(self, params):
             await asyncio.sleep(0)
             opening()
@@ -75,13 +82,14 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
 
         def close(self):
             closes.append("close")
+            return self.key
 
     class Plugin:
         name = "classified"
         group = "ConnectionPlugin"
 
         def create(self, key):
-            return AsyncConnection() if async_open else SyncConnection()
+            return AsyncConnection(key) if async_open else SyncConnection(key)
 
     plugins = genja.PluginManager()
     plugins.register_plugin(Plugin())
@@ -120,11 +128,15 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
     closed = threading.Event()
 
     class Connection:
+        def __init__(self, key):
+            self.key = key
+
         def open(self, params):
             release.wait()
 
         def close(self):
             closed.set()
+            return self.key
 
         def is_alive(self):
             return False
@@ -134,7 +146,7 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
         group = "ConnectionPlugin"
 
         def create(self, key):
-            return Connection()
+            return Connection(key)
 
     plugins = genja.PluginManager()
     plugins.register_plugin(Plugin())

@@ -47,8 +47,8 @@ use async_trait::async_trait;
 use genja::plugins::built_in_plugin_manager;
 use genja_core::InventoryLoadError;
 use genja_core::inventory::{
-    ConnectionKey, Defaults, Group, Host, Inventory, ResolvedConnectionParams, Transform,
-    TransformFunction, TransformFunctionOptions,
+    ConnectionCloseError, ConnectionKey, Defaults, Group, Host, Inventory,
+    ResolvedConnectionParams, Transform, TransformFunction, TransformFunctionOptions,
 };
 use genja_core::settings::{RunnerConfig, Settings};
 use genja_core::task::{
@@ -60,7 +60,7 @@ use genja_plugin_manager::plugin_types::{
     AsyncPluginInventory, Plugin, PluginConnection, PluginInventory, PluginProcessor, PluginRunner,
     PluginTransformFunction, Plugins,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 use pyo3_async_runtimes::tokio::into_future;
@@ -1332,10 +1332,10 @@ impl PluginConnection for PyConnectionPlugin {
     ///
     /// # Returns
     ///
-    /// Returns a `ConnectionKey` with an empty hostname and the plugin's name,
+    /// Returns `Ok(ConnectionKey)` with an empty hostname and the plugin's name,
     /// indicating that this is a factory instance rather than an active connection.
-    fn close(&mut self) -> ConnectionKey {
-        ConnectionKey::new("", self.name.clone())
+    fn close(&mut self) -> Result<ConnectionKey, ConnectionCloseError> {
+        Ok(ConnectionKey::new("", self.name.clone()))
     }
 
     /// Checks if the factory instance is alive.
@@ -1375,8 +1375,6 @@ impl PluginConnection for PyConnectionPlugin {
 /// * `factory_plugin` - An `Arc`-wrapped reference to the Python factory plugin that
 ///   created this instance. This reference is maintained to allow creating additional
 ///   instances from the same factory.
-/// * `key` - The `ConnectionKey` identifying this specific connection, containing the
-///   hostname and plugin name.
 /// * `connection` - An optional `Arc`-wrapped Python connection object created by the
 ///   factory's `create()` method. This is `None` if connection creation failed.
 /// * `create_error` - An optional error message captured if the factory's `create()`
@@ -1385,7 +1383,6 @@ struct PyConnectionInstance {
     name: String,
     group: String,
     factory_plugin: Arc<Py<PyAny>>,
-    key: ConnectionKey,
     connection: Option<Py<PyAny>>,
     create_error: Option<String>,
 }
@@ -1410,8 +1407,7 @@ impl PyConnectionInstance {
     /// * `group` - The group identifier for the plugin, typically "ConnectionPlugin" for
     ///   connection plugins.
     /// * `key` - The `ConnectionKey` identifying the target connection, containing the
-    ///   hostname and plugin name. This key is passed to the factory's `create()` method
-    ///   and stored for later reference.
+    ///   hostname and plugin name. This key is passed to the factory's `create()` method.
     ///
     /// # Returns
     ///
@@ -1442,7 +1438,6 @@ impl PyConnectionInstance {
                 name,
                 group,
                 factory_plugin,
-                key,
                 connection: Some(connection),
                 create_error: None,
             },
@@ -1450,7 +1445,6 @@ impl PyConnectionInstance {
                 name,
                 group,
                 factory_plugin,
-                key,
                 connection: None,
                 create_error: Some(err),
             },
@@ -1790,41 +1784,50 @@ impl PluginConnection for PyConnectionInstance {
     ///
     /// This method terminates the connection by calling the Python connection object's
     /// `close()` method. It handles both synchronous and asynchronous Python implementations
-    /// by detecting and resolving awaitable return values. The method attempts to extract
-    /// a connection key from the Python `close()` method's return value if one is provided.
-    /// If the connection object is missing, if the `close()` method fails, if it returns
-    /// `None`, or if the returned value cannot be converted to a connection key, the
-    /// method falls back to returning this instance's stored connection key.
+    /// by detecting and resolving awaitable return values. The method extracts
+    /// a required connection key from the Python `close()` method's return value.
+    /// Synchronous or awaited exceptions, a missing instance, `None`, and other
+    /// invalid return values are errors.
+    /// Hook diagnostics preserve the Python traceback and chained causes.
     ///
     /// # Returns
     ///
-    /// Returns a `ConnectionKey` identifying the closed connection. This is either:
-    /// - A connection key extracted from the Python `close()` method's return value if
-    ///   the method succeeds and returns a valid connection key object
-    /// - The connection key stored in this instance (from when it was created) if the
-    ///   connection object is missing, the `close()` method fails, returns `None`, or
-    ///   returns a value that cannot be converted to a connection key
-    fn close(&mut self) -> ConnectionKey {
+    /// Returns `Ok(ConnectionKey)` identifying the locally closed connection when
+    /// Python successfully returns or resolves to a `genja.connection.ConnectionKey`
+    /// instance. Dictionaries and other key-like objects are rejected.
+    ///
+    /// Failure returns `ConnectionCloseError`, without claiming closure.
+    fn close(&mut self) -> Result<ConnectionKey, ConnectionCloseError> {
         let Some(connection) = self.connection.as_ref() else {
-            return self.key.clone();
+            return Err(ConnectionCloseError::new(format!(
+                "connection plugin '{}' close: {}",
+                self.name,
+                self.create_error
+                    .as_deref()
+                    .unwrap_or("connection instance is missing"),
+            )));
         };
 
         Python::attach(|py| {
             let connection = connection.bind(py);
-            match connection.call_method0("close") {
-                Ok(value) => match resolve_python_maybe_awaitable(py, value) {
-                    Ok(value) => {
-                        let value = value.bind(py);
-                        if value.is_none() {
-                            self.key.clone()
-                        } else {
-                            py_any_to_connection_key(value).unwrap_or_else(|_| self.key.clone())
-                        }
-                    }
-                    Err(_) => self.key.clone(),
-                },
-                Err(_) => self.key.clone(),
+            let diagnostic = |error| {
+                ConnectionCloseError::new(python_plugin_hook_string_error(
+                    py, &self.name, "close", error,
+                ))
+            };
+            let value = connection.call_method0("close").map_err(diagnostic)?;
+            let value = resolve_python_maybe_awaitable(py, value).map_err(diagnostic)?;
+            let value = value.bind(py);
+            let key_type = PyModule::import(py, "genja.connection")
+                .and_then(|module| module.getattr("ConnectionKey"))
+                .map_err(diagnostic)?;
+            if !value.is_instance(&key_type).map_err(diagnostic)? {
+                let actual_type = value.get_type().name().map_err(diagnostic)?;
+                return Err(diagnostic(PyTypeError::new_err(format!(
+                    "close() must return a ConnectionKey instance, got {actual_type}",
+                ))));
             }
+            py_any_to_connection_key(value).map_err(diagnostic)
         })
     }
 
@@ -3416,6 +3419,85 @@ audit = "tests.fixtures.processor_plugins:MinimalAuditProcessor"
     }
 
     #[test]
+    fn python_close_preserves_results_and_hook_failures() {
+        init_python();
+        Python::attach(|py| {
+            let class =
+                import_fixture_attr(py, "tests.fixtures.connection_plugins", "ClosePolicyPlugin")
+                    .unwrap();
+            let key = ConnectionKey::new("router1", "close_policy");
+            for mode in [
+                "key",
+                "none",
+                "async_key",
+                "dict",
+                "async_dict",
+                "async_none",
+                "error",
+                "async_error",
+                "invalid",
+                "async_invalid",
+                "missing",
+            ] {
+                let plugin = Arc::new(class.call1((mode,)).unwrap().unbind());
+                let mut instance = PyConnectionInstance::from_factory(
+                    plugin.clone(),
+                    "close_policy".into(),
+                    "ConnectionPlugin".into(),
+                    key.clone(),
+                );
+                let result = instance.close();
+                if mode.ends_with("key") {
+                    assert_eq!(result.unwrap(), key);
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.message().contains("close_policy"), "{error}");
+                    assert!(error.message().contains("close"), "{error}");
+                    if mode.ends_with("error") {
+                        for text in [
+                            "Traceback",
+                            "RuntimeError: close hook failed",
+                            "ValueError: close root cause",
+                            "connection_plugins.py",
+                        ] {
+                            assert!(error.message().contains(text), "{error}");
+                        }
+                    } else if mode == "missing" {
+                        assert!(error.message().contains("factory failed"), "{error}");
+                    } else {
+                        assert!(
+                            error
+                                .message()
+                                .contains("close() must return a ConnectionKey instance"),
+                            "{error}"
+                        );
+                        let expected_type = if mode.ends_with("none") {
+                            "NoneType"
+                        } else if mode.ends_with("dict") {
+                            "dict"
+                        } else {
+                            "int"
+                        };
+                        assert!(
+                            error.message().contains(&format!("got {expected_type}")),
+                            "{error}"
+                        );
+                    }
+                }
+                let mut placeholder = PyConnectionPlugin {
+                    name: "close_policy".into(),
+                    group: "ConnectionPlugin".into(),
+                    plugin,
+                };
+                assert_eq!(
+                    placeholder.close().unwrap(),
+                    ConnectionKey::new("", "close_policy")
+                );
+            }
+        });
+    }
+
+    #[test]
     fn register_connection_plugin_supports_factory_open_and_close() {
         init_python();
         Python::attach(|py| {
@@ -3455,7 +3537,9 @@ audit = "tests.fixtures.processor_plugins:MinimalAuditProcessor"
                 assert!(guard.is_alive());
             }
 
-            connection_manager.close_connection(&key);
+            connection_manager
+                .close_connection(&key)
+                .expect("close succeeds");
             let counters = connection_manager
                 .connection_counters_for("ssh")
                 .expect("counters should exist");
@@ -3523,7 +3607,9 @@ audit = "tests.fixtures.processor_plugins:MinimalAuditProcessor"
                 assert!(guard.is_alive());
             }
 
-            connection_manager.close_connection(&key);
+            connection_manager
+                .close_connection(&key)
+                .expect("close succeeds");
             let counters = connection_manager
                 .connection_counters_for("async_ssh")
                 .expect("counters should exist");

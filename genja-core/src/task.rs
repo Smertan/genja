@@ -5883,7 +5883,7 @@ pub trait TaskConnectionResolver: Send + Sync {
 
     /// Request closure of a timed-out task's connection without blocking the caller.
     ///
-    /// The returned receiver reports `true` only after local `close()` returns;
+    /// The returned receiver reports `true` only after local `close()` succeeds;
     /// `false` means the resolver could not close the expected instance.
     /// Resolvers with a connection cache should evict its entry before closing it.
     fn request_task_connection_close(
@@ -5896,8 +5896,14 @@ pub trait TaskConnectionResolver: Send + Sync {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let mut guard = connection.blocking_lock();
-            guard.close();
-            let _ = sender.send(true);
+            let closed = match guard.close() {
+                Ok(_) => true,
+                Err(error) => {
+                    log::warn!("connection close failed: {error}");
+                    false
+                }
+            };
+            let _ = sender.send(closed);
         });
         Some(receiver)
     }
@@ -7314,9 +7320,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
     }
 
@@ -7346,9 +7352,9 @@ mod tests {
             Ok(self.tag.to_string())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
     }
 
@@ -11194,9 +11200,9 @@ mod deadline_tests {
         ) -> Result<(), crate::inventory::ConnectionOpenError> {
             Ok(())
         }
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
             std::thread::sleep(self.close_delay);
-            self.key.clone()
+            Ok(self.key.clone())
         }
     }
 

@@ -95,9 +95,12 @@ Cleanup has a configurable maximum observation period (`runner.cleanup_timeout`,
 separate from the task deadline. Timeout details in the failed host result's
 `details` distinguish deadline expiry, cancellation requested, local completion,
 connection close requested, and whether `close()` returned. The
-`connection_close_observed` field records that the local close method returned;
-the connection API cannot confirm that the network socket closed successfully.
-Neither that field nor future polling stopped establishes the device outcome.
+`connection_close_observed` field in task-timeout details is true only when the
+local close succeeds under the backend contract. In the initial setup summary,
+`execution_metadata.connection.cleanup.connection_close_observed` records a
+returned close, including a close error; `local_termination_confirmed` is false
+when that cleanup fails. Neither observation establishes the device outcome.
+See [Closing Errors](connection.md#closing-errors) for the plugin close contract.
 Other hosts continue normally. A host with unconfirmed local
 cleanup remains unavailable to later invocations on the same `Genja` runtime
 and its filtered views. This guard is separate from the connection cache;

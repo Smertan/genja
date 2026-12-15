@@ -1,11 +1,12 @@
 # Connection lifetime contract (#178)
 
-Status: phase-two lease foundation implemented. Generation-aware managed
-entries, run identity, task-host leases, and admitted-operation guards are wired
-into Rust and Python execution. Rust validation passes; Python execution tests
-require a maintainer run outside the harness. Idle settings, automatic
-run finalization, shutdown APIs, and cleanup reports below remain implementation
-targets and are not current runtime behavior.
+Status: phase-two lease foundation and phase-3.1 fallible close APIs implemented.
+Generation-aware managed entries, run identity, task-host leases, and
+admitted-operation guards are wired into Rust and Python execution. Phase-two
+Rust and maintainer-run Python tests pass. Phase-3.1 Python execution tests require
+another maintainer run. Idle settings, automatic run finalization, shutdown APIs,
+and cleanup reports below remain implementation targets and are not current
+runtime behavior.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -169,13 +170,25 @@ close automatically or reopen the key until safety is established. Late completi
 must never mutate a newer generation. A successful local close is not evidence
 that remote activity stopped.
 
-Introduce `ConnectionCloseError` and change `Connection::close` and the dynamic
-plugin close interface to return `Result<ConnectionKey, ConnectionCloseError>`.
-Update all adapters and rebuild dynamic plugins. Python close may continue to
-return `None` or a connection key on success; synchronous/awaited exceptions and
-invalid non-None returns become close errors, preserving traceback and causes.
+Phase 3.1 implements `ConnectionCloseError`; `Connection::close` and the dynamic
+plugin close interface return `Result<ConnectionKey, ConnectionCloseError>`.
+All in-repository adapters use this contract; dynamic plugins require rebuilding.
+Python close requires a `genja.connection.ConnectionKey` instance on success,
+returned synchronously or through an awaitable. The bridge checks the instance
+type before converting it to Rust. Synchronous/awaited exceptions, dictionaries,
+`None`, and other invalid returns become close errors, preserving traceback and
+causes. Both APIs therefore require explicit connection identity on success;
+there is no implicit successful close through a missing return value.
 Factory placeholders have no active session to close. Manager identity determines
 which instance closes; a plugin-returned key cannot select another cache entry.
+
+Opening cleanup retains a typed close error in `ConnectionOpenError::cleanup_error`
+without replacing the original opening diagnostic. A close error prevents another
+opening attempt and keeps the key fenced. Managed retirement records the error,
+reports unsuccessful closure, and bars reuse or replacement of that generation.
+Raw manager close helpers return errors but retain their explicit unmanaged
+ownership contract. Detailed close outcomes and lifecycle reporting are phase 3.2
+work; the existing boolean cleanup observation is not a structured close report.
 
 Normal high-level invocations always finalize after success, failed results, or
 execution errors. Finalization drops run ownership, requests eligible closes,
@@ -300,8 +313,12 @@ Document device-side session timeouts as a separate operational safeguard.
 
 1. Establish this contract and core invariants (complete).
 2. Add generation-aware entries, run identity, and managed task/operation leases
-   (implemented; Python execution validation pending).
+   (implemented and validated, including maintainer-run Python tests).
 3. Unify fallible closure, invalidation, timeout cleanup, and fresh replacement.
+   - 3.1: fallible core/plugin close APIs, Python error preservation, adapter and
+     implementation migration (implemented; Python execution validation pending).
+   - 3.2: shared lifecycle close outcomes and structured diagnostics integration.
+   - 3.3: broader lifecycle regression coverage and documentation review.
 4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
    Python context exit.
@@ -353,6 +370,24 @@ entries as behavior lands; do not publish proposed settings as working features.
   invocation retains admitted usage while its blocking body continues.
 - `genja-core-python/python/tests/test_managed_connections.py`: expired Python
   task handles and exclusive command operations across concurrent invocations.
-  Maintainer execution is pending under the repository's test policy.
+  Maintainer execution passed under the repository's test policy.
 - Python type fixtures cover blocking and async managed command access. Existing
   workspace tests cover retry, deadline, fresh verification, and runner ordering.
+
+### Phase-3.1 validation evidence
+
+- `genja-core/tests/connection_attempt_policy.rs`: a close error preserves the
+  original opening error, prevents retry, and fences the key for later callers.
+- `genja-core/tests/connection_leases.rs`: failed retirement retains its diagnostic,
+  refuses reuse/replacement, and issues one close. Raw close helpers return errors;
+  bulk cleanup attempts every selected entry despite failures.
+- `genja-plugin-manager/src/connection_factory.rs`: the plugin adapter preserves
+  typed close failure and does not mark a failed close as successful disconnection.
+- `genja-core-python/src/plugin_manager.rs`: bridge tests cover synchronous and
+  awaited key-instance success, rejection of dictionaries, `None`, and invalid returns,
+  exceptions with traceback and
+  chained causes, missing instances, and factory placeholders. Execution requires
+  maintainer-run `pdm run test` and `pdm run test-rust` outside the harness.
+- Workspace Rust tests, base-crate build without optional features, formatting,
+  clippy, Python lint/type/API-documentation checks, and the documentation build
+  validate the stage. Structured close reports remain phase 3.2 work.

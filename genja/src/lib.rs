@@ -360,7 +360,11 @@ impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
         std::thread::spawn(move || {
             let closed = inventory
                 .connections()
-                .close_connection_if_current(&key, &connection);
+                .close_connection_if_current(&key, &connection)
+                .unwrap_or_else(|error| {
+                    log::warn!("connection close failed: {error}");
+                    false
+                });
             let _ = sender.send(closed);
         });
         Some(receiver)
@@ -2496,8 +2500,8 @@ mod tests {
             Err("factory should not be opened directly".into())
         }
 
-        fn close(&mut self) -> ConnectionKey {
-            ConnectionKey::new("", "test")
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+            Ok(ConnectionKey::new("", "test"))
         }
 
         fn is_alive(&self) -> bool {
@@ -2528,9 +2532,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
 
         fn is_alive(&self) -> bool {
@@ -2559,9 +2563,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
     }
 
@@ -2601,12 +2605,13 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
             self.close_count.fetch_add(1, Ordering::SeqCst);
-            self.key
+            Ok(self
+                .key
                 .clone()
-                .unwrap_or_else(|| ConnectionKey::new("", "session-test"))
+                .unwrap_or_else(|| ConnectionKey::new("", "session-test")))
         }
 
         fn is_alive(&self) -> bool {
@@ -4299,8 +4304,10 @@ mod tests {
                     "service unavailable",
                 ))
             }
-            fn close(&mut self) -> ConnectionKey {
-                ConnectionKey::new("router1", "test")
+            fn close(
+                &mut self,
+            ) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+                Ok(ConnectionKey::new("router1", "test"))
             }
         }
         let inventory = Arc::new(test_inventory());

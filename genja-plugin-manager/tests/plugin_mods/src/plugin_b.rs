@@ -38,12 +38,13 @@ impl PluginConnection for PluginB {
         Ok(())
     }
 
-    fn close(&mut self) -> ConnectionKey {
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
         println!("Closing connection in Plugin B");
         self.alive = false;
-        self.key
+        Ok(self
+            .key
             .clone()
-            .unwrap_or_else(|| ConnectionKey::new("plugin_b", "connection"))
+            .unwrap_or_else(|| ConnectionKey::new("plugin_b", "connection")))
     }
 
     fn is_alive(&self) -> bool {

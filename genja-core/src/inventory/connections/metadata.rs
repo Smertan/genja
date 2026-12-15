@@ -60,7 +60,7 @@ pub struct ConnectionCleanupMetadata {
     pub grace_seconds: f64,
     /// Cumulative time spent observing cleanup during initial connection setup.
     pub elapsed_seconds: f64,
-    /// Whether relevant local opening work and required cleanup finished.
+    /// Whether relevant local opening work finished and required cleanup succeeded.
     pub local_termination_confirmed: bool,
     /// Whether the most recent failed/interrupted instance's close returned.
     pub connection_close_observed: bool,

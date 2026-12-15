@@ -185,10 +185,10 @@
 //!         Ok(())
 //!     }
 //!
-//!     fn close(&mut self) -> ConnectionKey {
+//!     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 //!         // Clean up SSH connection
 //!         self.connected = false;
-//!         self.key.clone()
+//!         Ok(self.key.clone())
 //!     }
 //!
 //!     fn is_alive(&self) -> bool {
@@ -712,8 +712,11 @@ pub trait PluginConnection: Plugin {
         Err("connection plugin does not implement execute_command".to_string())
     }
 
-    /// Close a connection to a device.
-    fn close(&mut self) -> ConnectionKey;
+    /// Close this instance or return a diagnostic without claiming successful cleanup.
+    ///
+    /// Omit credentials from errors. Success confirms local cleanup only, not that
+    /// remote operations stopped. Rebuild dynamic plugins when this trait changes.
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError>;
 
     /// Returns `true` if the connection is alive.
     fn is_alive(&self) -> bool;
@@ -986,9 +989,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
 
         fn is_alive(&self) -> bool {

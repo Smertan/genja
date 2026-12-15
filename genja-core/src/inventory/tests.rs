@@ -691,9 +691,9 @@ mod tests {
                 Ok(())
             }
 
-            fn close(&mut self) -> ConnectionKey {
+            fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
                 self.closes.fetch_add(1, Ordering::SeqCst);
-                self.key.clone()
+                Ok(self.key.clone())
             }
         }
 
@@ -709,7 +709,7 @@ mod tests {
         let fetched = manager.get(&key).expect("connection should exist");
         assert!(Arc::ptr_eq(&connection, &fetched));
 
-        manager.close_connection(&key);
+        manager.close_connection(&key).expect("close succeeds");
         assert_eq!(closes.load(Ordering::SeqCst), 1);
         assert!(manager.get(&key).is_none());
 
@@ -718,9 +718,9 @@ mod tests {
             key: key.clone(),
         })) as Arc<Mutex<dyn Connection>>;
         manager.insert(key.clone(), Arc::clone(&replacement));
-        assert!(!manager.close_connection_if_current(&key, &connection));
+        assert!(!manager.close_connection_if_current(&key, &connection).unwrap());
         assert!(Arc::ptr_eq(&manager.get(&key).unwrap(), &replacement));
-        assert!(manager.close_connection_if_current(&key, &replacement));
+        assert!(manager.close_connection_if_current(&key, &replacement).unwrap());
         assert_eq!(closes.load(Ordering::SeqCst), 2);
         assert!(manager.get(&key).is_none());
 
@@ -731,7 +731,7 @@ mod tests {
         })) as Arc<Mutex<dyn Connection>>;
         manager.insert(key.clone(), connection);
         manager.insert(key2.clone(), connection2);
-        manager.close_all_connections();
+        manager.close_all_connections().expect("all closes succeed");
         assert_eq!(closes.load(Ordering::SeqCst), 4);
         assert!(manager.get(&key).is_none());
         assert!(manager.get(&key2).is_none());
@@ -919,8 +919,8 @@ mod tests {
                 Err("boom".into())
             }
 
-            fn close(&mut self) -> ConnectionKey {
-                ConnectionKey::new("h1", "ssh")
+            fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
+                Ok(ConnectionKey::new("h1", "ssh"))
             }
         }
 
@@ -995,10 +995,10 @@ mod tests {
                 }
             }
 
-            fn close(&mut self) -> ConnectionKey {
+            fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
                 self.alive = false;
                 self.close_calls.fetch_add(1, Ordering::SeqCst);
-                self.key.clone()
+                Ok(self.key.clone())
             }
         }
 
@@ -1093,9 +1093,9 @@ mod tests {
                 }
             }
 
-            fn close(&mut self) -> ConnectionKey {
+            fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
                 self.alive = false;
-                self.key.clone()
+                Ok(self.key.clone())
             }
         }
 
@@ -1201,9 +1201,9 @@ mod tests {
                 Ok(())
             }
 
-            fn close(&mut self) -> ConnectionKey {
+            fn close(&mut self) -> Result<ConnectionKey, crate::inventory::ConnectionCloseError> {
                 self.alive = false;
-                self.key.clone()
+                Ok(self.key.clone())
             }
         }
 

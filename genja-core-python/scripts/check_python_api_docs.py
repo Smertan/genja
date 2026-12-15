@@ -75,6 +75,8 @@ RUST_PYO3_DOC_CHECKS = [
     (TASK_RUST, "impl PyTaskConnection {"),
     (SETTINGS_RUST, None),
     (PLUGIN_MANAGER_RUST, "impl PyPluginManager"),
+    (PLUGIN_MANAGER_RUST, "impl PluginConnection for PyConnectionPlugin"),
+    (PLUGIN_MANAGER_RUST, "impl PluginConnection for PyConnectionInstance"),
     (TASK_RUST, "impl PyTaskListRunOptions"),
 ]
 

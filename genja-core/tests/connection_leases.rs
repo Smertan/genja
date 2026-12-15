@@ -13,6 +13,7 @@ struct Session {
     alive: bool,
     closes: Arc<AtomicUsize>,
     panic_on_close: bool,
+    error_on_close: bool,
     opening_block: Option<Arc<OpeningBlock>>,
 }
 
@@ -30,6 +31,7 @@ impl Connection for Session {
             alive: false,
             closes: self.closes.clone(),
             panic_on_close: self.panic_on_close,
+            error_on_close: self.error_on_close,
             opening_block: self.opening_block.clone(),
         })
     }
@@ -44,15 +46,25 @@ impl Connection for Session {
         self.alive = true;
         Ok(())
     }
-    fn close(&mut self) -> ConnectionKey {
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
         self.closes.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panic_on_close, "controlled close panic");
+        if self.error_on_close {
+            return Err("controlled close failure".into());
+        }
         self.alive = false;
-        self.key.clone()
+        Ok(self.key.clone())
     }
 }
 
 fn setup(panic_on_close: bool) -> (ConnectionManager, ManagedConnectionPool, Arc<AtomicUsize>) {
+    setup_with_close(panic_on_close, false)
+}
+
+fn setup_with_close(
+    panic_on_close: bool,
+    error_on_close: bool,
+) -> (ConnectionManager, ManagedConnectionPool, Arc<AtomicUsize>) {
     let closes = Arc::new(AtomicUsize::new(0));
     let close_count = closes.clone();
     let manager = ConnectionManager::with_connection_factory(Arc::new(move |key| {
@@ -61,6 +73,7 @@ fn setup(panic_on_close: bool) -> (ConnectionManager, ManagedConnectionPool, Arc
             alive: false,
             closes: close_count.clone(),
             panic_on_close,
+            error_on_close,
             opening_block: None,
         })) as Arc<Mutex<dyn Connection>>)
     }));
@@ -77,6 +90,85 @@ fn params() -> ResolvedConnectionParams {
         platform: None,
         extras: None,
     }
+}
+
+#[test]
+fn raw_close_helpers_report_failures_and_attempt_every_selected_entry() {
+    let (manager, _, closes) = setup_with_close(false, true);
+    let first = ConnectionKey::new("router1", "ssh");
+    let second = ConnectionKey::new("router2", "ssh");
+    let connection = manager.get_or_create(first.clone()).unwrap().unwrap();
+    let error = manager
+        .close_connection_if_current(&first, &connection)
+        .unwrap_err();
+    assert_eq!(error.message(), "controlled close failure");
+    assert!(
+        !manager
+            .close_connection_if_current(&first, &connection)
+            .unwrap()
+    );
+    manager.get_or_create(first.clone()).unwrap().unwrap();
+    manager.get_or_create(second.clone()).unwrap().unwrap();
+    let error = manager.close_all_connections().unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("router1/ssh: controlled close failure")
+    );
+    assert!(
+        error
+            .message()
+            .contains("router2/ssh: controlled close failure")
+    );
+    assert_eq!(closes.load(Ordering::SeqCst), 3);
+    assert!(manager.get(&first).is_none());
+    assert!(manager.get(&second).is_none());
+    manager.get_or_create(first.clone()).unwrap().unwrap();
+    assert_eq!(
+        manager.close_connection(&first).unwrap_err().to_string(),
+        "controlled close failure"
+    );
+    manager.close_connection(&first).unwrap();
+    assert_eq!(closes.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn failed_retirement_preserves_error_and_fences_generation() {
+    let (manager, pool, closes) = setup_with_close(false, true);
+    let key = ConnectionKey::new("router1", "ssh");
+    let run = ConnectionRun::new();
+    let lease = pool
+        .acquire(&key, &params(), &ConnectionOpenOptions::default(), &run)
+        .await
+        .unwrap()
+        .unwrap();
+    let handle = lease.handle();
+    drop(lease);
+    assert!(!pool.request_close(handle.clone()).await.unwrap());
+    assert!(handle.lock().await.is_err());
+    let error = pool
+        .acquire(&key, &params(), &ConnectionOpenOptions::default(), &run)
+        .await
+        .unwrap_err();
+    assert!(!error.local_termination_confirmed());
+    assert_eq!(
+        error.cleanup_error().unwrap().message(),
+        "controlled close failure"
+    );
+    let error = pool
+        .replace(&key, &params(), &run, Some(&handle))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.cleanup_error().unwrap().message(),
+        "controlled close failure"
+    );
+    assert!(!pool.request_close(handle).await.unwrap());
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        manager.connection_counters_for("ssh").unwrap().create_calls,
+        1
+    );
 }
 
 #[tokio::test]
@@ -357,6 +449,7 @@ async fn dropped_replacement_retains_ownership_until_its_unaccepted_session_clos
             alive: false,
             closes: closed.clone(),
             panic_on_close: false,
+            error_on_close: false,
             opening_block: (creation == 2).then(|| block.clone()),
         })) as Arc<Mutex<dyn Connection>>)
     }));

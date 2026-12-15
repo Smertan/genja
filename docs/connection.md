@@ -170,6 +170,63 @@ attempts and session-verification replacements have independent counts. Optional
 timeout and cleanup sections distinguish observation from guaranteed termination.
 See [Result Formats](tasks.md#result-formats) for the schema and omission rules.
 
+## Closing Errors
+
+A successful close confirms local cleanup under the connection plugin's contract.
+It does not guarantee that remote work stopped. A failed close during initial
+setup prevents another opening attempt; managed retirement keeps the affected
+generation unavailable. The opening failure remains the primary error when its
+cleanup also fails.
+The returned key identifies the closed instance; it cannot select another cached
+connection for removal.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    `Connection::close` and `PluginConnection::close` return
+    `Result<ConnectionKey, ConnectionCloseError>`. Return `Ok(key)` after successful
+    local cleanup or an error with a diagnostic that excludes credentials.
+    `ConnectionOpenError::cleanup_error()` exposes a close failure observed during
+    setup or retirement without replacing the primary setup error.
+
+    Raw manager helpers also return a `Result`: `close_connection` and
+    `close_all_connections` return `Result<(), ConnectionCloseError>`, while
+    `close_connection_if_current` returns `Result<bool, ConnectionCloseError>`.
+    `Ok(false)` means the expected instance is absent or has been replaced.
+    Raw helpers remove selected entries even if closure fails, so their caller
+    remains responsible for those unmanaged sessions. `close_all_connections`
+    attempts every selected entry and aggregates failures.
+
+=== ":fontawesome-brands-python: Python"
+
+    A plugin's `close()` must return a `genja.connection.ConnectionKey` instance.
+    It can also return an awaitable resolving to a `ConnectionKey` instance.
+    Keep the key supplied to the plugin's `create(key)` method on the connection
+    instance and return it after successful local cleanup. Raise an exception
+    when the backend cannot close the connection.
+
+    Let backend exceptions propagate, or wrap them with `raise ... from exc` to
+    add context and preserve the cause. Any exception type is supported; this
+    example uses Python's built-in `ConnectionError`. Return the key only after
+    cleanup succeeds. Returning an exception object is an invalid close result.
+
+    ```python
+    from genja.connection import ConnectionKey
+
+    # Method on a connection instance that stores self.key and self.session.
+    def close(self) -> ConnectionKey:
+        try:
+            self.session.disconnect()
+        except Exception as exc:
+            raise ConnectionError("Failed to close connection") from exc
+        return self.key
+    ```
+
+    For an async backend, use `async def close(self) -> ConnectionKey`, await its
+    close operation, and return `self.key` after that operation succeeds.
+    Synchronous and awaited exceptions become close errors with the plugin name,
+    hook name, traceback, and chained causes. Dictionaries, `None`, and other
+    return types fail cleanup even if they contain valid key fields.
+
 ## Inventory Connection Options
 
 Hosts, groups, and defaults may define `connection_options`. Genja merges these
@@ -260,7 +317,7 @@ The resolved connection payload contains:
             panic!("open() should not be called on factory")
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             panic!("close() should not be called on factory")
         }
 
@@ -311,9 +368,9 @@ The resolved connection payload contains:
             Ok(format!("ran {command}"))
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
 
         fn is_alive(&self) -> bool {

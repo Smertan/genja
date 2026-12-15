@@ -1594,7 +1594,7 @@ results:
 | `stop_reason` | On failure: `attempts_exhausted`, `permanent_failure`, `unclassified_failure`, `task_deadline`, or `cleanup_unconfirmed`. |
 | `last_failure` | Last backend classification (`transient`, `permanent`, `unclassified`) and diagnostic, retained after recovery. |
 | `timeout` | When observed: `attempt_timeouts` and `task_deadline_expired`. A per-attempt timeout can exhaust retries; the overall task deadline prevents another attempt. |
-| `cleanup` | When needed: observation budget and elapsed seconds, local completion and last instance close observations. This covers initial setup only; the budget is shared with later task cleanup. |
+| `cleanup` | When needed: observation budget and elapsed seconds, whether local opening finished and cleanup succeeded, and whether the last instance's close returned (including errors). This covers initial setup only; the budget is shared with later task cleanup. |
 
 Optional fields are omitted when inapplicable. Connection `recovered` and
 `retry_exhausted` are serialized only when true. Top-level task `retried` and

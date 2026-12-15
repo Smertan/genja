@@ -5,7 +5,7 @@ use genja_core::inventory::{
 };
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify};
@@ -14,6 +14,7 @@ use tokio::sync::{Mutex, Notify};
 struct State {
     opens: AtomicUsize,
     closes: AtomicUsize,
+    close_fails: AtomicBool,
     started: Notify,
     release: Notify,
     sync_release: std::sync::Mutex<bool>,
@@ -56,10 +57,13 @@ impl Connection for TestConnection {
         self.alive = true;
         Ok(())
     }
-    fn close(&mut self) -> ConnectionKey {
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
         self.state.closes.fetch_add(1, Ordering::SeqCst);
+        if self.state.close_fails.load(Ordering::SeqCst) {
+            return Err("scripted close failure".into());
+        }
         self.alive = false;
-        ConnectionKey::new("host", "test")
+        Ok(ConnectionKey::new("host", "test"))
     }
 }
 
@@ -106,6 +110,49 @@ fn run(future: impl std::future::Future<Output = ()>) {
                 .await
                 .expect("test must not hang");
         });
+}
+
+#[test]
+fn failed_close_preserves_opening_error_and_prevents_retry_or_reopening() {
+    run(async {
+        let state = Arc::new(State::default());
+        state.close_fails.store(true, Ordering::SeqCst);
+        let manager = manager(&state, 1, ConnectionFailureKind::Transient, false);
+        let options = ConnectionOpenOptions::default();
+        let error = manager
+            .open_connection_with_options(&key(), &params(), &options)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ConnectionFailureKind::Transient);
+        assert_eq!(error.message(), "scripted failure");
+        assert_eq!(
+            error.cleanup_error().unwrap().message(),
+            "scripted close failure"
+        );
+        assert!(!error.local_termination_confirmed());
+        assert_eq!(error.attempts(), 1);
+        let metadata = options.execution_metadata().unwrap();
+        assert!(!metadata.retry_exhausted);
+        assert_eq!(
+            metadata.stop_reason,
+            Some(genja_core::inventory::ConnectionStopReason::CleanupUnconfirmed)
+        );
+        assert!(metadata.cleanup.unwrap().connection_close_observed);
+        let waiter = ConnectionOpenOptions {
+            deadline: Some(Instant::now() + Duration::from_millis(20)),
+            ..Default::default()
+        };
+        assert!(
+            manager
+                .open_connection_with_options(&key(), &params(), &waiter)
+                .await
+                .unwrap_err()
+                .task_deadline_expired()
+        );
+        assert_eq!(state.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+        assert!(manager.get(&key()).is_none());
+    });
 }
 
 #[test]
