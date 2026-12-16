@@ -15,7 +15,20 @@ expiry. Python uses seconds and optional integers; file loading preserves numeri
 types, including unsigned counts above `i64::MAX`, before strict field validation.
 Numeric strings and booleans cannot silently become retention durations or counts.
 Settings snapshots survive runner changes and filtered views. Manager policy binding,
-idle tracking, eviction, and automatic run finalization are later implementation work.
+eviction, and automatic run finalization are later implementation work.
+
+Phase 4.2 records each generation's `idle_since` and `idle_epoch` under the usage
+mutex. The final lease or operation release starts an idle interval only when
+both usage counts are zero and the generation is not retiring. Command guards
+release the backend mutex before recording idle state; canceled mutex waiters and
+external-work guards use the same release path. Run ownership does not affect idle
+state. Repeated revocation and run-owner removal preserve the original timestamp.
+Lease acquisition clears the timestamp atomically with admission, and retirement
+clears it while barring new leases. Each new idle interval advances the epoch;
+future maintenance must recheck generation, epoch, and usage before acting on a
+candidate. Opening has no managed idle entry. The timestamp uses a monotonic
+clock, with paused-clock tests for long gaps and an acquisition/release race test.
+This metadata is tracked independently of settings and starts no expiry timer.
 
 `leases.rs` provides generation-aware entries, run ownership, revocable task-host
 leases, and guards for admitted operations. `Inventory` lazily initializes one
@@ -134,9 +147,14 @@ flowchart TD
     Command --> Unlock["Release mutex, then release operation usage"]
 
     Finish["Task-host execution ends or its owner is dropped"] --> Revoke["Release lease and revoke its cloned handles"]
-    Revoke --> Cached["Eligible session remains cached; usage release alone does not close it"]
+    Revoke --> IdleCheck{"No leases or operations, and not retiring?"}
+    Unlock --> IdleCheck
+    IdleCheck -->|Yes| Idle["Record idle timestamp once; advance idle epoch"]
+    IdleCheck -->|No| Protected["Keep active or retiring state; no idle timestamp"]
+    Idle --> Cached["Session remains cached; release alone does not close it"]
+    Cached --> Reacquire["New lease clears idle timestamp atomically with admission"]
 
-    Request["Timeout or explicit retirement request"] --> Fence["Mark generation retiring and revoke requesting execution access"]
+    Request["Timeout or explicit retirement request"] --> Fence["Mark generation retiring, clear idle timestamp, revoke requesting execution access"]
     Fence --> Unused{"All leases and admitted work released?"}
     Unused -->|No| Wait["Keep session protected while users finish"]
     Wait --> Unused
@@ -158,6 +176,33 @@ waiter releases its operation usage; admitted work that continues independently
 keeps its own guard until actual completion. Cleanup observation can time out
 while the owned retirement continues. A timeout observer also waits for any
 owned replacement holding the key's pool gate before claiming completion.
+
+### Idle State Tracking
+
+The idle transition uses the same usage mutex as lease admission and retirement.
+`ConnectionHandle::revoke()` checks for idleness only when it removes a lease;
+`ConnectionUsageGuard::drop()` checks after decrementing operation usage.
+
+```mermaid
+flowchart TD
+    Release["Lease removed or admitted operation released"] --> Check{"No leases or operations, and not retiring?"}
+    Check -->|No| Protected["No idle timestamp; active or retiring"]
+    Check -->|Yes| Recorded{"Idle timestamp already recorded?"}
+    Recorded -->|Yes| Preserve["Preserve timestamp and epoch"]
+    Recorded -->|No| Idle["Set idle_since to monotonic time; increment idle_epoch"]
+    Idle --> Cached["Remain cached; no timer or close is started"]
+    Cached -->|ConnectionLease::try_new accepts a lease| Acquire["Clear idle_since under usage mutex"]
+    Acquire --> Active["Execution holds a lease; not idle"]
+    Active -->|Final usage released| Release
+    Cached -->|start_retirement| Retire["Set retiring and clear idle_since under usage mutex"]
+    Active -->|start_retirement| Retire
+    Retire --> Later["Later usage releases cannot restore idle state"]
+```
+
+Run ownership changes do not reset the timestamp. Each new idle interval gets a
+new epoch, allowing later maintenance to distinguish it from an older interval
+on the same generation. Recording idle metadata alone does not enable expiry,
+capacity eviction, or end-of-run cleanup.
 
 Idle timers, normal end-of-run cleanup, shutdown APIs, and cleanup summary logs
 remain later phases of the shared lifetime contract. They are not implemented

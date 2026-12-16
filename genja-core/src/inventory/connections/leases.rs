@@ -1,4 +1,7 @@
-//! Managed connection identity, run ownership, and revocable usage leases.
+//! Managed connection identity, run ownership, revocable usage, and idle transitions.
+//!
+//! Idle metadata changes under the usage mutex alongside admission and retirement.
+//! An idle timestamp records final usage release; it does not schedule cleanup.
 
 use super::{
     Connection, ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseReason,
@@ -11,6 +14,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
+use tokio::time::Instant;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -94,6 +98,28 @@ struct Usage {
     operations: usize,
     runs: HashSet<u64>,
     retiring: bool,
+    /// Final usage release for this idle interval; absent while active or retiring.
+    idle_since: Option<Instant>,
+    /// Changes on each new idle interval so stale maintenance candidates can be rejected.
+    idle_epoch: u64,
+}
+
+impl Usage {
+    /// Record an idle interval once, after both execution and operation usage end.
+    /// Run ownership does not prevent idleness, and repeated revocation cannot reset it.
+    fn mark_idle_if_unused(&mut self) {
+        if !self.retiring
+            && self.leases.is_empty()
+            && self.operations == 0
+            && self.idle_since.is_none()
+        {
+            self.idle_epoch = self
+                .idle_epoch
+                .checked_add(1)
+                .expect("idle epoch exhausted");
+            self.idle_since = Some(Instant::now());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -254,12 +280,12 @@ impl ConnectionHandle {
     }
 
     pub(crate) fn revoke(&self) {
-        self.entry
-            .usage
-            .lock()
-            .expect("connection usage poisoned")
-            .leases
-            .remove(&self.lease_id);
+        {
+            let mut usage = self.entry.usage.lock().expect("connection usage poisoned");
+            if usage.leases.remove(&self.lease_id) {
+                usage.mark_idle_if_unused();
+            }
+        }
         self.entry.changed.notify_waiters();
     }
 
@@ -274,11 +300,11 @@ pub struct ConnectionUsageGuard(Arc<Entry>);
 
 impl Drop for ConnectionUsageGuard {
     fn drop(&mut self) {
-        self.0
-            .usage
-            .lock()
-            .expect("connection usage poisoned")
-            .operations -= 1;
+        {
+            let mut usage = self.0.usage.lock().expect("connection usage poisoned");
+            usage.operations -= 1;
+            usage.mark_idle_if_unused();
+        }
         self.0.changed.notify_waiters();
     }
 }
@@ -322,6 +348,7 @@ impl ConnectionLease {
                 return None;
             }
             usage.leases.insert(lease_id);
+            usage.idle_since = None;
         }
         if let Some(run) = run {
             run.register(&entry);
@@ -362,8 +389,8 @@ struct PoolState {
 /// Managed task sessions isolated from legacy raw manager cache helpers.
 ///
 /// Uses the same factory and counters as its source manager. Leases track
-/// execution, operations, and run identity; idle policy and run cleanup are
-/// implemented in later lifetime phases.
+/// execution, operations, run identity, and idle intervals after final usage
+/// release. Idle expiry, capacity eviction, and run cleanup are not enabled yet.
 #[derive(Clone, Debug)]
 pub struct ManagedConnectionPool(Arc<PoolState>);
 
@@ -496,6 +523,7 @@ impl ManagedConnectionPool {
         let deferred = {
             let mut usage = entry.usage.lock().expect("connection usage poisoned");
             usage.retiring = true;
+            usage.idle_since = None;
             !usage.leases.is_empty() || usage.operations > 0
         };
         let mut retirement = entry
@@ -662,3 +690,6 @@ fn unconfirmed_error(message: &str) -> ConnectionOpenError {
     error.local_termination_confirmed = false;
     error
 }
+
+#[cfg(test)]
+mod tests;

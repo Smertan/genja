@@ -6,6 +6,8 @@ Phase 3.3 lifecycle regressions, normalized outcome naming, and documentation
 review are validated, including maintainer-run Python tests. Generation-aware entries, run
 identity, leases, operation guards, and close diagnostics are wired into both
 APIs. Phase 4.1 retention settings are implemented and validated in both APIs and file formats;
+phase 4.2 idle timestamps and epochs are implemented and validated after final
+lease/operation release, including maintainer-run Python tests;
 runtime idle expiry, automatic run finalization, shutdown APIs, and invocation
 cleanup reports remain implementation targets, not current runtime behavior.
 
@@ -94,8 +96,10 @@ fixed five-second maximum or reset an interrupted task's cumulative budget.
 
 ## Idle transitions and ordered scheduling
 
-When idle expiry is enabled, idle time starts only after the final active usage
-lease is released. Opening,
+Idle metadata starts only after the final active usage lease and admitted
+operation are released. Phase 4.2 records this timestamp even with expiry disabled;
+recording metadata does not start a timer or trigger closure. Repeated revocation
+and changes to run ownership do not restart the idle interval. Opening,
 actively leased, and closing instances never enter the idle pool. Reacquisition
 invalidates the pending expiry. Expiry and acquisition must serialize and recheck
 instance generation, usage, and idle epoch before selecting an action. When a
@@ -353,7 +357,8 @@ Document device-side session timeouts as a separate operational safeguard.
 4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
    - 4.1: Rust/Python settings, strict JSON/YAML validation, defaults, and settings
      preservation (implemented and validated, including maintainer-run Python tests).
-   - 4.2: idle timestamps and atomic eligibility transitions after final usage release.
+   - 4.2: idle timestamps and atomic eligibility transitions after final usage release
+     (implemented and validated, including maintainer-run Python tests).
    - 4.3: owned maintenance service, expiry scheduling, and lifecycle-safe retirement.
    - 4.4: optional capacity with oldest-idle eviction, independent of worker count.
    - 4.5: integration regressions for concurrent usage, expiry/capacity races,
@@ -489,3 +494,18 @@ entries as behavior lands; do not publish proposed settings as working features.
 - Workspace Rust tests, the no-default-features build, formatting, clippy, Python
   lint/type/stub checks, and the documentation build passed. Settings storage and
   validation do not enable expiry, capacity eviction, or automatic run cleanup.
+
+### Phase-4.2 validation evidence
+
+- Private lease lifecycle tests use a paused monotonic clock to cover slow opening,
+  long silent tasks, concurrent run leases, idle reacquisition, independent keys,
+  repeated revocation, and run-owner removal without timestamp resets.
+- Admitted external work and command mutex waiters delay idle state until actual
+  release, including waiter cancellation. Retirement clears idle state and final
+  usage release cannot restore it, whether backend close succeeds or fails.
+- A barrier-controlled acquisition/final-operation-release race checks that active
+  usage never retains an idle timestamp. Each subsequent idle interval advances
+  its epoch. No maintenance timer, capacity eviction, or run finalization is enabled.
+- Workspace Rust tests, the no-default-features build, formatting, clippy, and the
+  documentation build passed. Maintainer-run `pdm run test` and `pdm run test-rust`
+  passed against the phase-4.2 implementation. No Python API or stub changes are needed.
