@@ -250,6 +250,10 @@ core:
   # Parsed and exposed, but task failures are currently recorded in results
   # regardless of this value.
   raise_on_error: false
+  # Validated configuration only; runtime retention maintenance is not enabled yet.
+  connection_idle_timeout: null
+  max_idle_connections: null
+  reuse_connections_across_runs: false
 
 inventory:
   plugin: FileInventoryPlugin
@@ -320,11 +324,17 @@ are rejected.
 ```yaml
 core:
   raise_on_error: false
+  connection_idle_timeout: null
+  max_idle_connections: null
+  reuse_connections_across_runs: false
 ```
 
 | Field | Type | Default | Env fallback |
 | --- | --- | --- | --- |
 | `raise_on_error` | bool | `false` | `GENJA_CORE_RAISE_ON_ERROR` |
+| `connection_idle_timeout` | positive seconds or null | `null` | — |
+| `max_idle_connections` | nonnegative integer or null | `null` | — |
+| `reuse_connections_across_runs` | bool | `false` | — |
 
 `raise_on_error` is currently parsed and exposed through settings, including its
 environment fallback, but task execution does not branch on this value. Task
@@ -332,6 +342,70 @@ entrypoint errors are recorded as failed host results, so inspect host results
 even when a task-running call succeeds. Outer runtime errors such as invalid
 plugins, processor hook errors, runner errors, and config loading errors still
 surface regardless of this field.
+
+### Connection Retention Configuration
+
+Connection retention settings are stored and validated. Runtime idle expiry,
+capacity eviction, and automatic end-of-run cleanup are not enabled by these
+settings yet.
+
+`connection_idle_timeout` accepts positive finite seconds, including fractions,
+or null to request disabled idle expiry. Zero is invalid and differs from null.
+Values that round to zero at nanosecond precision or exceed the runtime clock's
+range are rejected. Booleans and numeric strings are rejected.
+
+`max_idle_connections` accepts a nonnegative integer or null. Null requests no
+count limit; zero requests no idle retention. Fractional values, including `1.0`,
+booleans, numeric strings, and counts exceeding the platform's unsigned pointer
+size are rejected. This limit is independent of runner worker count.
+
+`reuse_connections_across_runs` accepts a boolean and defaults to false. Enabling
+it requires a positive `connection_idle_timeout`. Omitted fields use the defaults
+shown above. Switching runners and filtering hosts preserve these settings.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    use genja::genja_core::settings::CoreConfig;
+    use std::time::Duration;
+
+    let defaults = CoreConfig::default();
+    assert_eq!(defaults.connection_idle_timeout(), None);
+    assert_eq!(defaults.max_idle_connections(), None);
+
+    let core = CoreConfig::builder()
+        .connection_idle_timeout(Duration::from_secs(120))
+        .max_idle_connections(None)
+        .reuse_connections_across_runs(true)
+        .build();
+    ```
+
+    The timeout getter returns `Option<Duration>` and the count getter returns
+    `Option<usize>`. Builder setters accept a value, `Some(value)`, or `None`.
+    Invalid timeout values panic at the setter; requesting cross-run reuse
+    without a positive timeout panics at `build()`.
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    from genja.settings import CoreConfig
+
+    defaults = CoreConfig()
+    assert defaults.connection_idle_timeout is None
+    assert defaults.max_idle_connections is None
+
+    core = CoreConfig(
+        connection_idle_timeout=120.0,
+        max_idle_connections=None,
+        reuse_connections_across_runs=True,
+    )
+    print(core.connection_idle_timeout)  # 120.0 seconds
+    ```
+
+    The read-only properties return `float | None`, `int | None`, and `bool`.
+    Use `None` for disabled expiry or an unlimited count. Invalid timeout/count
+    values and cross-field combinations raise `ValueError`; an invalid boolean
+    argument raises `TypeError`.
 
 ## Inventory
 

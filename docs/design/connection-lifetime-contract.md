@@ -5,7 +5,8 @@ outcomes are implemented and validated, including maintainer-run Python tests.
 Phase 3.3 lifecycle regressions, normalized outcome naming, and documentation
 review are validated, including maintainer-run Python tests. Generation-aware entries, run
 identity, leases, operation guards, and close diagnostics are wired into both
-APIs. Idle settings, automatic run finalization, shutdown APIs, and invocation
+APIs. Phase 4.1 retention settings are implemented and validated in both APIs and file formats;
+runtime idle expiry, automatic run finalization, shutdown APIs, and invocation
 cleanup reports remain implementation targets, not current runtime behavior.
 
 This record extends the execution-policy baseline's implemented
@@ -43,8 +44,11 @@ zero usage leases makes a connection eligible for idle eviction despite ownershi
 
 ## Settings and reuse
 
-Proposed settings belong to `CoreConfig`, with matching Rust builders, Python
-`CoreConfig` constructor/getters, and serialized configuration:
+Settings belong to `CoreConfig`, with matching Rust builders, Python
+`CoreConfig` constructor/getters, and serialized configuration. Phase 4.1
+implements storage, validation, and settings preservation. The retention behavior
+described below is the target for later phases; these fields do not yet trigger
+maintenance or run cleanup:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -347,6 +351,13 @@ Document device-side session timeouts as a separate operational safeguard.
    - 3.3: broader lifecycle regression coverage and documentation review
      (implemented and validated, including maintainer-run Python tests).
 4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
+   - 4.1: Rust/Python settings, strict JSON/YAML validation, defaults, and settings
+     preservation (implemented and validated, including maintainer-run Python tests).
+   - 4.2: idle timestamps and atomic eligibility transitions after final usage release.
+   - 4.3: owned maintenance service, expiry scheduling, and lifecycle-safe retirement.
+   - 4.4: optional capacity with oldest-idle eviction, independent of worker count.
+   - 4.5: integration regressions for concurrent usage, expiry/capacity races,
+     large inventories, and disabled defaults.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
    Python context exit.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
@@ -464,3 +475,17 @@ entries as behavior lands; do not publish proposed settings as working features.
   lifecycle regressions and normalized outcome changes. Workspace Rust tests,
   the no-default-features build, clippy, formatting, Python lint/type/stub checks,
   and the documentation build also pass.
+
+### Phase-4.1 validation evidence
+
+- Rust settings tests cover omitted/null defaults, fractional seconds, independent
+  optional counts (including zero and `usize::MAX`), builder resets, serialized
+  round trips, strict scalar types, nonfinite YAML values, and cross-run validation.
+  File-loader regressions preserve empty YAML defaults and reject multiple documents.
+- Python tests cover constructor validation, read-only getters, both file formats,
+  runner switching, filtered views, and the platform's maximum unsigned count.
+  A type fixture covers settings-module and top-level exports. Maintainer-run
+  `pdm run test` and `pdm run test-rust` passed.
+- Workspace Rust tests, the no-default-features build, formatting, clippy, Python
+  lint/type/stub checks, and the documentation build passed. Settings storage and
+  validation do not enable expiry, capacity eviction, or automatic run cleanup.

@@ -10,6 +10,15 @@ and documentation review are validated, including maintainer-run Python tests. T
 runtime/API contract lives in
 [Connection lifetime contract](connection-lifetime-contract.md).
 
+Phase 4.1 stores validated retention settings in `CoreConfig`: optional positive
+`Duration` idle expiry, optional `usize` idle capacity, and boolean cross-run reuse.
+Defaults are `None`, `None`, and `false`. Cross-run reuse requires positive idle
+expiry. Python uses seconds and optional integers; file loading preserves numeric
+types, including unsigned counts above `i64::MAX`, before strict field validation.
+Numeric strings and booleans cannot silently become retention durations or counts.
+Settings snapshots survive runner changes and filtered views. Manager policy binding,
+idle tracking, eviction, and automatic run finalization are later implementation work.
+
 `leases.rs` provides generation-aware entries, run ownership, revocable task-host
 leases, and guards for admitted operations. `Inventory` lazily initializes one
 shared managed pool, with a separate raw backend cache sharing factory/counters

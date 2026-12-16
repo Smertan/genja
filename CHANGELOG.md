@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- Added validated `core.connection_idle_timeout`, `core.max_idle_connections`, and `core.reuse_connections_across_runs` settings in Rust, Python, JSON, and YAML. Defaults are disabled idle expiry (`null`/`None`), no count limit (`null`/`None`), and cross-run reuse disabled. Cross-run reuse requires a positive idle timeout. These settings provide configuration only; runtime maintenance and automatic run cleanup are not enabled yet. Settings files preserve large unsigned integer limits without converting them to floats. Refs: #178
+
 - Connection cleanup diagnostics include a shared instance snapshot for initial setup, timeouts, and failed fresh-session verification, preserving identity, retirement reason, returned errors, deferred active usage, and pending lifecycle ownership. Close errors remain separate from original execution failures; failed retirement stops fresh-session attempts and keeps the instance unavailable. Refs: #178
 
 - Managed task connections track generation identity, per-task-host leases, admitted command operations, and invocation ownership. Separate runs can reuse a session while timeout retirement waits for other users; queued hosts acquire no lease. Refs: #178

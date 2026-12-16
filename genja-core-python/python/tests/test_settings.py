@@ -1,7 +1,139 @@
+import json
 from pathlib import Path
+import sys
 
 import genja
 import pytest
+
+
+def test_core_retention_defaults_and_explicit_none():
+    for core in [
+        genja.CoreConfig(),
+        genja.CoreConfig(
+            connection_idle_timeout=None,
+            max_idle_connections=None,
+            reuse_connections_across_runs=False,
+        ),
+    ]:
+        assert core.connection_idle_timeout is None
+        assert core.max_idle_connections is None
+        assert core.reuse_connections_across_runs is False
+
+
+@pytest.mark.parametrize("maximum", [None, 0, 10_000, sys.maxsize * 2 + 1])
+def test_core_retention_settings_survive_files_views_and_runner_switch(
+    tmp_path, maximum
+):
+    core = genja.CoreConfig(
+        True,
+        connection_idle_timeout=0.125,
+        max_idle_connections=maximum,
+        reuse_connections_across_runs=True,
+    )
+    runtime = genja.Genja.from_hosts(
+        {}, settings=genja.Settings(core=core)
+    ).with_runner("serial")
+    view = runtime.filter_hosts(lambda host: True).with_runner("threaded")
+    for actual in [core, runtime.settings().core, view.settings().core]:
+        assert actual.raise_on_error is True
+        assert actual.connection_idle_timeout == 0.125
+        assert actual.max_idle_connections == maximum
+        assert actual.reuse_connections_across_runs is True
+    for extension in ["json", "yaml"]:
+        path = tmp_path / f"settings.{extension}"
+        path.write_text(
+            json.dumps({
+                "core": {
+                    "raise_on_error": True,
+                    "connection_idle_timeout": 0.125,
+                    "max_idle_connections": maximum,
+                    "reuse_connections_across_runs": True,
+                }
+            })
+        )
+        loaded = genja.Settings.from_file(str(path)).core
+        assert loaded.connection_idle_timeout == core.connection_idle_timeout
+        assert loaded.max_idle_connections == maximum
+        assert loaded.reuse_connections_across_runs is True
+    with pytest.raises(AttributeError):
+        core.connection_idle_timeout = None
+    with pytest.raises(AttributeError):
+        core.max_idle_connections = None
+    with pytest.raises(AttributeError):
+        core.reuse_connections_across_runs = False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        0,
+        -1,
+        True,
+        False,
+        float("nan"),
+        float("inf"),
+        -float("inf"),
+        1e-300,
+        1e300,
+        "120",
+        [],
+        {},
+    ],
+)
+def test_core_idle_timeout_rejects_invalid_values(value):
+    with pytest.raises(ValueError, match="connection_idle_timeout"):
+        genja.CoreConfig(connection_idle_timeout=value)
+
+
+@pytest.mark.parametrize("value", [-1, True, False, 1.0, 1.5, "64", 1 << 128, [], {}])
+def test_core_idle_capacity_requires_a_nonnegative_integer(value):
+    with pytest.raises(ValueError, match="max_idle_connections"):
+        genja.CoreConfig(max_idle_connections=value)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "true", "false"])
+def test_core_cross_run_reuse_requires_a_boolean(value):
+    with pytest.raises((TypeError, ValueError), match="reuse_connections_across_runs"):
+        genja.CoreConfig(
+            connection_idle_timeout=120, reuse_connections_across_runs=value
+        )
+
+
+def test_core_cross_run_reuse_requires_positive_idle_expiry():
+    with pytest.raises(ValueError, match="requires a positive connection_idle_timeout"):
+        genja.CoreConfig(reuse_connections_across_runs=True)
+    with pytest.raises(ValueError, match="requires a positive connection_idle_timeout"):
+        genja.CoreConfig(
+            connection_idle_timeout=None, reuse_connections_across_runs=True
+        )
+    assert (
+        genja.CoreConfig(connection_idle_timeout=1e-9).connection_idle_timeout == 1e-9
+    )
+    assert genja.CoreConfig(max_idle_connections=0).max_idle_connections == 0
+
+
+@pytest.mark.parametrize("extension", ["json", "yaml"])
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("connection_idle_timeout", 0),
+        ("connection_idle_timeout", True),
+        ("connection_idle_timeout", "120"),
+        ("max_idle_connections", 1.5),
+        ("max_idle_connections", False),
+        ("max_idle_connections", "64"),
+        ("reuse_connections_across_runs", "true"),
+        ("reuse_connections_across_runs", 1),
+        ("reuse_connections_across_runs", True),
+    ],
+)
+def test_core_retention_file_errors_identify_the_invalid_field(
+    tmp_path, extension, field, value
+):
+    path = tmp_path / f"settings.{extension}"
+    path.write_text(json.dumps({"core": {field: value}}))
+    with pytest.raises(ValueError, match=field):
+        genja.Settings.from_file(str(path))
 
 
 def test_runner_rejects_zero_connection_attempts():

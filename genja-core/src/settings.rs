@@ -8,6 +8,9 @@
 //! - Builders allow partial configuration; missing fields are filled with defaults.
 //! - `Settings::from_file` loads JSON or YAML and validates SSH config when present.
 //! - Programmatic settings can be validated explicitly with `Settings::validate`.
+//! - Core connection retention settings validate optional idle seconds, an optional
+//!   idle count limit, and cross-run reuse. Defaults are disabled expiry, no count
+//!   limit, and no cross-run reuse. Runtime maintenance is not wired to them yet.
 //!
 //! # Configuration Precedence
 //!

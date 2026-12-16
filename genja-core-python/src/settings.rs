@@ -9,7 +9,7 @@ use pyo3::types::{PyAny, PyModule};
 
 use crate::task;
 
-/// Validate a positive seconds-based connection or cleanup observation limit.
+/// Validate a positive seconds-based connection, idle, or cleanup observation limit.
 fn extract_connection_duration(
     value: &Bound<'_, PyAny>,
     field: &str,
@@ -208,6 +208,7 @@ impl PyOptionsConfig {
 }
 
 /// Core runtime behavior settings.
+/// Retention settings are validated and stored; runtime maintenance does not apply them yet.
 #[pyclass(name = "CoreConfig", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyCoreConfig {
@@ -222,16 +223,54 @@ impl PyCoreConfig {
     ///
     /// * `raise_on_error` - Whether task execution should raise when errors occur.
     ///   When omitted, the runtime default is used.
+    /// * `connection_idle_timeout` - Positive finite seconds, or `None` to disable expiry.
+    ///   Zero is invalid; fractional seconds are supported.
+    /// * `max_idle_connections` - Nonnegative integer, or `None` for no idle count limit.
+    /// * `reuse_connections_across_runs` - Requested post-run retention; requires a positive idle timeout.
+    ///
+    /// Retention values are configuration only; runtime maintenance does not apply them yet.
     #[new]
-    #[pyo3(signature = (raise_on_error=None))]
-    fn new(raise_on_error: Option<bool>) -> Self {
+    #[pyo3(signature = (raise_on_error=None, *, connection_idle_timeout=None, max_idle_connections=None, reuse_connections_across_runs=false))]
+    fn new(
+        raise_on_error: Option<bool>,
+        connection_idle_timeout: Option<&Bound<'_, PyAny>>,
+        max_idle_connections: Option<&Bound<'_, PyAny>>,
+        reuse_connections_across_runs: bool,
+    ) -> PyResult<Self> {
+        let idle_timeout = connection_idle_timeout
+            .map(|value| extract_connection_duration(value, "connection_idle_timeout"))
+            .transpose()?;
+        let maximum = max_idle_connections
+            .map(|value| {
+                let error = || {
+                    PyValueError::new_err(
+                        "max_idle_connections must be a nonnegative integer representable as usize",
+                    )
+                };
+                if value.is_instance_of::<pyo3::types::PyBool>()
+                    || !value.is_instance_of::<pyo3::types::PyInt>()
+                {
+                    return Err(error());
+                }
+                value.extract::<usize>().map_err(|_| error())
+            })
+            .transpose()?;
+        if reuse_connections_across_runs && idle_timeout.is_none() {
+            return Err(PyValueError::new_err(
+                "reuse_connections_across_runs requires a positive connection_idle_timeout",
+            ));
+        }
         let mut builder = CoreConfig::builder();
         if let Some(raise_on_error) = raise_on_error {
             builder = builder.raise_on_error(raise_on_error);
         }
-        Self {
+        builder = builder
+            .connection_idle_timeout(idle_timeout)
+            .max_idle_connections(maximum)
+            .reuse_connections_across_runs(reuse_connections_across_runs);
+        Ok(Self {
             inner: builder.build(),
-        }
+        })
     }
 
     /// Whether task execution should raise when errors occur.
@@ -240,8 +279,34 @@ impl PyCoreConfig {
         self.inner.raise_on_error()
     }
 
+    /// Configured idle timeout in seconds; `None` disables expiry. Configuration only.
+    #[getter]
+    pub(crate) fn connection_idle_timeout(&self) -> Option<f64> {
+        self.inner
+            .connection_idle_timeout()
+            .map(|duration| duration.as_secs_f64())
+    }
+
+    /// Configured idle count limit; `None` is unlimited and zero retains none. Configuration only.
+    #[getter]
+    pub(crate) fn max_idle_connections(&self) -> Option<usize> {
+        self.inner.max_idle_connections()
+    }
+
+    /// Requested post-run retention; requires a positive idle timeout. Configuration only.
+    #[getter]
+    pub(crate) fn reuse_connections_across_runs(&self) -> bool {
+        self.inner.reuse_connections_across_runs()
+    }
+
     fn __repr__(&self) -> String {
-        format!("CoreConfig(raise_on_error={})", self.raise_on_error())
+        format!(
+            "CoreConfig(raise_on_error={}, connection_idle_timeout={:?}, max_idle_connections={:?}, reuse_connections_across_runs={})",
+            self.raise_on_error(),
+            self.connection_idle_timeout(),
+            self.max_idle_connections(),
+            self.reuse_connections_across_runs()
+        )
     }
 }
 
@@ -801,6 +866,9 @@ mod tests {
         let settings = PySettings::new(None, None, None, None, None);
 
         assert!(!settings.core().raise_on_error());
+        assert_eq!(settings.core().connection_idle_timeout(), None);
+        assert_eq!(settings.core().max_idle_connections(), None);
+        assert!(!settings.core().reuse_connections_across_runs());
         assert_eq!(settings.inventory().plugin(), "FileInventoryPlugin");
         assert_eq!(settings.runner().plugin(), "threaded");
         assert_eq!(settings.logging().level(), "info");

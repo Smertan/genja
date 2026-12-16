@@ -15,8 +15,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   selection, precedence, and safety rules.
 - [Connection lifetime contract](connection-lifetime-contract.md): implemented
   managed leases, fallible close APIs, and shared close outcome diagnostics, plus
-  proposed idle retention, run cleanup, and shutdown behavior for #178. Phases
-  two through 3.3 passed validation, including maintainer-run Python tests.
+  validated retention settings and proposed idle maintenance, run cleanup, and
+  shutdown behavior for #178. Phases two through 3.3 passed validation, including
+  maintainer-run Python tests; phase 4.1 settings also passed validation in both APIs.
 
 Crate-specific records remain beside their code:
 

@@ -12,6 +12,9 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``RunnerConfig``
 - ``RunnerTaskRetryConfig``
 - ``LoggingConfig``
+
+``CoreConfig`` stores validated connection retention settings. Idle expiry,
+capacity eviction, and automatic end-of-run cleanup are not enabled by them yet.
 """
 
 from __future__ import annotations
@@ -56,20 +59,48 @@ class OptionsConfig:
         ...
 
 class CoreConfig:
-    """Core runtime behavior settings."""
+    """Core settings; connection retention values are validated configuration only."""
 
-    def __init__(self, raise_on_error: bool | None = None) -> None:
+    def __init__(
+        self,
+        raise_on_error: bool | None = None,
+        *,
+        connection_idle_timeout: float | None = None,
+        max_idle_connections: int | None = None,
+        reuse_connections_across_runs: bool = False,
+    ) -> None:
         """Create core runtime settings.
 
         Args:
             raise_on_error: Whether task execution should raise when errors occur.
                 When omitted, the runtime default is used.
+            connection_idle_timeout: Positive finite seconds or None for disabled expiry.
+                Zero is invalid. Runtime maintenance does not apply this value yet.
+            max_idle_connections: Nonnegative integer or None for no count limit.
+                Zero requests no idle retention. Runtime eviction does not apply it yet.
+            reuse_connections_across_runs: Requested post-run retention, requiring
+                a positive idle timeout. Run-finalization retention is not applied yet.
         """
         ...
 
     @property
     def raise_on_error(self) -> bool:
         """Whether task execution should raise when errors occur."""
+        ...
+
+    @property
+    def connection_idle_timeout(self) -> float | None:
+        """Configured idle seconds or None; zero is invalid. Configuration only."""
+        ...
+
+    @property
+    def max_idle_connections(self) -> int | None:
+        """Configured idle count limit; None is unlimited. Configuration only."""
+        ...
+
+    @property
+    def reuse_connections_across_runs(self) -> bool:
+        """Requested post-run retention; requires positive idle seconds. Configuration only."""
         ...
 
 class InventoryConfig:

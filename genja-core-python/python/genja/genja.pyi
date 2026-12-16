@@ -75,14 +75,38 @@ class OptionsConfig:
         ...
 
 class CoreConfig:
-    """Core runtime behavior settings."""
+    """Core settings; connection retention values are validated configuration only."""
 
-    def __init__(self, raise_on_error: bool | None = None) -> None:
-        """Create core runtime settings."""
+    def __init__(
+        self,
+        raise_on_error: bool | None = None,
+        *,
+        connection_idle_timeout: float | None = None,
+        max_idle_connections: int | None = None,
+        reuse_connections_across_runs: bool = False,
+    ) -> None:
+        """Store validated core settings; retention maintenance is not applied yet.
+
+        Idle seconds must be positive and finite, or None for disabled expiry.
+        Capacity is a nonnegative integer or None for unlimited retention.
+        Cross-run retention requires a positive idle timeout.
+        """
         ...
     @property
     def raise_on_error(self) -> bool:
         """Whether task execution should raise when errors occur."""
+        ...
+    @property
+    def connection_idle_timeout(self) -> float | None:
+        """Configured idle seconds or None; zero is invalid. Configuration only."""
+        ...
+    @property
+    def max_idle_connections(self) -> int | None:
+        """Configured idle count limit; None is unlimited. Configuration only."""
+        ...
+    @property
+    def reuse_connections_across_runs(self) -> bool:
+        """Requested post-run retention; requires positive idle seconds. Configuration only."""
         ...
 
 class InventoryConfig:
