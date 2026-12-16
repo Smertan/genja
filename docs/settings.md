@@ -250,7 +250,7 @@ core:
   # Parsed and exposed, but task failures are currently recorded in results
   # regardless of this value.
   raise_on_error: false
-  # Validated configuration only; runtime retention maintenance is not enabled yet.
+  # Managed idle expiry after final usage release; disabled by default.
   connection_idle_timeout: null
   max_idle_connections: null
   reuse_connections_across_runs: false
@@ -345,9 +345,22 @@ surface regardless of this field.
 
 ### Connection Retention Configuration
 
-Connection retention settings are stored and validated. Runtime idle expiry,
-capacity eviction, and automatic end-of-run cleanup are not enabled by these
-settings yet.
+`core.connection_idle_timeout` sets how long a managed connection can remain idle
+before expiry. The interval starts when the final task lease and admitted
+operation end, including work that outlives its task and operations waiting for
+connection access. Tasks can share a connection,
+but only one operation can access it at a time; others wait their turn. Both waiting
+and running operations keep the connection active and prevent idle expiry.
+Long tasks retain their connection even while they send no commands. Acquisition
+clears the idle timestamp. Expiry runs during unrelated host work and uses the
+shared retirement path; failed or unconfirmed
+closure prevents reuse. Null disables expiry and starts no maintenance service.
+
+Capacity eviction and automatic end-of-run cleanup are not enabled by these
+settings yet. The capacity and cross-run values are stored and validated.
+
+See [Managed Connection Lifecycle](connection.md#managed-connection-lifecycle)
+for the sequence from acquisition and lease protection through idle expiry and closure.
 
 `connection_idle_timeout` accepts positive finite seconds, including fractions,
 or null to request disabled idle expiry. Zero is invalid and differs from null.
@@ -363,7 +376,18 @@ size are rejected. This limit is independent of runner worker count.
 it requires a positive `connection_idle_timeout`. Omitted fields use the defaults
 shown above. Switching runners and filtering hosts preserve these settings.
 
+Configured constructors bind one retention policy to the shared manager; other
+construction paths bind it before execution. Different settings on a shared
+inventory, or changing retention settings after binding, fail rather than
+altering another runtime's policy. Omitted settings also participate in this check.
+This policy covers the three retention fields independently of runner selection.
+
 === ":fontawesome-brands-rust: Rust"
+
+    Managed connection access uses a Tokio mutex. Calling `handle.lock().await`
+    waits for exclusive access and returns a guard. Dropping the guard releases
+    access for the next operation. A task lease protects execution lifetime
+    separately from that exclusive access.
 
     ```rust
     use genja::genja_core::settings::CoreConfig;
@@ -385,7 +409,21 @@ shown above. Switching runners and filtering hosts preserve these settings.
     Invalid timeout values panic at the setter; requesting cross-run reuse
     without a positive timeout panics at `build()`.
 
+    With idle expiry enabled, reuse requires the same Tokio runtime that opened
+    the connection. Keep one persistent runtime for repeated async invocations.
+    Synchronous invocations create temporary runtimes; a later invocation cannot
+    reuse their still-cached idle-managed sessions and returns an error until they
+    have been successfully retired. The maintenance service survives the temporary
+    runtime, but completion of runtime-dependent backend work is not guaranteed
+    after that runtime shuts down.
+
 === ":fontawesome-brands-python: Python"
+
+    Genja manages exclusive access automatically when a task calls
+    `execute_command()` or awaits `execute_command_async()`. Operations take
+    turns, similar to using an `asyncio.Lock`; task and plugin authors do not
+    acquire Genja's connection lock themselves. Waiting for access keeps the
+    connection active, so the idle interval starts only after all usage ends.
 
     ```python
     from genja.settings import CoreConfig
@@ -406,6 +444,12 @@ shown above. Switching runners and filtering hosts preserve these settings.
     Use `None` for disabled expiry or an unlimited count. Invalid timeout/count
     values and cross-field combinations raise `ValueError`; an invalid boolean
     argument raises `TypeError`.
+
+    Keep any event loop required by the connection plugin running until cleanup
+    completes. Idle maintenance does not keep a Python event loop alive or transfer
+    loop-bound objects to another loop. An async close that cannot complete reports
+    failed or unconfirmed cleanup. Runtime-affine cross-run retention is not enabled
+    by the stored cross-run setting.
 
 ## Inventory
 

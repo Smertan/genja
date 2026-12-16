@@ -208,7 +208,8 @@ impl PyOptionsConfig {
 }
 
 /// Core runtime behavior settings.
-/// Retention settings are validated and stored; runtime maintenance does not apply them yet.
+/// Positive idle expiry is applied by managed runtime connections; capacity and cross-run
+/// settings are stored but their retention behavior is not enabled yet.
 #[pyclass(name = "CoreConfig", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyCoreConfig {
@@ -228,7 +229,8 @@ impl PyCoreConfig {
     /// * `max_idle_connections` - Nonnegative integer, or `None` for no idle count limit.
     /// * `reuse_connections_across_runs` - Requested post-run retention; requires a positive idle timeout.
     ///
-    /// Retention values are configuration only; runtime maintenance does not apply them yet.
+    /// Positive idle expiry runs after final usage release. Capacity eviction and
+    /// run-finalization retention are not enabled by their settings yet.
     #[new]
     #[pyo3(signature = (raise_on_error=None, *, connection_idle_timeout=None, max_idle_connections=None, reuse_connections_across_runs=false))]
     fn new(
@@ -279,7 +281,7 @@ impl PyCoreConfig {
         self.inner.raise_on_error()
     }
 
-    /// Configured idle timeout in seconds; `None` disables expiry. Configuration only.
+    /// Managed idle expiry seconds after final usage release; `None` disables expiry.
     #[getter]
     pub(crate) fn connection_idle_timeout(&self) -> Option<f64> {
         self.inner

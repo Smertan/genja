@@ -11,9 +11,9 @@ Changed packages:
 
 ### Added
 
-- Managed connection lifecycle tracking records idle intervals after the final task lease and admitted operation end, including canceled mutex waiters and work that outlives its task. Reacquisition and retirement clear idle eligibility. This tracking does not enable automatic expiry, capacity eviction, or end-of-run cleanup. Refs: #178
+- Managed connection lifecycle tracking records idle intervals after the final task lease and admitted operation end, including canceled mutex waiters and work that outlives its task. Reacquisition and retirement clear idle eligibility. Configured idle expiry uses an owned maintenance service that runs during unrelated work and survives temporary invocation runtimes; generation and epoch checks protect reused sessions. Failed closure prevents replacement and preserves cleanup diagnostics. Refs: #178
 
-- Added validated `core.connection_idle_timeout`, `core.max_idle_connections`, and `core.reuse_connections_across_runs` settings in Rust, Python, JSON, and YAML. Defaults are disabled idle expiry (`null`/`None`), no count limit (`null`/`None`), and cross-run reuse disabled. Cross-run reuse requires a positive idle timeout. These settings provide configuration only; runtime maintenance and automatic run cleanup are not enabled yet. Settings files preserve large unsigned integer limits without converting them to floats. Refs: #178
+- Added validated `core.connection_idle_timeout`, `core.max_idle_connections`, and `core.reuse_connections_across_runs` settings in Rust, Python, JSON, and YAML. Defaults are disabled idle expiry (`null`/`None`), no count limit (`null`/`None`), and cross-run reuse disabled. Positive idle timeouts enable maintenance; disabled expiry starts no service. Cross-run reuse requires a positive idle timeout; capacity eviction and run-finalization retention are not enabled yet. Shared managers reject conflicting retention settings. Idle-managed sessions require the opening Tokio runtime for reuse; use a persistent runtime for repeated invocations, and keep backend-required Python loops alive through cleanup. Settings files preserve large unsigned integer limits without converting them to floats. Refs: #178
 
 - Connection cleanup diagnostics include a shared instance snapshot for initial setup, timeouts, and failed fresh-session verification, preserving identity, retirement reason, returned errors, deferred active usage, and pending lifecycle ownership. Close errors remain separate from original execution failures; failed retirement stops fresh-session attempts and keeps the instance unavailable. Refs: #178
 
@@ -43,6 +43,8 @@ Changed packages:
 - Added bounded cleanup observation after async task deadlines, defaulting to five seconds and configurable through `runner.cleanup_timeout`. Timeout details distinguish future polling stopped, connection close requested and returned, local completion, cleanup elapsed time, and unknown external state; hosts with unconfirmed cleanup skip later work across invocations sharing a runtime, and timed-out subtasks skip later siblings on that host. Python async invocations without managed connection setup request coroutine cancellation and observe its completion; unsupported bridge paths reject deadlines before execution. Synchronous Rust invocations do not wait indefinitely for temporary Tokio runtime shutdown after a timeout. Refs: #174
 
 ### Changed
+
+- **Breaking:** `ConnectionCloseReason` includes `IdleExpiry` (serialized as `idle_expiry`). Update exhaustive Rust matches and strict serialized reason schemas to accept it. Refs: #178
 
 - **Breaking:** Default Rust and Python `TaskResults` JSON uses snake_case outcome keys: `passed`, `passed_with_warnings`, `failed`, and `skipped`, including subtasks. Update normalized result access from `outcome.Failed` to `outcome.failed` and the corresponding keys for other outcomes. Raw exporters (`to_raw_json_string`/`raw=True`) retain Rust variant names; Python result readers accept both normalized and raw forms. Refs: #178
 

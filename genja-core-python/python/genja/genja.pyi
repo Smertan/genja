@@ -75,7 +75,7 @@ class OptionsConfig:
         ...
 
 class CoreConfig:
-    """Core settings; connection retention values are validated configuration only."""
+    """Core settings, including optional managed connection idle expiry."""
 
     def __init__(
         self,
@@ -85,11 +85,12 @@ class CoreConfig:
         max_idle_connections: int | None = None,
         reuse_connections_across_runs: bool = False,
     ) -> None:
-        """Store validated core settings; retention maintenance is not applied yet.
+        """Configure core settings, including optional managed idle expiry.
 
         Idle seconds must be positive and finite, or None for disabled expiry.
         Capacity is a nonnegative integer or None for unlimited retention.
         Cross-run retention requires a positive idle timeout.
+        Capacity eviction and run-finalization retention are not enabled yet.
         """
         ...
     @property
@@ -98,7 +99,7 @@ class CoreConfig:
         ...
     @property
     def connection_idle_timeout(self) -> float | None:
-        """Configured idle seconds or None; zero is invalid. Configuration only."""
+        """Managed idle expiry seconds or None for disabled expiry; zero is invalid."""
         ...
     @property
     def max_idle_connections(self) -> int | None:

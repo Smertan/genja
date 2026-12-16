@@ -8,7 +8,9 @@ identity, leases, operation guards, and close diagnostics are wired into both
 APIs. Phase 4.1 retention settings are implemented and validated in both APIs and file formats;
 phase 4.2 idle timestamps and epochs are implemented and validated after final
 lease/operation release, including maintainer-run Python tests;
-runtime idle expiry, automatic run finalization, shutdown APIs, and invocation
+phase 4.3 owned idle maintenance and immutable manager policy binding are
+implemented and validated, including maintainer-run Python tests.
+Automatic run finalization, shutdown APIs, and invocation
 cleanup reports remain implementation targets, not current runtime behavior.
 
 This record extends the execution-policy baseline's implemented
@@ -48,9 +50,9 @@ zero usage leases makes a connection eligible for idle eviction despite ownershi
 
 Settings belong to `CoreConfig`, with matching Rust builders, Python
 `CoreConfig` constructor/getters, and serialized configuration. Phase 4.1
-implements storage, validation, and settings preservation. The retention behavior
-described below is the target for later phases; these fields do not yet trigger
-maintenance or run cleanup:
+implements storage, validation, and settings preservation. Phase 4.3 applies idle
+expiry through manager-owned maintenance. Capacity eviction and run finalization
+described below remain targets for later phases:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -83,10 +85,14 @@ no count limit, zero disables idle retention, and a positive value enables capac
 eviction. Rust uses `Option<usize>` and Python uses `int | None` for capacity.
 The reuse setting is boolean. Cross-run reuse remains opt-in and requires a
 positive idle timeout to bound retention beyond a run; reject enabling it with a
-disabled timeout. Settings are
-fixed when the manager is constructed; filtered views share them, and switching
-runners preserves them. Conflicting settings for an injected shared manager must
-be rejected rather than silently changing another runtime's policy.
+disabled timeout. Configured runtime constructors bind the shared manager's policy;
+legacy infallible construction paths bind before execution. Direct pool acquisition
+binds defaults unless explicitly configured first. Once bound, settings are immutable;
+filtered views share them and switching runners preserves them. Conflicting settings
+for an injected shared manager are rejected rather than silently changing another
+runtime's policy. Idle-managed session reuse requires the opening Tokio runtime;
+maintenance survives its teardown but runtime-dependent backend completion does not
+become guaranteed. Python applications must keep backend-required loops alive.
 
 The idle timeout is distinct from `runner.connection_timeout` (opening an
 instance), `task_timeout` (task-host execution), and `runner.cleanup_timeout`
@@ -360,6 +366,9 @@ Document device-side session timeouts as a separate operational safeguard.
    - 4.2: idle timestamps and atomic eligibility transitions after final usage release
      (implemented and validated, including maintainer-run Python tests).
    - 4.3: owned maintenance service, expiry scheduling, and lifecycle-safe retirement.
+     Implemented and validated, including maintainer-run Python tests.
+     Idle-managed reuse requires the opening
+     Tokio runtime; runtime-dependent completion after its teardown is not guaranteed.
    - 4.4: optional capacity with oldest-idle eviction, independent of worker count.
    - 4.5: integration regressions for concurrent usage, expiry/capacity races,
      large inventories, and disabled defaults.
@@ -509,3 +518,24 @@ entries as behavior lands; do not publish proposed settings as working features.
 - Workspace Rust tests, the no-default-features build, formatting, clippy, and the
   documentation build passed. Maintainer-run `pdm run test` and `pdm run test-rust`
   passed against the phase-4.2 implementation. No Python API or stub changes are needed.
+
+### Phase-4.3 validation evidence
+
+- Maintenance tests cover disabled defaults without a service, immutable shared
+  policy binding, exact idle deadlines, stale epochs and generations, active leases
+  and admitted operations, busy per-key gates, and acquisition racing retirement.
+- Real service tests verify expiry during unrelated active work, reopening with a
+  new generation, progress after a temporary invocation runtime is destroyed, weak
+  pool ownership, stop wakeups, and notifications arriving before the worker waits.
+- Failed idle closure remains fenced and later acquisition preserves its original
+  error and `idle_expiry` close reason. Cross-runtime reuse fails explicitly.
+- The high-level Rust runtime test confirms settings wiring, background closure,
+  preservation of the original policy through runner changes, rejection of later
+  settings changes, and conflicts when injecting a shared inventory.
+- Python regressions cover synchronous and awaited background close success/failure
+  after a synchronous invocation, unchanged returned host outcomes, and later setup
+  failures retaining the idle close diagnostic. Maintainer-run `pdm run test` and
+  `pdm run test-rust` passed.
+- Workspace Rust tests, the no-default-features build, formatting, clippy, Python
+  lint/type/stub checks, and the documentation build passed. Capacity eviction,
+  automatic run finalization, and graceful shutdown remain later work.

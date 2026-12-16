@@ -13,8 +13,8 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``RunnerTaskRetryConfig``
 - ``LoggingConfig``
 
-``CoreConfig`` stores validated connection retention settings. Idle expiry,
-capacity eviction, and automatic end-of-run cleanup are not enabled by them yet.
+``CoreConfig`` configures managed idle expiry after final usage release.
+Capacity eviction and automatic end-of-run cleanup are not enabled by its settings yet.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ class OptionsConfig:
         ...
 
 class CoreConfig:
-    """Core settings; connection retention values are validated configuration only."""
+    """Core settings, including optional managed connection idle expiry."""
 
     def __init__(
         self,
@@ -75,7 +75,7 @@ class CoreConfig:
             raise_on_error: Whether task execution should raise when errors occur.
                 When omitted, the runtime default is used.
             connection_idle_timeout: Positive finite seconds or None for disabled expiry.
-                Zero is invalid. Runtime maintenance does not apply this value yet.
+                Zero is invalid. Expiry starts after final lease and operation release.
             max_idle_connections: Nonnegative integer or None for no count limit.
                 Zero requests no idle retention. Runtime eviction does not apply it yet.
             reuse_connections_across_runs: Requested post-run retention, requiring
@@ -90,7 +90,7 @@ class CoreConfig:
 
     @property
     def connection_idle_timeout(self) -> float | None:
-        """Configured idle seconds or None; zero is invalid. Configuration only."""
+        """Managed idle expiry seconds or None for disabled expiry; zero is invalid."""
         ...
 
     @property

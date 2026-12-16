@@ -489,6 +489,51 @@ The resolved connection payload contains:
             return AsyncSshConnection(key)
     ```
 
+## Managed Connection Lifecycle
+
+The managed pool caches live connections by host and connection plugin. A lease
+gives one task execution on one host permission to use a connection and keeps it
+active. The idle timeout measures unused time; it does not interrupt an active task.
+
+1. **Acquire a connection.** Genja coordinates opening and replacement for each
+   host/plugin pair. It reuses a healthy connection when the resolved parameters
+   match. Otherwise, it retires the old instance and opens a new one after local
+   closure is confirmed. Each replacement has a distinct generation identity.
+2. **Protect active work.** The task holds its lease through checks, attempts,
+   retry waits, and verification. Each operation also tracks its own usage,
+   including time waiting for exclusive connection access. Work already admitted
+   stays protected until it finishes, even if the task's access has expired.
+3. **Record idle time.** When the final lease and admitted operation end, Genja
+   records when the connection became idle. An invocation's ownership of a cached
+   connection does not by itself keep that connection active. Reacquisition clears
+   the idle timestamp; the next idle period receives a new idle epoch, identifying
+   that separate period on the same generation.
+4. **Expire and close.** When `core.connection_idle_timeout` elapses, maintenance
+   rechecks the generation, idle period, and usage before marking the connection
+   unavailable and requesting backend closure. Successful closure removes the
+   instance, allowing a later acquisition to open a fresh generation. Failed or
+   unconfirmed closure keeps it unavailable and prevents replacement.
+
+Maintenance runs independently of task execution, so one host's idle connection
+can expire while unrelated hosts are working. Connections with active leases or
+operations are protected from idle expiry, including long tasks that send no commands.
+
+### Current Limitations
+
+- Idle expiry is disabled by default: `core.connection_idle_timeout: null`.
+- Close observations distinguish pending, closed, failed, and unconfirmed cleanup.
+  Successful local closure does not prove that remote work stopped. Background
+  closure does not modify task results already returned; a later acquisition
+  reports failed or unconfirmed idle cleanup.
+- `core.max_idle_connections` and `core.reuse_connections_across_runs` are accepted
+  and bound as policy settings. Capacity eviction, automatic end-of-run cleanup,
+  and run-finalization retention are not enabled by these settings.
+
+See [Connection Retention Configuration](settings.md#connection-retention-configuration)
+for settings, shared-policy checks, and Rust/Python runtime-lifetime restrictions.
+See [Closing Errors](#closing-errors) for close observations and
+[Result Formats](tasks.md#result-formats) for diagnostics captured in task results.
+
 ## Runtime Context
 
 When a task declares a connection plugin, the runtime passes a
@@ -496,9 +541,12 @@ When a task declares a connection plugin, the runtime passes a
 current task execution on the current host.
 
 A task-host execution holds a usage lease through its checks, retries, and
-verification. Queued hosts hold no lease. Connection operations take an
-exclusive mutex separately from that lease, so concurrent invocations can
-share a session without executing managed command operations simultaneously.
+verification. The lease gives that execution permission to use the connection
+and keeps it active. Queued hosts hold no lease.
+
+Tasks can share a connection, but only one operation can access it at a time.
+Other operations wait their turn. Both waiting and running operations keep the
+connection active, preventing idle expiry until all usage ends.
 Handles retained after execution lose authorization; operations already
 admitted remain tracked until they finish.
 
@@ -510,6 +558,11 @@ does not close it.
     `TaskRuntimeContext::connection()` returns a managed handle. Handles return
     a fallible guard from `lock().await`; use
     `context.execute_command(...).await` for individual commands.
+
+    Managed connection access uses a Tokio mutex. Calling `handle.lock().await`
+    waits for exclusive access and returns a guard. Dropping the guard releases
+    access for the next operation. The usage lease protects the execution's
+    lifetime separately from this exclusive access.
 
     `Inventory::managed_connections()` provides the execution pool. Legacy
     `Inventory::connections()` helpers operate on a separate unmanaged cache
@@ -543,6 +596,11 @@ does not close it.
     `genja.task.TaskConnection` or `None`. It exposes `key`, `is_alive()`, blocking
     `execute_command(...)`, and awaitable `execute_command_async(...)`. Tasks do
     not receive the underlying plugin object or plugin-specific attributes.
+
+    Genja manages exclusive access automatically when a task calls
+    `execute_command()` or awaits `execute_command_async()`. Operations take
+    turns, similar to using an `asyncio.Lock`; task and plugin authors do not
+    acquire Genja's connection lock themselves.
 
     ```python
     from genja.task import Host, TaskInfo, TaskRuntimeContext, TaskSuccessResult

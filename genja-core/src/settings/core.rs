@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 ///
 /// `raise_on_error` defaults from `GENJA_CORE_RAISE_ON_ERROR` and accepts the
 /// same loose boolean forms used elsewhere in the settings module.
-/// Connection retention fields store validated policy values. Runtime idle expiry,
-/// capacity eviction, and run-finalization retention are not applied by these fields yet.
+/// A positive idle timeout enables managed expiry after final usage release.
+/// Capacity and cross-run fields store validated policy values; capacity eviction
+/// and run-finalization retention are not applied by these fields yet.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(try_from = "CoreConfigInput")]
 pub struct CoreConfig {
@@ -122,7 +123,7 @@ impl CoreConfig {
     }
 
     /// Configured idle expiry interval; `None` disables expiry and zero is invalid.
-    /// This is stored configuration; runtime maintenance does not apply it yet.
+    /// Positive values enable managed idle expiry; disabled expiry starts no service.
     pub fn connection_idle_timeout(&self) -> Option<Duration> {
         self.connection_idle_timeout
     }

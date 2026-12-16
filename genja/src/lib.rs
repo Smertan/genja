@@ -595,6 +595,7 @@ impl Genja {
         genja.set_settings(settings);
         genja.load_plugins()?;
         genja.load_inventory_from_settings()?;
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 
@@ -603,6 +604,7 @@ impl Genja {
         genja.set_settings(settings);
         genja.load_plugins()?;
         genja.load_inventory_from_settings_async_strict().await?;
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 
@@ -619,6 +621,7 @@ impl Genja {
         genja.set_settings(settings);
         genja.load_plugins()?;
         genja.load_inventory_from_settings_async_strict().await?;
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 
@@ -765,8 +768,23 @@ impl Genja {
     }
 
     /// Replaces the current settings with the provided configuration.
+    ///
+    /// Retention policy is immutable once bound to the shared manager. A later
+    /// invocation rejects conflicting retention settings instead of altering it.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = Arc::new(settings);
+    }
+
+    /// Bind the inventory's shared manager before execution or configured construction.
+    /// Later settings replacements cannot silently alter another view's policy.
+    fn configure_connection_retention(&self) -> Result<(), GenjaError> {
+        if let Some(inventory) = &self.inventory {
+            inventory
+                .managed_connections()
+                .configure_retention(self.settings.core())
+                .map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))?;
+        }
+        Ok(())
     }
 
     /// Returns a new `Genja` with the selected runner plugin activated.
@@ -1379,6 +1397,7 @@ impl Genja {
         task_definition: TaskDefinition,
         run_options: TaskRunOptions,
     ) -> Result<TaskResults, GenjaError> {
+        self.configure_connection_retention()?;
         let max_depth = run_options.max_depth();
         let hosts = self.selected_hosts()?;
         let host_count = hosts.len();
@@ -1569,6 +1588,7 @@ impl Genja {
         mut tasks: Tasks,
         list_options: impl Into<TaskListRunOptions>,
     ) -> Result<Vec<TaskResults>, GenjaError> {
+        self.configure_connection_retention()?;
         let list_options = list_options.into();
         let run_options = list_options.task_options();
         let max_depth = run_options.max_depth();
@@ -4829,6 +4849,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn configured_runtime_expires_idle_connections_and_rejects_policy_changes() {
+        let mut plugins = PluginManager::new();
+        plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+        let settings = Settings::builder()
+            .core(
+                genja_core::settings::CoreConfig::builder()
+                    .connection_idle_timeout(Duration::from_millis(30))
+                    .build(),
+            )
+            .build();
+        let runtime = Genja::builder(test_inventory())
+            .with_settings(settings)
+            .with_plugin_manager(plugins)
+            .build()
+            .unwrap();
+        let results = runtime
+            .run_task_async(
+                ConnectionAwareTask {
+                    saw_connection: Arc::new(AtomicBool::new(false)),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.passed_hosts().len(), 2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let counters = runtime
+                    .inventory()
+                    .unwrap()
+                    .connections()
+                    .connection_counters_for("test")
+                    .unwrap();
+                if counters.close_calls == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("configured runtime should expire both idle sessions");
+        let mut changed = runtime.with_runner("serial").unwrap();
+        changed.set_settings(Settings::default());
+        let error = changed.run_task_async(FailedTask, 0).await.unwrap_err();
+        assert!(error.to_string().contains("retention settings conflict"));
+        assert_eq!(
+            runtime.settings().core().connection_idle_timeout(),
+            Some(Duration::from_millis(30))
+        );
+        assert!(
+            Genja::builder(runtime.inventory().unwrap().clone())
+                .build()
+                .is_err()
+        );
+    }
+
     #[test]
     fn managed_leases_span_roots_and_subtasks_without_authorizing_retained_handles() {
         use genja_core::inventory::ConnectionHandle;
@@ -6216,6 +6293,7 @@ impl GenjaBuilder {
         }
 
         genja.load_inventory(self.inventory);
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 }

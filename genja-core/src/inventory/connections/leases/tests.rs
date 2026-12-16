@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 #[derive(Debug)]
-struct OpeningBarrier {
+pub(super) struct OpeningBarrier {
     entered: Notify,
     release: Semaphore,
 }
@@ -51,7 +51,7 @@ impl Connection for Session {
     }
 }
 
-fn setup(
+pub(super) fn setup(
     opening: Option<Arc<OpeningBarrier>>,
     fail_close: bool,
 ) -> (ManagedConnectionPool, Arc<AtomicUsize>) {
@@ -68,7 +68,11 @@ fn setup(
     (manager.managed_pool(), closes)
 }
 
-async fn acquire(pool: &ManagedConnectionPool, host: &str, run: &ConnectionRun) -> ConnectionLease {
+pub(super) async fn acquire(
+    pool: &ManagedConnectionPool,
+    host: &str,
+    run: &ConnectionRun,
+) -> ConnectionLease {
     pool.acquire(
         &ConnectionKey::new(host, "ssh"),
         &ResolvedConnectionParams {
@@ -87,7 +91,7 @@ async fn acquire(pool: &ManagedConnectionPool, host: &str, run: &ConnectionRun) 
     .unwrap()
 }
 
-fn idle(handle: &ConnectionHandle) -> (Option<Instant>, u64) {
+pub(super) fn idle(handle: &ConnectionHandle) -> (Option<Instant>, u64) {
     let usage = handle.entry.usage.lock().unwrap();
     (usage.idle_since, usage.idle_epoch)
 }

@@ -16,8 +16,8 @@ Defaults are `None`, `None`, and `false`. Cross-run reuse requires positive idle
 expiry. Python uses seconds and optional integers; file loading preserves numeric
 types, including unsigned counts above `i64::MAX`, before strict field validation.
 Numeric strings and booleans cannot silently become retention durations or counts.
-Settings snapshots survive runner changes and filtered views. Manager policy binding,
-eviction, and automatic run finalization are later implementation work.
+Settings snapshots survive runner changes and filtered views. Capacity eviction
+and automatic run finalization are later implementation work.
 
 Phase 4.2 records each generation's `idle_since` and `idle_epoch` under the usage
 mutex. The final lease or operation release starts an idle interval only when
@@ -192,7 +192,7 @@ flowchart TD
     Check -->|Yes| Recorded{"Idle timestamp already recorded?"}
     Recorded -->|Yes| Preserve["Preserve timestamp and epoch"]
     Recorded -->|No| Idle["Set idle_since to monotonic time; increment idle_epoch"]
-    Idle --> Cached["Remain cached; no timer or close is started"]
+    Idle --> Cached["Remain cached; wake configured maintenance"]
     Cached -->|ConnectionLease::try_new accepts a lease| Acquire["Clear idle_since under usage mutex"]
     Acquire --> Active["Execution holds a lease; not idle"]
     Active -->|Final usage released| Release
@@ -206,7 +206,58 @@ new epoch, allowing later maintenance to distinguish it from an older interval
 on the same generation. Recording idle metadata alone does not enable expiry,
 capacity eviction, or end-of-run cleanup.
 
-Idle timers, normal end-of-run cleanup, shutdown APIs, and cleanup summary logs
+### Owned Idle Maintenance
+
+Phase 4.3 binds one immutable policy to each shared pool. Configured constructors
+bind it immediately; other paths validate it before execution. Direct pool users
+configure before acquisition, which otherwise binds defaults. Matching settings
+are idempotent; conflicts across shared inventories/views fail without mutation.
+The identity includes idle timeout, capacity, and cross-run reuse, although only
+idle expiry is applied at this stage.
+
+A positive timeout starts one manager-owned thread and a dedicated Tokio runtime;
+disabled expiry starts neither. Usage changes signal a generation-counted condition
+variable. The worker snapshots its wake epoch before scanning, then waits until
+the next deadline or a state change, preventing lost wakeups. It holds only a weak
+pool reference while waiting. Pool destruction sets the explicit stop flag and
+wakes the worker; runtime teardown does not wait for backend closure. Already-owned
+retirement workers retain their existing independent completion responsibility.
+
+```mermaid
+flowchart TD
+    Policy["Bind immutable retention policy"] --> Enabled{"Positive idle timeout?"}
+    Enabled -->|No| Disabled["No maintenance service"]
+    Enabled -->|Yes| Service["Start owned thread and Tokio runtime"]
+    Service --> Scan["Upgrade weak pool; snapshot idle epochs and deadlines"]
+    Scan --> Due{"Deadline reached?"}
+    Due -->|No| Wait["Release pool; wait for earliest deadline or usage change"]
+    Wait --> Scan
+    Due -->|Yes| Gate{"Lifecycle gate available?"}
+    Gate -->|No| Retry["Retry this key after 25 ms; continue other keys"]
+    Retry --> Wait
+    Gate -->|Yes| Check{"Same generation and idle epoch; zero usage; not retiring?"}
+    Check -->|No| Wait
+    Check -->|Yes| Retire["Fence under usage mutex; start shared IdleExpiry retirement"]
+    Retire --> Wait
+    Drop["Pool dropped or explicit stop flag"] --> Stop["Wake service; stop scheduling and tear down owned runtime"]
+```
+
+Scanning clones entries before inspecting metadata and never waits for a busy
+lifecycle gate. Selection rechecks map identity, idle epoch/timestamp, usage, and
+retirement while holding that key's gate and usage mutex. Failure or panic during
+close fences the generation and remains visible on later acquisition. Failure to
+spawn a retirement worker also publishes unconfirmed cleanup rather than losing
+the close owner. No backend work runs under metadata/map guards.
+
+Idle-managed reuse is limited to the opening Tokio runtime. Each entry retains
+its opening handle for retirement context; acquisition on a different runtime
+fails clearly instead of transferring a possibly runtime-bound backend. The service
+survives temporary invocation runtimes, but a handle does not keep a shut-down
+runtime's drivers alive. Runtime-dependent backend completion after teardown is
+therefore not guaranteed. Python plugins must keep required event loops alive;
+maintenance does not migrate loop-bound objects or implement cross-run retention.
+
+Normal end-of-run cleanup, shutdown APIs, and cleanup summary logs
 remain later phases of the shared lifetime contract. They are not implemented
 steps in these diagrams.
 

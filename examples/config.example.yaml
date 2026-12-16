@@ -7,7 +7,7 @@ core:
   # Parsed and exposed in settings. Task execution currently records task
   # errors as failed host results regardless of this value. Defaults to false.
   raise_on_error: false
-  # Validated configuration only; runtime retention maintenance is not enabled yet.
+  # Managed idle expiry after final usage release; disabled by default.
   # null disables idle expiry; a positive value specifies seconds. Zero is invalid.
   connection_idle_timeout: null
   # null requests no count limit; zero requests no idle retention.

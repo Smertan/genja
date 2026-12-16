@@ -20,6 +20,8 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   maintainer-run Python tests; phase 4.1 settings also passed validation in both APIs.
   Phase 4.2 idle-state tracking passed validation, including maintainer-run Python
   tests, without enabling expiry or eviction.
+  Phase 4.3 idle maintenance and shared policy binding passed validation, including
+  maintainer-run Python tests.
 
 Crate-specific records remain beside their code:
 

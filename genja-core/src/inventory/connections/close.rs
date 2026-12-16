@@ -22,6 +22,8 @@ pub enum ConnectionCloseReason {
     Replacement,
     /// A fresh session was opened after its requesting caller disappeared.
     AbandonedReplacement,
+    /// A configured idle timeout elapsed after final usage release.
+    IdleExpiry,
 }
 
 /// State observed for one close operation; no state proves remote termination.

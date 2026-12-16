@@ -10,7 +10,8 @@
 //! - Programmatic settings can be validated explicitly with `Settings::validate`.
 //! - Core connection retention settings validate optional idle seconds, an optional
 //!   idle count limit, and cross-run reuse. Defaults are disabled expiry, no count
-//!   limit, and no cross-run reuse. Runtime maintenance is not wired to them yet.
+//!   limit, and no cross-run reuse. Positive idle expiry is applied by managed
+//!   runtime connections; capacity eviction and run finalization are not enabled yet.
 //!
 //! # Configuration Precedence
 //!

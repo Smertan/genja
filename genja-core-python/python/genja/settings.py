@@ -13,8 +13,8 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``RunnerTaskRetryConfig``
 - ``LoggingConfig``
 
-``CoreConfig`` stores validated connection retention settings. Idle expiry,
-capacity eviction, and automatic end-of-run cleanup are not enabled by them yet.
+``CoreConfig`` configures managed idle expiry after final usage release.
+Capacity eviction and automatic end-of-run cleanup are not enabled by its settings yet.
 """
 
 from .genja import (

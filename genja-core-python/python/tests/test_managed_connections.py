@@ -8,12 +8,80 @@ from genja.connection import ConnectionKey
 from genja.task import Host, TaskConnection, TaskSuccessResult, task
 
 
-def make_runtime(plugin):
+def make_runtime(plugin, settings=None):
     plugins = genja.PluginManager()
     plugins.register_plugin(plugin)
     return genja.Genja.from_hosts(
-        {"router1": Host(hostname="192.0.2.1")}, plugin_manager=plugins
+        {"router1": Host(hostname="192.0.2.1")},
+        plugin_manager=plugins,
+        settings=settings,
     ).with_runner("serial")
+
+
+@pytest.mark.parametrize("async_close", [False, True])
+@pytest.mark.parametrize("fail_close", [False, True])
+def test_configured_idle_expiry_closes_python_sessions_in_background(
+    async_close, fail_close
+):
+    closed = threading.Event()
+    closes = []
+
+    class Session:
+        def __init__(self, key):
+            self.key = key
+
+        def open(self, params):
+            pass
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            def complete():
+                closes.append(self.key)
+                closed.set()
+                if fail_close:
+                    raise RuntimeError("idle close failed")
+                return self.key
+
+            if async_close:
+
+                async def finish():
+                    await asyncio.sleep(0)
+                    return complete()
+
+                return finish()
+            return complete()
+
+    class Plugin:
+        name = "ssh"
+        group = "ConnectionPlugin"
+
+        def create(self, key):
+            return Session(key)
+
+    @task(name="idle_expiry", connection_plugin_name="ssh")
+    class Read:
+        def start(self, task, host, context):
+            assert context.connection() is not None
+            return TaskSuccessResult()
+
+    runtime = make_runtime(
+        Plugin(), genja.Settings(core=genja.CoreConfig(connection_idle_timeout=0.05))
+    )
+    results = runtime.run_task(Read)
+    assert results.host_summary()["passed"] == 1
+    assert closed.wait(3), (
+        "idle maintenance must run after the synchronous invocation returns"
+    )
+    assert len(closes) == 1
+    assert results.host_summary()["passed"] == 1
+    if fail_close:
+        later = runtime.run_task(Read).to_dict()["hosts"]["router1"]
+        assert "failed" in later["outcome"]
+        close = later["execution_metadata"]["connection"]["cleanup"]["close"]
+        assert close["reason"] == "idle_expiry"
+        assert "idle close failed" in close["error"]["message"]
 
 
 def test_connection_retained_by_python_task_expires_after_execution():
