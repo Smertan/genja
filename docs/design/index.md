@@ -14,9 +14,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
 - [Task retry policy contract](task-retry-policy-contract.md): retry policy
   selection, precedence, and safety rules.
 - [Connection lifetime contract](connection-lifetime-contract.md): implemented
-  managed lease foundation and fallible close APIs, plus proposed idle retention,
+  managed leases, fallible close APIs, and shared close outcome diagnostics, plus proposed idle retention,
   run cleanup, and shutdown behavior for #178. Phase-two Python execution tests
-  passed; phase-3.1 Python execution validation is pending.
+  passed; phase-3.1/3.2 Python execution validation is pending.
 
 Crate-specific records remain beside their code:
 

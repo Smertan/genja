@@ -5,7 +5,8 @@
 ## Connection Lifetime Implementation Target (#178)
 
 Status: phase-two lease foundation validated, including maintainer-run Python
-tests. Phase-3.1 fallible close APIs are implemented; their Python execution
+tests. Phase-3.1 fallible close APIs and phase-3.2 shared close outcomes are
+implemented; their Python execution
 validation requires a maintainer run. The shared
 runtime/API contract lives in
 [Connection lifetime contract](connection-lifetime-contract.md).
@@ -32,7 +33,24 @@ of retrying. Managed retirement records its close error in the shared completion
 state and keeps the generation unavailable; later acquisition/replacement surfaces
 that diagnostic through `ConnectionOpenError::cleanup_error`. The returned plugin
 key cannot remove another instance. Raw close helpers return errors and retain
-their unmanaged ownership contract. Structured close reporting is phase 3.2 work.
+their unmanaged ownership contract.
+
+`close.rs` supplies shared terminal observations. Each retiring generation owns
+one record; initial opening workers use the same outcome vocabulary. An observer
+cannot publish completion. Custom resolver workers retain a separate
+`ConnectionCloseOperation` owner and return its read-only handle. Owner drop
+without acknowledgement marks cleanup unconfirmed without calling the backend.
+Close snapshots freeze duration at completion and exclude resolved parameters.
+Pending observers retain no backend guard and grant no additional cleanup budget.
+Managed close observers also join the pool gate, so retiring an old generation
+does not report an owned fresh replacement finished while it still holds that key.
+Snapshots expose this lifecycle wait separately from close success. Entry
+retirement waits use the underlying record without taking that gate, preserving
+the existing lock ordering. `connection_close_observed` records return, including
+failure; close success and local termination confirmation are separate facts.
+Opening, task-timeout, and failed-verification result diagnostics retain snapshots
+and primary errors. Unsafe retirement stops replacement attempts. Invocation
+cleanup reports and normal run finalization remain later work.
 
 High-level task-host lease ownership spans retries and checks and ends before
 subtasks execute. Context/handle clones do not extend authorization. Opening keeps

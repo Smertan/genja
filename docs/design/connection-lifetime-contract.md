@@ -1,11 +1,12 @@
 # Connection lifetime contract (#178)
 
-Status: phase-two lease foundation and phase-3.1 fallible close APIs implemented.
+Status: phase-two leases, phase-3.1 fallible close APIs, and phase-3.2 shared close
+outcomes and execution diagnostics are implemented.
 Generation-aware managed entries, run identity, task-host leases, and
 admitted-operation guards are wired into Rust and Python execution. Phase-two
-Rust and maintainer-run Python tests pass. Phase-3.1 Python execution tests require
-another maintainer run. Idle settings, automatic run finalization, shutdown APIs,
-and cleanup reports below remain implementation targets and are not current
+Rust and maintainer-run Python tests pass. Phase-3.1/3.2 Python execution tests
+require another maintainer run. Idle settings, automatic run finalization, shutdown
+APIs, and invocation cleanup reports below remain implementation targets and are not current
 runtime behavior.
 
 This record extends the execution-policy baseline's implemented
@@ -187,8 +188,33 @@ without replacing the original opening diagnostic. A close error prevents anothe
 opening attempt and keeps the key fenced. Managed retirement records the error,
 reports unsuccessful closure, and bars reuse or replacement of that generation.
 Raw manager close helpers return errors but retain their explicit unmanaged
-ownership contract. Detailed close outcomes and lifecycle reporting are phase 3.2
-work; the existing boolean cleanup observation is not a structured close report.
+ownership contract.
+
+Phase 3.2 uses one shared close record for opening cleanup and each retiring
+managed generation. `ConnectionCloseHandle` is a read-only observer; a custom
+resolver's owned worker holds `ConnectionCloseOperation` completion authority.
+Dropping an unfinished operation publishes unconfirmed cleanup without attempting
+another backend call. Multiple requests retain the first retirement reason and
+observe the same terminal record. A dropped or timed-out observer never cancels
+the worker. Failed or panicking close keeps the instance unavailable.
+
+Snapshots distinguish requested/returned/successful closure, pending work,
+deferred active usage, and pending per-key lifecycle ownership, with a safe error
+diagnostic. An old generation can be closed while replacement still owns the key;
+its close alone cannot confirm completion of that replacement. Metadata contains
+inventory host/plugin identity and an optional managed generation, never resolved
+credentials. Close elapsed time freezes at completion; task cleanup budgets keep
+their separate cumulative observation counters.
+
+Initial opening records this snapshot at `execution_metadata.connection.cleanup.close`.
+Existing setup, timeout, and failed fresh-session result details expose available
+snapshots at `connection_close`; fresh-session setup preserves typed errors through
+`GenjaError::ConnectionSetup`. A failed retirement ends verification immediately
+without spending further replacement attempts. The original opening or task
+failure stays primary. `connection_close_observed` consistently means the backend
+returned, including an error; success is a separate fact. Failed/unconfirmed
+operations emit one WARN per shared record, rather than per waiter. These are
+execution diagnostics; invocation cleanup reports remain a later phase.
 
 Normal high-level invocations always finalize after success, failed results, or
 execution errors. Finalization drops run ownership, requests eligible closes,
@@ -317,7 +343,8 @@ Document device-side session timeouts as a separate operational safeguard.
 3. Unify fallible closure, invalidation, timeout cleanup, and fresh replacement.
    - 3.1: fallible core/plugin close APIs, Python error preservation, adapter and
      implementation migration (implemented; Python execution validation pending).
-   - 3.2: shared lifecycle close outcomes and structured diagnostics integration.
+   - 3.2: shared lifecycle close outcomes and structured diagnostics integration
+     (implemented; Python execution validation pending).
    - 3.3: broader lifecycle regression coverage and documentation review.
 4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
@@ -390,4 +417,19 @@ entries as behavior lands; do not publish proposed settings as working features.
   maintainer-run `pdm run test` and `pdm run test-rust` outside the harness.
 - Workspace Rust tests, base-crate build without optional features, formatting,
   clippy, Python lint/type/API-documentation checks, and the documentation build
-  validate the stage. Structured close reports remain phase 3.2 work.
+  validate the stage. Shared close records and execution diagnostics land in phase 3.2.
+
+### Phase-3.2 validation evidence
+
+- `connection_close.rs`: observer cancellation, immutable terminal completion,
+  failed versus unconfirmed cleanup, and no-instance observations.
+- `connection_leases.rs`: shared terminal snapshots, active-use deferral, failed
+  and panicking close, identity without credentials, and old-generation closure
+  while an abandoned replacement still owns the lifecycle gate.
+- `connection_attempt_policy.rs`: primary opening failure and typed close error
+  agree with serialized cleanup snapshots; failed cleanup prevents retry.
+- Task deadline tests preserve timeout failures while distinguishing returned
+  close errors, and stop fresh-session attempts after unsafe retirement.
+- Python tests cover sync/async close failures and invalid returns in structured
+  results while preserving original opening diagnostics and traceback/causes.
+  Maintainer-run Python test commands remain required outside the harness.

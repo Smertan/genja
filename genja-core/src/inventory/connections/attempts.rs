@@ -115,6 +115,16 @@ impl ConnectionOpenOptions {
             kind: error.kind(),
             message: error.message().to_owned(),
         });
+        if let Some(close) = error.cleanup_close() {
+            metadata.cleanup = Some(ConnectionCleanupMetadata {
+                grace_seconds: self.cleanup.limit().as_secs_f64(),
+                elapsed_seconds: self.cleanup.elapsed().as_secs_f64(),
+                local_termination_confirmed: error.local_termination_confirmed(),
+                connection_close_observed: close.close_returned,
+                close: Some(close.clone()),
+                external_state_known: false,
+            });
+        }
         metadata.retry_exhausted = error.local_termination_confirmed
             && !error.task_deadline_expired
             && error.kind() == ConnectionFailureKind::Transient
@@ -189,7 +199,7 @@ type Opened = Result<Arc<Mutex<dyn Connection>>, ConnectionOpenError>;
 struct OpeningWorker {
     opened: oneshot::Receiver<Opened>,
     accept: std::sync::mpsc::Sender<()>,
-    finished: oneshot::Receiver<Result<bool, ConnectionCloseError>>,
+    close: ConnectionCloseHandle,
 }
 
 fn spawn_opening(
@@ -202,7 +212,8 @@ fn spawn_opening(
 ) -> Result<OpeningWorker, ConnectionOpenError> {
     let (opened_tx, opened) = oneshot::channel();
     let (accept, accepted) = std::sync::mpsc::channel();
-    let (finished_tx, finished) = oneshot::channel();
+    let close = ConnectionCloseHandle::new(&key, None, ConnectionCloseReason::OpeningCleanup);
+    let worker_close = close.clone();
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("genja-connection-open".into())
@@ -234,7 +245,7 @@ fn spawn_opening(
                         ConnectionFailureKind::Permanent,
                         "required connection plugin supplied no instance",
                     )));
-                    let _ = finished_tx.send(Ok(false));
+                    worker_close.not_required();
                     return;
                 };
                 let mut guard = connection.blocking_lock();
@@ -249,6 +260,7 @@ fn spawn_opening(
                 let sent = opened_tx.send(result.map(|()| connection.clone())).is_ok();
                 let close_required = !(successful && sent && accepted.recv().is_ok());
                 let cleanup = if close_required {
+                    worker_close.request();
                     counters
                         .entry(key.plugin_name.clone())
                         .or_default()
@@ -259,9 +271,18 @@ fn spawn_opening(
                 };
                 cleanup_failed = cleanup.is_err();
                 drop(guard);
-                let _ = finished_tx.send(cleanup);
+                if close_required {
+                    worker_close.complete(cleanup.map(|_| ()));
+                } else {
+                    worker_close.not_required();
+                }
             }));
             if completed.is_err() || cleanup_failed {
+                if completed.is_err() {
+                    worker_close.unconfirmed(
+                        "connection opening worker panicked; local cleanup is unconfirmed",
+                    );
+                }
                 // Failed or panicking closure cannot confirm cleanup. Keep this key fenced
                 // even if another invocation was already waiting for its lifecycle lock.
                 std::mem::forget(lifecycle);
@@ -271,7 +292,7 @@ fn spawn_opening(
     Ok(OpeningWorker {
         opened,
         accept,
-        finished,
+        close,
     })
 }
 
@@ -371,7 +392,7 @@ impl ConnectionManager {
             let OpeningWorker {
                 mut opened,
                 accept,
-                finished,
+                close,
             } = spawn_opening(
                 factory.clone(),
                 key.clone(),
@@ -423,14 +444,16 @@ impl ConnectionManager {
                 }
             };
             drop(accept);
+            close.request();
             let cleanup_started = Instant::now();
             let cleanup_observation =
-                tokio::time::timeout(options.cleanup.remaining(), finished).await;
-            let close_observed = matches!(cleanup_observation, Ok(Ok(Ok(true) | Err(_))));
-            error.local_termination_confirmed = matches!(cleanup_observation, Ok(Ok(Ok(_))));
-            if let Ok(Ok(Err(close_error))) = cleanup_observation {
-                error.cleanup_error = Some(close_error);
-            }
+                tokio::time::timeout(options.cleanup.remaining(), close.wait())
+                    .await
+                    .unwrap_or_else(|_| close.snapshot());
+            let close_observed = cleanup_observation.close_returned;
+            error.local_termination_confirmed = cleanup_observation.local_termination_confirmed();
+            error.cleanup_error = cleanup_observation.error.clone();
+            error.cleanup_close = Some(Box::new(cleanup_observation.clone()));
             options.cleanup.record(cleanup_started.elapsed());
             error.cleanup_elapsed = options.cleanup.elapsed();
             error.attempts = attempt;
@@ -467,6 +490,7 @@ impl ConnectionManager {
                     elapsed_seconds: options.cleanup.elapsed().as_secs_f64(),
                     local_termination_confirmed: error.local_termination_confirmed,
                     connection_close_observed: close_observed,
+                    close: Some(cleanup_observation),
                     external_state_known: false,
                 });
             }

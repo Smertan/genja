@@ -1606,6 +1606,67 @@ Timeout and connection failure diagnostics are in `outcome.Failed.details`.
 `connection.cleanup` describes initial setup observations; task execution cleanup
 is reported in the failure details.
 
+When closure is needed, `connection.cleanup.close` contains a snapshot of that
+instance's close operation. Connection setup, timeout, and failed fresh-session
+verification also expose an available snapshot in
+`outcome.Failed.details.connection_close`. These diagnostics preserve the original
+execution failure and describe local connection cleanup:
+
+| Close field | Meaning |
+| --- | --- |
+| `hostname`, `plugin_name` | Inventory identity; resolved credentials are excluded. |
+| `generation` | Managed instance identity, omitted for unmanaged and initial-opening instances. |
+| `reason` | First retirement reason: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, or `abandoned_replacement`. |
+| `state` | `pending`, `closed`, `failed`, `unconfirmed`, or `not_required`. A failed close returned an error; unconfirmed completion includes worker failure without a returned close. |
+| `close_requested`, `close_returned`, `close_success` | Separate facts: requesting closure, observing its return, and observing success. |
+| `deferred_active_use` | Closure currently waits for another lease or admitted operation. |
+| `lifecycle_pending` | The key's lifecycle gate is held by another acquisition, replacement, or cleanup observer. A closed old instance alone does not confirm that owned replacement work ended. |
+| `elapsed_seconds` | Time since the close request, frozen when the local operation finishes. Observation budgets have their own elapsed counters. |
+| `error` | Optional diagnostic object with a `message`; Python backend exceptions include traceback and chained causes. |
+
+Snapshots describe the observation at result creation. Backend work can continue
+after the cleanup budget expires. A closed connection does not prove that remote
+work stopped. Failed fresh-session setup also includes `connection_setup_error`
+with its classification and primary diagnostic.
+
+Task-timeout failure details also contain `connection_close_observed` and
+`connection_close_success`. The first records whether the backend close returned,
+including an error return; the second records successful local closure. For a
+returned close error they are `true` and `false`, respectively, and the optional
+`connection_close` snapshot has `state: "failed"` with an error diagnostic.
+These two top-level booleans describe task-timeout cleanup; inspect the nested
+snapshot's `close_returned` and `close_success` for other close observations.
+
+For successful local closure after a task timeout, the relevant fields in
+`outcome.Failed.details` look like this (other fields omitted):
+
+```json
+{
+  "connection_close_requested": true,
+  "connection_close_observed": true,
+  "connection_close_success": true,
+  "connection_close": {
+    "reason": "task_timeout",
+    "state": "closed",
+    "close_requested": true,
+    "close_returned": true,
+    "close_success": true,
+    "deferred_active_use": false,
+    "lifecycle_pending": false
+  }
+}
+```
+
+The optional `error` field is absent on success. Successful cleanup preserves the
+task's timeout failure; it does not turn the host outcome into a passed result.
+Both APIs expose this output through the access examples below.
+
+A passed host result can also retain initial-setup cleanup observations when an
+opening attempt fails, its instance closes successfully, and a later attempt
+opens a working session. In that case,
+`execution_metadata.connection.cleanup.close.state` is `closed` and
+`close_success` is `true`; those observations describe the discarded instance.
+
 === ":fontawesome-brands-rust: Rust"
 
     ```rust
@@ -1637,6 +1698,44 @@ is reported in the failure details.
     }
     ```
 
+    Read cleanup facts from a host's failure details when present:
+
+    ```rust
+    if let Some(details) = results
+        .host_result("router1")
+        .and_then(|host| host.failure())
+        .and_then(|failure| failure.details())
+    {
+        for field in [
+            "connection_close_observed",
+            "connection_close_success",
+            "connection_close",
+        ] {
+            if let Some(value) = details.get(field) {
+                println!("{field}: {value}");
+            }
+        }
+    }
+    ```
+
+    Initial-setup close observations also have a typed metadata accessor, including
+    cleanup from an opening attempt followed by successful recovery:
+
+    ```rust
+    if let Some(close) = results
+        .host_result("router1")
+        .and_then(|host| host.execution_metadata().connection())
+        .and_then(|connection| connection.cleanup.as_ref())
+        .and_then(|cleanup| cleanup.close.as_ref())
+    {
+        println!("setup close state: {:?}", close.state);
+        println!("setup close succeeded: {}", close.close_success);
+        if let Some(error) = &close.error {
+            println!("setup close error: {error}");
+        }
+    }
+    ```
+
 === ":fontawesome-brands-python: Python"
 
     ```python
@@ -1649,6 +1748,35 @@ is reported in the failure details.
 
     Python result helpers expose `to_dict()` for the JSON-compatible form
     consumed by the runtime.
+
+    Use raw output to access failure details under `outcome.Failed.details`:
+
+    ```python
+    host = results.to_dict(raw=True)["hosts"]["router1"]
+    failure = host.get("outcome", {}).get("Failed", {})
+    details = failure.get("details") or {}
+
+    for field in (
+        "connection_close_observed",
+        "connection_close_success",
+        "connection_close",
+    ):
+        if field in details:
+            print(f"{field}: {details[field]}")
+    ```
+
+    Initial-setup close observations are also available in execution metadata,
+    including cleanup from an opening attempt followed by successful recovery:
+
+    ```python
+    connection = host.get("execution_metadata", {}).get("connection", {})
+    close = connection.get("cleanup", {}).get("close")
+    if close is not None:
+        print("setup close state:", close["state"])
+        print("setup close succeeded:", close["close_success"])
+        if "error" in close:
+            print("setup close error:", close["error"]["message"])
+    ```
 
 Normalized output stores each host result with fields such as `status`,
 `summary`, `metadata`, and `messages`:

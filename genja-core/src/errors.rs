@@ -358,6 +358,8 @@ pub enum GenjaError {
     ConfigLoad(ConfigLoadError),
     /// Inventory loading failed.
     InventoryLoad(InventoryLoadError),
+    /// Connection setup or retirement failed, preserving typed cleanup diagnostics.
+    ConnectionSetup(Box<crate::inventory::ConnectionOpenError>),
     /// A human-readable error message.
     Message(String),
     /// Functionality is not implemented yet.
@@ -391,6 +393,7 @@ impl fmt::Display for GenjaError {
             GenjaError::PluginLoad(err) => write!(f, "failed to load plugins: {err}"),
             GenjaError::ConfigLoad(err) => write!(f, "failed to load settings: {err}"),
             GenjaError::InventoryLoad(err) => write!(f, "failed to load inventory: {err}"),
+            GenjaError::ConnectionSetup(err) => fmt::Display::fmt(err, f),
             GenjaError::Message(msg) => write!(f, "{msg}"),
             GenjaError::NotImplemented(msg) => write!(f, "{msg}"),
         }

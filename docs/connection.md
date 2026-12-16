@@ -187,6 +187,23 @@ connection for removal.
     local cleanup or an error with a diagnostic that excludes credentials.
     `ConnectionOpenError::cleanup_error()` exposes a close failure observed during
     setup or retirement without replacing the primary setup error.
+    `cleanup_close()` exposes the full close snapshot, including pending work and
+    managed generation identity. Fresh-session setup preserves this error through
+    `GenjaError::ConnectionSetup`.
+
+    `ManagedConnectionPool::request_close` returns a read-only
+    `ConnectionCloseHandle`. Use `snapshot()` to inspect progress or observe
+    `wait()` within the remaining cleanup budget. Cloned handles share completion;
+    dropping a waiter does not stop the owned worker. Confirm local cleanup with
+    `ConnectionCloseMetadata::local_termination_confirmed()`, which also checks
+    whether another operation holds the key's lifecycle gate.
+
+    Custom `TaskConnectionResolver` close methods return the same handle type.
+    Create a `ConnectionCloseOperation`, return its `handle()`, and move the
+    operation into an owned worker. Call `request()` when closure is requested,
+    then `complete(result)` after the backend returns. Use `unconfirmed(...)`
+    when completion cannot be established. Dropping an unfinished operation marks
+    cleanup unconfirmed. Observers cannot publish completion themselves.
 
     Raw manager helpers also return a `Result`: `close_connection` and
     `close_all_connections` return `Result<(), ConnectionCloseError>`, while

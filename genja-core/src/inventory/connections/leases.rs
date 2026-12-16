@@ -1,7 +1,8 @@
 //! Managed connection identity, run ownership, and revocable usage leases.
 
 use super::{
-    Connection, ConnectionKey, ConnectionManager, ConnectionOpenError, ConnectionOpenOptions,
+    Connection, ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseReason,
+    ConnectionKey, ConnectionManager, ConnectionOpenError, ConnectionOpenOptions,
     ResolvedConnectionParams,
 };
 use std::collections::HashSet;
@@ -97,9 +98,7 @@ struct Usage {
 
 #[derive(Default)]
 struct Retirement {
-    started: bool,
-    completed: Option<bool>,
-    error: Option<super::ConnectionCloseError>,
+    close: Option<ConnectionCloseHandle>,
 }
 
 struct Entry {
@@ -154,20 +153,23 @@ impl Entry {
     }
 
     async fn wait_retired(&self) -> bool {
-        loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(completed) = self
-                .retirement
-                .lock()
-                .expect("connection retirement poisoned")
-                .completed
-            {
-                return completed;
-            }
-            notified.await;
-        }
+        let close = self
+            .retirement
+            .lock()
+            .expect("connection retirement poisoned")
+            .close
+            .clone()
+            .expect("retirement was requested");
+        close.wait().await.local_termination_confirmed()
+    }
+
+    fn close_snapshot(&self) -> Option<ConnectionCloseMetadata> {
+        self.retirement
+            .lock()
+            .expect("connection retirement poisoned")
+            .close
+            .as_ref()
+            .map(ConnectionCloseHandle::snapshot)
     }
 }
 
@@ -419,7 +421,14 @@ impl ManagedConnectionPool {
                     }
                 };
                 if retiring || !healthy || entry.params.as_ref() != Some(params) {
-                    self.start_retirement(&entry);
+                    self.start_retirement(
+                        &entry,
+                        if entry.params.as_ref() != Some(params) {
+                            ConnectionCloseReason::ParameterChange
+                        } else {
+                            ConnectionCloseReason::Unhealthy
+                        },
+                    );
                     self.observe_retirement(&entry, options).await?;
                 }
             }
@@ -471,63 +480,67 @@ impl ManagedConnectionPool {
             ConnectionOpenError::from("managed connection retirement is unconfirmed")
         };
         error.local_termination_confirmed = false;
-        error.cleanup_error = entry
-            .retirement
-            .lock()
-            .expect("connection retirement poisoned")
-            .error
-            .clone();
+        error.cleanup_close = entry.close_snapshot().map(Box::new);
+        error.cleanup_error = error
+            .cleanup_close
+            .as_ref()
+            .and_then(|close| close.error.clone());
         Err(error)
     }
 
-    fn start_retirement(&self, entry: &Arc<Entry>) {
-        entry
-            .usage
-            .lock()
-            .expect("connection usage poisoned")
-            .retiring = true;
+    fn start_retirement(
+        &self,
+        entry: &Arc<Entry>,
+        reason: ConnectionCloseReason,
+    ) -> ConnectionCloseHandle {
+        let deferred = {
+            let mut usage = entry.usage.lock().expect("connection usage poisoned");
+            usage.retiring = true;
+            !usage.leases.is_empty() || usage.operations > 0
+        };
         let mut retirement = entry
             .retirement
             .lock()
             .expect("connection retirement poisoned");
-        if retirement.started {
-            return;
+        if let Some(close) = &retirement.close {
+            return close.clone();
         }
-        retirement.started = true;
+        let close = ConnectionCloseHandle::new(&entry.key, Some(entry.generation), reason);
+        close.request();
+        close.set_deferred_active_use(deferred);
+        retirement.close = Some(close.clone());
         let backend = self.clone();
         let entry = entry.clone();
+        let worker_close = close.clone();
         let runtime = tokio::runtime::Handle::current();
         // The owned worker continues after a waiter drops. Backend code runs
         // outside the async executor, and failed retirement fences this generation.
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 runtime.block_on(entry.wait_unused());
+                worker_close.set_deferred_active_use(false);
                 backend
                     .0
                     .backend
                     .close_connection_if_current(&entry.key, &entry.connection)
             }));
-            let (closed, error) = match result {
-                Ok(Ok(closed)) => (closed, None),
-                Ok(Err(error)) => (false, Some(error)),
-                Err(_) => (false, None),
-            };
-            if closed {
+            if matches!(result, Ok(Ok(true))) {
                 backend
                     .0
                     .entries
                     .remove_if(&entry.key, |_, current| Arc::ptr_eq(current, &entry));
             }
-            {
-                let mut retirement = entry
-                    .retirement
-                    .lock()
-                    .expect("connection retirement poisoned");
-                retirement.completed = Some(closed);
-                retirement.error = error;
+            match result {
+                Ok(Ok(true)) => worker_close.complete(Ok(())),
+                Ok(Err(error)) => worker_close.complete(Err(error)),
+                Ok(Ok(false)) => worker_close
+                    .unconfirmed("expected connection instance was absent during retirement"),
+                Err(_) => worker_close.unconfirmed(
+                    "connection retirement worker panicked; local cleanup is unconfirmed",
+                ),
             }
-            entry.changed.notify_waiters();
         });
+        close
     }
 
     /// Replace a generation after revoking the requesting execution's old access.
@@ -546,15 +559,14 @@ impl ManagedConnectionPool {
         let gate = self.gate(key).lock_owned().await;
         let entry = self.0.entries.get(key).map(|entry| entry.value().clone());
         if let Some(entry) = entry {
-            self.start_retirement(&entry);
+            self.start_retirement(&entry, ConnectionCloseReason::Replacement);
             if !entry.wait_retired().await {
                 let mut error = unconfirmed_error("managed connection retirement is unconfirmed");
-                error.cleanup_error = entry
-                    .retirement
-                    .lock()
-                    .expect("connection retirement poisoned")
-                    .error
-                    .clone();
+                error.cleanup_close = entry.close_snapshot().map(Box::new);
+                error.cleanup_error = error
+                    .cleanup_close
+                    .as_ref()
+                    .and_then(|close| close.error.clone());
                 return Err(error);
             }
         }
@@ -600,7 +612,7 @@ impl ManagedConnectionPool {
                     pool.0.entries.insert(key, entry.clone());
                     let sent = tx.send(Ok(Some(lease))).is_ok();
                     if !(sent && accepted.recv().is_ok()) {
-                        pool.start_retirement(&entry);
+                        pool.start_retirement(&entry, ConnectionCloseReason::AbandonedReplacement);
                         if !runtime.block_on(entry.wait_retired()) {
                             std::mem::forget(gate.take());
                         }
@@ -624,27 +636,15 @@ impl ManagedConnectionPool {
 
     /// Request timeout retirement without closing beneath another active user.
     ///
-    /// Call from a running Tokio runtime. The receiver reports local closure only;
-    /// dropping it leaves the owned retirement operation running.
+    /// Call from a running Tokio runtime. Repeated requests share the generation's
+    /// close record. Dropping an observer leaves owned retirement running.
     ///
     /// # Panics
     /// Panics when called outside a Tokio runtime.
-    pub fn request_close(&self, handle: ConnectionHandle) -> tokio::sync::oneshot::Receiver<bool> {
+    pub fn request_close(&self, handle: ConnectionHandle) -> ConnectionCloseHandle {
         handle.revoke();
-        self.start_retirement(&handle.entry);
-        let runtime = tokio::runtime::Handle::current();
-        let gate = self.gate(handle.key());
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let result = runtime.block_on(async {
-                // A replacement may own this key after retiring the old instance.
-                // Do not report cleanup finished while that opening is unconfirmed.
-                let _gate = gate.lock_owned().await;
-                handle.entry.wait_retired().await
-            });
-            let _ = tx.send(result);
-        });
-        rx
+        self.start_retirement(&handle.entry, ConnectionCloseReason::TaskTimeout)
+            .with_gate(self.gate(handle.key()))
     }
 }
 

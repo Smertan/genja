@@ -8,7 +8,12 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod attempts;
+mod close;
 pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
+pub use close::{
+    ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseOperation,
+    ConnectionCloseReason, ConnectionCloseState,
+};
 mod metadata;
 pub use metadata::*;
 mod leases;
@@ -43,6 +48,7 @@ pub struct ConnectionOpenError {
     pub(crate) attempts: usize,
     pub(crate) cleanup_elapsed: std::time::Duration,
     pub(crate) cleanup_error: Option<ConnectionCloseError>,
+    pub(crate) cleanup_close: Option<Box<ConnectionCloseMetadata>>,
 }
 
 impl ConnectionOpenError {
@@ -57,6 +63,7 @@ impl ConnectionOpenError {
             attempts: 0,
             cleanup_elapsed: std::time::Duration::ZERO,
             cleanup_error: None,
+            cleanup_close: None,
         }
     }
 
@@ -97,6 +104,11 @@ impl ConnectionOpenError {
     pub fn cleanup_error(&self) -> Option<&ConnectionCloseError> {
         self.cleanup_error.as_ref()
     }
+
+    /// Shared local close observation captured when setup or retirement failed.
+    pub fn cleanup_close(&self) -> Option<&ConnectionCloseMetadata> {
+        self.cleanup_close.as_deref()
+    }
 }
 
 impl fmt::Display for ConnectionOpenError {
@@ -123,7 +135,7 @@ impl From<&str> for ConnectionOpenError {
 ///
 /// A close failure does not establish that the session closed or remote work
 /// stopped. Backends must omit credentials and other secrets from diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ConnectionCloseError {
     message: String,
 }

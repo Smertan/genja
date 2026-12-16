@@ -137,7 +137,20 @@ fn failed_close_preserves_opening_error_and_prevents_retry_or_reopening() {
             metadata.stop_reason,
             Some(genja_core::inventory::ConnectionStopReason::CleanupUnconfirmed)
         );
-        assert!(metadata.cleanup.unwrap().connection_close_observed);
+        let cleanup = metadata.cleanup.unwrap();
+        assert!(cleanup.connection_close_observed);
+        let close = cleanup.close.unwrap();
+        assert_eq!(
+            close.state,
+            genja_core::inventory::ConnectionCloseState::Failed
+        );
+        assert!(close.close_returned);
+        assert!(!close.close_success);
+        assert_eq!(
+            close.error.as_ref().unwrap().message(),
+            "scripted close failure"
+        );
+        assert_eq!(error.cleanup_close(), Some(&close));
         let waiter = ConnectionOpenOptions {
             deadline: Some(Instant::now() + Duration::from_millis(20)),
             ..Default::default()

@@ -1,4 +1,4 @@
-//! Compact diagnostics for initial connection setup, independent of task retries.
+//! Diagnostics for initial connection setup and shared local close observations.
 
 use super::ConnectionFailureKind;
 use serde::Serialize;
@@ -64,6 +64,9 @@ pub struct ConnectionCleanupMetadata {
     pub local_termination_confirmed: bool,
     /// Whether the most recent failed/interrupted instance's close returned.
     pub connection_close_observed: bool,
+    /// Shared close snapshot, including returned errors and pending active usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close: Option<super::ConnectionCloseMetadata>,
     /// Cleanup cannot establish remote state or cancellation.
     pub external_state_known: bool,
 }

@@ -278,7 +278,7 @@ impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
         {
             self.mark_host_unavailable_after_timeout(hostname);
         }
-        result.map_err(|error| GenjaError::Message(error.to_string()))
+        result.map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))
     }
 
     fn request_task_connection_close_handle(
@@ -286,7 +286,7 @@ impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
         _task: &dyn Task,
         _hostname: &str,
         connection: Option<ConnectionHandle>,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+    ) -> Option<genja_core::inventory::ConnectionCloseHandle> {
         Some(
             self.inventory
                 .managed_connections()
@@ -352,22 +352,34 @@ impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
         task: &dyn Task,
         hostname: &str,
         connection: Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+    ) -> Option<genja_core::inventory::ConnectionCloseHandle> {
         let key = task.get_connection_key(hostname)?;
         let connection = connection?;
         let inventory = Arc::clone(&self.inventory);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let worker = genja_core::inventory::ConnectionCloseOperation::new(
+            &key,
+            None,
+            genja_core::inventory::ConnectionCloseReason::TaskTimeout,
+        );
+        worker.request();
+        let handle = worker.handle();
         std::thread::spawn(move || {
-            let closed = inventory
-                .connections()
-                .close_connection_if_current(&key, &connection)
-                .unwrap_or_else(|error| {
-                    log::warn!("connection close failed: {error}");
-                    false
-                });
-            let _ = sender.send(closed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inventory
+                    .connections()
+                    .close_connection_if_current(&key, &connection)
+            }));
+            match result {
+                Ok(Ok(true)) => worker.complete(Ok(())),
+                Ok(Err(error)) => worker.complete(Err(error)),
+                Ok(Ok(false)) => {
+                    worker.unconfirmed("expected connection instance was absent during close")
+                }
+                Err(_) => worker
+                    .unconfirmed("connection close worker panicked; local cleanup is unconfirmed"),
+            }
         });
-        Some(receiver)
+        Some(handle)
     }
 
     fn host_unavailable_after_timeout(&self, hostname: &str) -> bool {
@@ -4993,15 +5005,15 @@ mod tests {
         assert_eq!(handle.usage().leases, 0);
         assert_eq!(handle.usage().operations, 1);
         assert!(handle.lock().await.is_err());
-        let mut closed = genja
+        let closed = genja
             .inventory
             .as_ref()
             .unwrap()
             .managed_connections()
             .request_close(handle.clone());
-        assert!(closed.try_recv().is_err());
+        assert!(closed.snapshot().deferred_active_use);
         release_tx.send(()).unwrap();
-        assert!(closed.await.unwrap());
+        assert!(closed.wait().await.local_termination_confirmed());
         assert_eq!(handle.usage().operations, 0);
     }
 

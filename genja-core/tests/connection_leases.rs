@@ -144,7 +144,25 @@ async fn failed_retirement_preserves_error_and_fences_generation() {
         .unwrap();
     let handle = lease.handle();
     drop(lease);
-    assert!(!pool.request_close(handle.clone()).await.unwrap());
+    let close = pool.request_close(handle.clone()).wait().await;
+    assert!(!close.local_termination_confirmed());
+    assert_eq!(
+        close.state,
+        genja_core::inventory::ConnectionCloseState::Failed
+    );
+    assert!(close.close_returned);
+    assert!(!close.close_success);
+    assert_eq!(close.generation, Some(handle.generation()));
+    assert_eq!(close.hostname, "router1");
+    assert_eq!(
+        close.reason,
+        genja_core::inventory::ConnectionCloseReason::TaskTimeout
+    );
+    assert!(
+        !serde_json::to_string(&close)
+            .unwrap()
+            .contains("never-print-this")
+    );
     assert!(handle.lock().await.is_err());
     let error = pool
         .acquire(&key, &params(), &ConnectionOpenOptions::default(), &run)
@@ -163,7 +181,13 @@ async fn failed_retirement_preserves_error_and_fences_generation() {
         error.cleanup_error().unwrap().message(),
         "controlled close failure"
     );
-    assert!(!pool.request_close(handle).await.unwrap());
+    assert!(
+        !pool
+            .request_close(handle)
+            .wait()
+            .await
+            .local_termination_confirmed()
+    );
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert_eq!(
         manager.connection_counters_for("ssh").unwrap().create_calls,
@@ -234,19 +258,20 @@ async fn admitted_mutex_waiter_protects_usage_after_execution_revocation() {
     }
     assert_eq!(first_handle.usage().operations, 2);
     drop(second);
-    let mut closed = pool.request_close(first_handle.clone());
+    let closed = pool.request_close(first_handle.clone());
     let also_closed = pool.request_close(first_handle.clone());
     drop(first);
     assert_eq!(first_handle.usage().leases, 0);
-    assert!(closed.try_recv().is_err());
+    assert!(closed.snapshot().deferred_active_use);
     assert_eq!(closes.load(Ordering::SeqCst), 0);
     drop(first_guard);
     let second_guard = waiting.await.unwrap();
     assert!(second_guard.is_alive());
-    assert!(closed.try_recv().is_err());
+    assert!(closed.snapshot().deferred_active_use);
     drop(second_guard);
-    assert!(closed.await.unwrap());
-    assert!(also_closed.await.unwrap());
+    let completed = closed.wait().await;
+    assert!(completed.local_termination_confirmed());
+    assert_eq!(completed, also_closed.wait().await);
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert!(second_handle.lock().await.is_err());
 }
@@ -291,14 +316,14 @@ async fn admitted_external_work_delays_retirement_without_holding_the_mutex() {
     let external_work = handle.retain_usage().unwrap();
     assert!(handle.lock().await.unwrap().is_alive());
     drop(lease);
-    let mut retired = pool.request_close(handle.clone());
+    let retired = pool.request_close(handle.clone());
     assert_eq!(handle.usage().leases, 0);
     assert_eq!(handle.usage().operations, 1);
     assert!(handle.lock().await.is_err());
-    assert!(retired.try_recv().is_err());
+    assert!(retired.snapshot().deferred_active_use);
     assert_eq!(closes.load(Ordering::SeqCst), 0);
     drop(external_work);
-    assert!(retired.await.unwrap());
+    assert!(retired.wait().await.local_termination_confirmed());
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
 
@@ -361,7 +386,12 @@ async fn fresh_replacement_revokes_its_old_access_and_waits_for_another_run() {
     let new = replacement.await.unwrap().unwrap();
     assert_ne!(old.generation(), new.handle().generation());
     assert_eq!(closes.load(Ordering::SeqCst), 1);
-    assert!(pool.request_close(old).await.unwrap());
+    assert!(
+        pool.request_close(old)
+            .wait()
+            .await
+            .local_termination_confirmed()
+    );
     assert!(new.handle().lock().await.unwrap().is_alive());
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
@@ -474,14 +504,17 @@ async fn dropped_replacement_retains_ownership_until_its_unaccepted_session_clos
     entered_rx.await.unwrap();
     replacement.abort();
     assert!(replacement.await.unwrap_err().is_cancelled());
-    let mut retired = pool.request_close(handle);
+    let retired = pool.request_close(handle);
+    assert!(retired.snapshot().lifecycle_pending);
+    assert!(retired.snapshot().close_success);
+    assert!(!retired.snapshot().local_termination_confirmed());
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), &mut retired)
+        tokio::time::timeout(std::time::Duration::from_millis(20), retired.wait())
             .await
             .is_err()
     );
     release_tx.send(()).unwrap();
-    assert!(retired.await.unwrap());
+    assert!(retired.wait().await.local_termination_confirmed());
     assert_eq!(closes.load(Ordering::SeqCst), 2);
     let fresh = pool
         .acquire(&key, &params(), &ConnectionOpenOptions::default(), &run)
@@ -504,8 +537,19 @@ async fn close_panic_fences_the_generation_and_does_not_repeat_close() {
         .unwrap()
         .unwrap();
     let handle = lease.handle();
-    assert!(!pool.request_close(handle.clone()).await.unwrap());
-    assert!(!pool.request_close(handle).await.unwrap());
+    let closed = pool.request_close(handle.clone()).wait().await;
+    assert_eq!(
+        closed.state,
+        genja_core::inventory::ConnectionCloseState::Unconfirmed
+    );
+    assert!(!closed.close_returned);
+    assert!(
+        !pool
+            .request_close(handle)
+            .wait()
+            .await
+            .local_termination_confirmed()
+    );
     let error = pool
         .acquire(&key, &params(), &options, &run)
         .await

@@ -27,6 +27,8 @@
 //!   Task-host leases span checks and retries; command guards serialize operations
 //!   and retain admitted usage independently of task authorization. Blocking and
 //!   Python work remain tracked when they outlive a dropped Rust waiter.
+//!   Shared [`ConnectionCloseHandle`] observations distinguish pending cleanup,
+//!   backend errors, and successful closure without replacing execution failures.
 //! - **Retry Policies**: [`TaskRetryPolicy`] receives a read-only
 //!   [`TaskRetryContext`] and returns a [`TaskRetryDecision`]. Built-in
 //!   [`NoRetry`], [`FixedRetry`], and [`ExponentialRetry`] implementations
@@ -648,8 +650,8 @@
 //! Tasks can define sub-tasks that execute after the parent task completes. This
 //!
 use crate::inventory::{
-    Connection, ConnectionCleanupBudget, ConnectionHandle, ConnectionLease, ConnectionOpenOptions,
-    Host,
+    Connection, ConnectionCleanupBudget, ConnectionCloseHandle, ConnectionCloseMetadata,
+    ConnectionCloseReason, ConnectionHandle, ConnectionLease, ConnectionOpenOptions, Host,
 };
 use crate::settings::RunnerConfig;
 use crate::types::{CustomTreeMap, NatString};
@@ -3580,6 +3582,31 @@ fn session_verification_connection_failure(
     )
 }
 
+/// Preserve typed setup/retirement diagnostics alongside verification failure.
+fn session_verification_setup_failure(
+    attempts: usize,
+    error: Option<&crate::GenjaError>,
+) -> HostTaskResult {
+    let mut result = session_verification_connection_failure(attempts, false);
+    if let Some(crate::GenjaError::ConnectionSetup(error)) = error {
+        let failure = match &mut result.outcome {
+            HostTaskOutcome::Failed(failure) => failure,
+            _ => unreachable!("verification setup failure"),
+        };
+        let details = failure
+            .details
+            .as_mut()
+            .expect("verification failure details");
+        details["connection_setup_error"] =
+            json!({"kind": error.kind(), "message": error.message()});
+        if let Some(close) = error.cleanup_close() {
+            details["connection_close"] = json!(close);
+        }
+        details["local_termination_confirmed"] = json!(error.local_termination_confirmed());
+    }
+    result
+}
+
 /// Build the host-scoped validation failure returned for invalid manual task metadata.
 fn session_verification_validation_failure(message: impl Into<String>) -> HostTaskResult {
     with_session_verification_metadata(
@@ -3685,7 +3712,15 @@ async fn verify_replacement_session(
                 ));
             }
             Ok(Err(error)) => {
+                let unsafe_cleanup = matches!(&error,
+                    crate::GenjaError::ConnectionSetup(error) if !error.local_termination_confirmed());
                 last_error = Some(error);
+                if unsafe_cleanup {
+                    return Err(with_session_verification_metadata(
+                        session_verification_setup_failure(attempt, last_error.as_ref()),
+                        session_verification_metadata(attempt, false),
+                    ));
+                }
             }
             Err(()) => {
                 return Err(with_session_verification_metadata(
@@ -3727,7 +3762,7 @@ async fn verify_replacement_session(
         }
     }
 
-    if let Some(error) = last_error {
+    if let Some(error) = &last_error {
         warn!(
             "session verification failed for task '{}' on host '{}' after {} attempt(s): {}",
             task.name(),
@@ -3738,7 +3773,7 @@ async fn verify_replacement_session(
     }
 
     Err(with_session_verification_metadata(
-        session_verification_connection_failure(max_attempts, false),
+        session_verification_setup_failure(max_attempts, last_error.as_ref()),
         session_verification_metadata(max_attempts, false),
     ))
 }
@@ -4831,27 +4866,34 @@ async fn observe_timeout_cleanup(
     };
     // Closing a connection while its Python coroutine is still running could
     // race with that coroutine's own connection use.
-    let close_receiver = external_work_finished
+    let close_handle = external_work_finished
         .then(|| {
             resolver.and_then(|resolver| {
                 resolver.request_task_connection_close_handle(task, hostname, connection)
             })
         })
         .flatten();
-    let close_requested = close_receiver.is_some();
-    let close_observed = match close_receiver {
-        Some(receiver) => timeout(
-            cleanup_budget
-                .remaining()
-                .saturating_sub(cleanup_started.elapsed()),
-            receiver,
-        )
-        .await
-        .is_ok_and(|result| result.unwrap_or(false)),
-        None => false,
+    let close_requested = close_handle.is_some();
+    let close = match close_handle {
+        Some(handle) => Some(
+            timeout(
+                cleanup_budget
+                    .remaining()
+                    .saturating_sub(cleanup_started.elapsed()),
+                handle.wait(),
+            )
+            .await
+            .unwrap_or_else(|_| handle.snapshot()),
+        ),
+        None => None,
     };
     cleanup_budget.record(cleanup_started.elapsed());
-    if external_work_finished && (close_observed || task.get_connection_key(hostname).is_none()) {
+    if external_work_finished
+        && (close
+            .as_ref()
+            .is_some_and(ConnectionCloseMetadata::local_termination_confirmed)
+            || task.get_connection_key(hostname).is_none())
+    {
         if let Some(resolver) = resolver {
             resolver.clear_host_unavailable_after_timeout(hostname);
         }
@@ -4875,7 +4917,13 @@ async fn observe_timeout_cleanup(
                 details["python_coroutine_completion_observed"] = json!(external_work_finished);
             }
             details["connection_close_requested"] = json!(close_requested);
-            details["connection_close_observed"] = json!(close_observed);
+            details["connection_close_observed"] =
+                json!(close.as_ref().is_some_and(|close| close.close_returned));
+            details["connection_close_success"] =
+                json!(close.as_ref().is_some_and(|close| close.close_success));
+            if let Some(close) = close {
+                details["connection_close"] = json!(close);
+            }
             details["cleanup_grace_seconds"] = json!(cleanup_budget.limit().as_secs_f64());
             details["cleanup_elapsed_seconds"] = json!(cleanup_budget.elapsed().as_secs_f64());
             details["external_state_known"] = json!(false);
@@ -5008,6 +5056,7 @@ fn finish_connection_failure(
     let confirmed = error.local_termination_confirmed;
     let attempts = error.attempts;
     let cleanup_elapsed = error.cleanup_elapsed;
+    let close = error.cleanup_close().cloned();
     let mut result = if overall_timeout {
         task_deadline_failure(
             deadline.expect("managed task deadline requires a cutoff"),
@@ -5036,6 +5085,9 @@ fn finish_connection_failure(
         details["local_termination_confirmed"] = json!(confirmed);
         details["cleanup_elapsed_seconds"] = json!(cleanup_elapsed.as_secs_f64());
         details["external_state_known"] = json!(false);
+        if let Some(close) = close {
+            details["connection_close"] = json!(close);
+        }
     }
     InitialConnectionResolution::Finished {
         result: Box::new(result),
@@ -5883,29 +5935,32 @@ pub trait TaskConnectionResolver: Send + Sync {
 
     /// Request closure of a timed-out task's connection without blocking the caller.
     ///
-    /// The returned receiver reports `true` only after local `close()` succeeds;
-    /// `false` means the resolver could not close the expected instance.
+    /// The returned handle distinguishes backend success, returned failure, pending
+    /// work, and unconfirmed completion. Observers share one terminal record.
     /// Resolvers with a connection cache should evict its entry before closing it.
     fn request_task_connection_close(
         &self,
-        _task: &dyn Task,
-        _hostname: &str,
+        task: &dyn Task,
+        hostname: &str,
         connection: Option<Arc<Mutex<dyn Connection>>>,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+    ) -> Option<ConnectionCloseHandle> {
         let connection = connection?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let key = task
+            .get_connection_key(hostname)
+            .unwrap_or_else(|| crate::inventory::ConnectionKey::new(hostname, ""));
+        let handle = ConnectionCloseHandle::new(&key, None, ConnectionCloseReason::TaskTimeout);
+        handle.request();
+        let worker = handle.clone();
         std::thread::spawn(move || {
-            let mut guard = connection.blocking_lock();
-            let closed = match guard.close() {
-                Ok(_) => true,
-                Err(error) => {
-                    log::warn!("connection close failed: {error}");
-                    false
-                }
-            };
-            let _ = sender.send(closed);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                connection.blocking_lock().close().map(|_| ())
+            })) {
+                Ok(result) => worker.complete(result),
+                Err(_) => worker
+                    .unconfirmed("connection close worker panicked; local cleanup is unconfirmed"),
+            }
         });
-        Some(receiver)
+        Some(handle)
     }
 
     /// Retire a timeout target after its execution authorization is revoked.
@@ -5916,7 +5971,7 @@ pub trait TaskConnectionResolver: Send + Sync {
         task: &dyn Task,
         hostname: &str,
         connection: Option<ConnectionHandle>,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+    ) -> Option<ConnectionCloseHandle> {
         let connection = connection?;
         connection.revoke();
         self.request_task_connection_close(task, hostname, Some(connection.legacy_connection()))
@@ -11250,14 +11305,77 @@ mod deadline_tests {
 
         fn request_task_connection_close(
             &self,
-            _task: &dyn Task,
-            _hostname: &str,
+            task: &dyn Task,
+            hostname: &str,
             connection: Option<Arc<Mutex<dyn Connection>>>,
-        ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        ) -> Option<ConnectionCloseHandle> {
             connection?;
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            let _ = sender.send(false);
-            Some(receiver)
+            let close = ConnectionCloseHandle::new(
+                &task.get_connection_key(hostname)?,
+                None,
+                ConnectionCloseReason::TaskTimeout,
+            );
+            close.unconfirmed("resolver refused closure");
+            Some(close)
+        }
+    }
+
+    #[derive(Default)]
+    struct FailedCleanupResolver {
+        replacements: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TaskConnectionResolver for FailedCleanupResolver {
+        async fn resolve_task_connection(
+            &self,
+            task: &dyn Task,
+            hostname: &str,
+            options: &ConnectionOpenOptions,
+        ) -> Result<Option<Arc<Mutex<dyn Connection>>>, crate::inventory::ConnectionOpenError>
+        {
+            RefusedCloseResolver
+                .resolve_task_connection(task, hostname, options)
+                .await
+        }
+
+        fn request_task_connection_close(
+            &self,
+            task: &dyn Task,
+            hostname: &str,
+            connection: Option<Arc<Mutex<dyn Connection>>>,
+        ) -> Option<ConnectionCloseHandle> {
+            connection?;
+            let close = ConnectionCloseHandle::new(
+                &task.get_connection_key(hostname)?,
+                None,
+                ConnectionCloseReason::TaskTimeout,
+            );
+            close.complete(Err("controlled backend close failure".into()));
+            Some(close)
+        }
+
+        async fn replace_task_connection_lease(
+            &self,
+            task: &dyn Task,
+            hostname: &str,
+            previous: Option<&ConnectionHandle>,
+        ) -> Result<Option<ConnectionLease>, crate::GenjaError> {
+            self.replacements.fetch_add(1, Ordering::SeqCst);
+            if let Some(previous) = previous {
+                previous.revoke();
+            }
+            let close = ConnectionCloseHandle::new(
+                &task.get_connection_key(hostname).unwrap(),
+                None,
+                ConnectionCloseReason::Replacement,
+            );
+            close.complete(Err("controlled backend close failure".into()));
+            let mut error = crate::inventory::ConnectionOpenError::from("retirement failed");
+            error.local_termination_confirmed = false;
+            error.cleanup_error = close.snapshot().error.clone();
+            error.cleanup_close = Some(Box::new(close.snapshot()));
+            Err(crate::GenjaError::ConnectionSetup(Box::new(error)))
         }
     }
 
@@ -11567,6 +11685,50 @@ mod deadline_tests {
         assert_eq!(details["connection_close_observed"], false);
         assert_eq!(details["external_state_known"], false);
         assert!(details["cleanup_elapsed_seconds"].as_f64().unwrap() < 5.0);
+    }
+
+    #[test]
+    fn timeout_keeps_original_failure_and_distinguishes_returned_close_error() {
+        let mut task = TimedTask::new("failed_close_on_timeout");
+        task.verification = Some(SessionVerificationConfig::new(1, 0));
+        task.start_delay = Duration::from_millis(80);
+        let results = run_task(
+            &TaskDefinition::new(task),
+            Some(&FailedCleanupResolver::default()),
+            Some(Duration::from_millis(10)),
+        );
+        let failure = results.host_result("router1").unwrap().failure().unwrap();
+        assert!(matches!(failure.kind(), TaskFailureKind::Timeout));
+        let details = failure.details().unwrap();
+        assert_eq!(details["connection_close_observed"], true);
+        assert_eq!(details["connection_close_success"], false);
+        assert_eq!(details["connection_close"]["state"], "failed");
+        assert_eq!(
+            details["connection_close"]["error"]["message"],
+            "controlled backend close failure"
+        );
+    }
+
+    #[test]
+    fn fresh_verification_stops_after_failed_retirement_and_preserves_diagnostic() {
+        let mut task = TimedTask::new("failed_retirement");
+        task.verification = Some(SessionVerificationConfig::new(3, 0));
+        task.result = HostTaskResult::passed(TaskSuccess::new().with_changed(true));
+        let resolver = FailedCleanupResolver::default();
+        let results = run_task(&TaskDefinition::new(task), Some(&resolver), None);
+        let failure = results.host_result("router1").unwrap().failure().unwrap();
+        let details = failure.details().unwrap();
+        assert_eq!(resolver.replacements.load(Ordering::SeqCst), 1);
+        assert_eq!(details["change_may_have_been_applied"], true);
+        assert_eq!(
+            details["connection_setup_error"]["message"],
+            "retirement failed"
+        );
+        assert_eq!(details["connection_close"]["reason"], "replacement");
+        assert_eq!(
+            details["connection_close"]["error"]["message"],
+            "controlled backend close failure"
+        );
     }
 
     #[test]
