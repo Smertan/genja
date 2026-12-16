@@ -491,6 +491,9 @@
 //! - raw serde JSON via [`TaskResults::to_raw_json_string`] and
 //!   [`TaskResults::to_raw_pretty_json_string`]
 //!
+//! Human-readable results use snake_case outcome keys such as `passed` and
+//! `failed`; raw serde results retain Rust variants such as `Passed` and `Failed`.
+//!
 //! # Task Metadata
 //!
 //! ## [`TaskSuccess`]
@@ -1297,6 +1300,7 @@ struct HostTaskResultHumanJson<'a> {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
 enum HostTaskOutcomeHumanJson<'a> {
     Passed(TaskSuccessHumanJson<'a>),
     PassedWithWarnings(TaskSuccessHumanJson<'a>),
@@ -1748,12 +1752,12 @@ impl TaskResults {
         self.duration_ns().map(format_duration_display)
     }
 
-    /// Serializes task results as compact human-readable JSON.
+    /// Serializes task results as compact human-readable JSON with snake_case outcomes.
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(&TaskResultsHumanJson::from(self))
     }
 
-    /// Serializes task results as pretty-printed human-readable JSON.
+    /// Serializes task results as pretty-printed human-readable JSON with snake_case outcomes.
     pub fn to_pretty_json_string(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(&TaskResultsHumanJson::from(self))
     }
@@ -10019,7 +10023,7 @@ mod tests {
         let json = results
             .to_json_string()
             .expect("human json should serialize passed-with-warnings");
-        assert!(json.contains("\"PassedWithWarnings\""));
+        assert!(json.contains("\"passed_with_warnings\""));
         assert!(json.contains("previous attempt may have skipped finalization"));
     }
 
@@ -10210,15 +10214,15 @@ mod tests {
             .to_json_string()
             .expect("human json should serialize host timing");
 
-        assert!(json.contains("\"router1\":{\"outcome\":{\"Passed\":{"));
+        assert!(json.contains("\"router1\":{\"outcome\":{\"passed\":{"));
         assert!(json.contains("\"summary\":\"ok\""));
         assert!(json.contains("\"execution_metadata\":{\"started_at\":\"1970-01-01T00:00:00Z\",\"finished_at\":\"1970-01-01T00:00:00Z\",\"duration\":\"2ms\",\"attempts\":1,\"retried\":false,\"retry_exhausted\":false,\"dry_run\":false,\"session_verification\":null}"));
-        assert!(json.contains("\"router2\":{\"outcome\":{\"Failed\":"));
+        assert!(json.contains("\"router2\":{\"outcome\":{\"failed\":"));
         assert!(json.contains("\"execution_metadata\":{\"started_at\":\"1970-01-01T00:00:00Z\",\"finished_at\":\"1970-01-01T00:00:00Z\",\"duration\":\"250us\",\"attempts\":1,\"retried\":false,\"retry_exhausted\":false,\"dry_run\":false,\"session_verification\":null}"));
-        assert!(json.contains("\"router3\":{\"outcome\":{\"Skipped\":{\"reason\":\"filtered\""));
-        assert!(json.contains("\"router3\":{\"outcome\":{\"Skipped\":{\"reason\":\"filtered\",\"message\":null}},\"execution_metadata\":{\"started_at\":null,\"finished_at\":null,\"duration\":null,\"attempts\":1,\"retried\":false,\"retry_exhausted\":false,\"dry_run\":false,\"session_verification\":null}}"));
-        assert!(!json.contains("\"Passed\":{\"result\":null,\"changed\":false,\"diff\":null,\"summary\":\"ok\",\"warnings\":[],\"messages\":[],\"metadata\":null,\"started_at\""));
-        assert!(!json.contains("\"Failed\":{\"kind\":\"Internal\",\"error_type\":\"genja_core::task::tests::TestTaskFailureError\",\"message\":\"task failure test error\",\"retryable\":false,\"details\":null,\"warnings\":[],\"messages\":[],\"started_at\""));
+        assert!(json.contains("\"router3\":{\"outcome\":{\"skipped\":{\"reason\":\"filtered\""));
+        assert!(json.contains("\"router3\":{\"outcome\":{\"skipped\":{\"reason\":\"filtered\",\"message\":null}},\"execution_metadata\":{\"started_at\":null,\"finished_at\":null,\"duration\":null,\"attempts\":1,\"retried\":false,\"retry_exhausted\":false,\"dry_run\":false,\"session_verification\":null}}"));
+        assert!(!json.contains("\"passed\":{\"result\":null,\"changed\":false,\"diff\":null,\"summary\":\"ok\",\"warnings\":[],\"messages\":[],\"metadata\":null,\"started_at\""));
+        assert!(!json.contains("\"failed\":{\"kind\":\"Internal\",\"error_type\":\"genja_core::task::tests::TestTaskFailureError\",\"message\":\"task failure test error\",\"retryable\":false,\"details\":null,\"warnings\":[],\"messages\":[],\"started_at\""));
         assert!(!json.contains("\"duration_ns\""));
         assert!(!json.contains("\"duration_ms\""));
     }

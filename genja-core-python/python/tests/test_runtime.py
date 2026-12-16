@@ -259,11 +259,11 @@ def test_genja_runtime_runs_python_task_definition():
     assert summary == {"passed": 2, "failed": 0, "skipped": 0, "total": 2}
     assert data["task_name"] == "runtime_backup"
     assert (
-        data["hosts"]["router1"]["outcome"]["Passed"]["summary"]
+        data["hosts"]["router1"]["outcome"]["passed"]["summary"]
         == "runtime handled 10.0.0.1"
     )
     assert (
-        data["hosts"]["router2"]["outcome"]["Passed"]["metadata"]["platform"] == "ios"
+        data["hosts"]["router2"]["outcome"]["passed"]["metadata"]["platform"] == "ios"
     )
 
 
@@ -283,7 +283,7 @@ def test_genja_runtime_run_task_async_awaits_async_python_task():
     assert results.skipped_hosts == []
     data = results.to_dict()
     assert (
-        data["hosts"]["router1"]["outcome"]["Passed"]["summary"]
+        data["hosts"]["router1"]["outcome"]["passed"]["summary"]
         == "async runtime handled 10.0.0.1"
     )
 
@@ -428,7 +428,7 @@ def test_task_results_to_dict_normalizes_non_raw_and_preserves_raw_shape():
     raw = results.to_dict(raw=True)
 
     assert (
-        normalized["hosts"]["router1"]["outcome"]["Passed"]["summary"]
+        normalized["hosts"]["router1"]["outcome"]["passed"]["summary"]
         == "runtime handled 10.0.0.1"
     )
     assert (
@@ -672,7 +672,7 @@ def test_genja_runtime_passes_python_connection_into_runtime_context():
     data = results.to_dict()
 
     assert results.passed_hosts == ["router1"], data["hosts"]["router1"]
-    assert data["hosts"]["router1"]["outcome"]["Passed"]["metadata"] == {
+    assert data["hosts"]["router1"]["outcome"]["passed"]["metadata"] == {
         "connection_alive": True,
         "connection_hostname": "router1",
     }
@@ -758,7 +758,7 @@ def test_genja_runtime_opens_python_connection_for_dry_run():
     assert calls == ["dry_run"]
     assert data["hosts"]["router1"]["execution_metadata"]["dry_run"] is True
     assert results.passed_hosts == ["router1"], data["hosts"]["router1"]
-    assert data["hosts"]["router1"]["outcome"]["Passed"]["metadata"] == {
+    assert data["hosts"]["router1"]["outcome"]["passed"]["metadata"] == {
         "connection_alive": True,
         "connection_hostname": "router1",
     }

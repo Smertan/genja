@@ -70,3 +70,111 @@ async fn no_instance_and_unconfirmed_completion_never_claim_a_returned_close() {
         ConnectionCloseState::Unconfirmed
     );
 }
+
+#[tokio::test]
+async fn concurrent_observers_share_each_terminal_outcome_without_lost_notifications() {
+    use std::sync::Arc;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for state in [
+            ConnectionCloseState::Closed,
+            ConnectionCloseState::Failed,
+            ConnectionCloseState::Unconfirmed,
+        ] {
+            let operation = ConnectionCloseOperation::new(
+                &ConnectionKey::new("many-observers", "ssh"),
+                Some(7),
+                ConnectionCloseReason::Replacement,
+            );
+            operation.request();
+            let close = operation.handle();
+            let before = close.snapshot();
+            let ready = Arc::new(tokio::sync::Barrier::new(17));
+            let mut observers = tokio::task::JoinSet::new();
+            for _ in 0..16 {
+                let close = close.clone();
+                let ready = ready.clone();
+                observers.spawn(async move {
+                    ready.wait().await;
+                    close.wait().await
+                });
+            }
+            ready.wait().await;
+            match state {
+                ConnectionCloseState::Closed => operation.complete(Ok(())),
+                ConnectionCloseState::Failed => operation.complete(Err("backend failed".into())),
+                ConnectionCloseState::Unconfirmed => {
+                    operation.unconfirmed("worker completion unknown")
+                }
+                _ => unreachable!(),
+            }
+            drop(operation);
+            let terminal = close.wait().await;
+            while let Some(observed) = observers.join_next().await {
+                assert_eq!(observed.unwrap(), terminal);
+            }
+            assert_eq!(before.state, ConnectionCloseState::Pending);
+            assert_eq!(terminal.state, state);
+            assert_eq!(
+                terminal.local_termination_confirmed(),
+                state == ConnectionCloseState::Closed
+            );
+            assert_eq!(close.snapshot(), terminal);
+        }
+    })
+    .await
+    .expect("all observers must see completion");
+}
+
+struct CleanupWarnings;
+
+static CLEANUP_WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static LOGGER: CleanupWarnings = CleanupWarnings;
+
+impl log::Log for CleanupWarnings {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() == log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        let message = record.args().to_string();
+        if record.level() == log::Level::Warn && message.contains("host=warning-once-host ") {
+            CLEANUP_WARNINGS.lock().unwrap().push(message);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+#[tokio::test]
+async fn failed_operation_logs_once_for_all_observers_and_completion_attempts() {
+    log::set_logger(&LOGGER).expect("this test binary installs one logger");
+    log::set_max_level(log::LevelFilter::Warn);
+    let operation = ConnectionCloseOperation::new(
+        &ConnectionKey::new("warning-once-host", "ssh"),
+        Some(9),
+        ConnectionCloseReason::TaskTimeout,
+    );
+    let observers: Vec<_> = (0..8).map(|_| operation.handle()).collect();
+    operation.complete(Err("controlled diagnostic".into()));
+    operation.complete(Ok(()));
+    operation.unconfirmed("late diagnostic must not replace the original");
+    drop(operation);
+    for observer in observers {
+        assert_eq!(
+            observer.wait().await.error.unwrap().message(),
+            "controlled diagnostic"
+        );
+    }
+    let warnings = CLEANUP_WARNINGS.lock().unwrap();
+    assert_eq!(warnings.len(), 1);
+    for expected in [
+        "plugin=ssh",
+        "generation=Some(9)",
+        "reason=TaskTimeout",
+        "state=Failed",
+        "error=controlled diagnostic",
+    ] {
+        assert!(warnings[0].contains(expected), "{}", warnings[0]);
+    }
+}

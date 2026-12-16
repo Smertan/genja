@@ -106,12 +106,16 @@ establish successful connection cleanup or the device outcome.
 See [Closing Errors](connection.md#closing-errors) for the plugin close contract.
 The [Result Formats](tasks.md#result-formats) examples show how to read these
 fields and initial-setup close snapshots through either API.
+Normalized results use `outcome.failed.details`; raw results use
+`outcome.Failed.details`.
 Other hosts continue normally. A host with unconfirmed local
 cleanup remains unavailable to later invocations on the same `Genja` runtime
 and its filtered views. This guard is separate from the connection cache;
 closing or evicting a cached connection does not clear an unconfirmed host.
 If cleanup is still unconfirmed when the grace period ends, that runtime keeps
 the host unavailable; it does not infer completion from elapsed time.
+Backend completion alone does not clear this host safety guard. Returned result
+snapshots retain the observations made within the cleanup budget.
 
 Tune this setting cautiously for backend latency. Longer observation can
 accommodate slow cleanup; shorter observation returns sooner but may leave

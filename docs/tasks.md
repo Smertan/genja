@@ -1532,10 +1532,21 @@ centralized result decoration. Tasks opt into them by plugin name:
 
 ## Result Formats
 
-Full results have two useful output shapes:
+Full results expose normalized and raw output:
 
-- normalized output: default, stable field names for reports and scripts
-- raw output: internal enum-shaped data for debugging and bridge/plugin code
+- normalized output: default, with lowercase outcome keys and display timestamps and durations
+- raw output: the underlying serialized timestamps and duration fields
+
+Both modes retain each host's `outcome` object. Normalized keys use snake_case;
+raw keys retain the Rust enum variant names. Connection cleanup fields have the
+same schema in both modes.
+
+| Normalized outcome key | Raw outcome key |
+| --- | --- |
+| `passed` | `Passed` |
+| `passed_with_warnings` | `PassedWithWarnings` |
+| `failed` | `Failed` |
+| `skipped` | `Skipped` |
 
 Per-host `execution_metadata` contains task timing, `attempts`, `retried`,
 `retry_exhausted`, and `dry_run` at the top level. Additional execution domains
@@ -1602,14 +1613,16 @@ Optional fields are omitted when inapplicable. Connection `recovered` and
 booleans, including false values. The connection summary records the last failure
 without a per-attempt history. Consumers can select `execution_metadata.connection` or individual
 nested fields when processing results, without parsing diagnostic text.
-Timeout and connection failure diagnostics are in `outcome.Failed.details`.
+Timeout and connection failure diagnostics are in `outcome.failed.details` in
+normalized output, or `outcome.Failed.details` in raw output.
 `connection.cleanup` describes initial setup observations; task execution cleanup
 is reported in the failure details.
 
 When closure is needed, `connection.cleanup.close` contains a snapshot of that
 instance's close operation. Connection setup, timeout, and failed fresh-session
 verification also expose an available snapshot in
-`outcome.Failed.details.connection_close`. These diagnostics preserve the original
+`outcome.failed.details.connection_close` in normalized output
+(`outcome.Failed.details.connection_close` in raw output). These diagnostics preserve the original
 execution failure and describe local connection cleanup:
 
 | Close field | Meaning |
@@ -1638,7 +1651,7 @@ These two top-level booleans describe task-timeout cleanup; inspect the nested
 snapshot's `close_returned` and `close_success` for other close observations.
 
 For successful local closure after a task timeout, the relevant fields in
-`outcome.Failed.details` look like this (other fields omitted):
+`outcome.failed.details` look like this (other fields omitted):
 
 ```json
 {
@@ -1749,11 +1762,11 @@ opens a working session. In that case,
     Python result helpers expose `to_dict()` for the JSON-compatible form
     consumed by the runtime.
 
-    Use raw output to access failure details under `outcome.Failed.details`:
+    Access normalized failure details under `outcome.failed.details`:
 
     ```python
-    host = results.to_dict(raw=True)["hosts"]["router1"]
-    failure = host.get("outcome", {}).get("Failed", {})
+    host = results.to_dict()["hosts"]["router1"]
+    failure = host.get("outcome", {}).get("failed", {})
     details = failure.get("details") or {}
 
     for field in (
@@ -1764,6 +1777,12 @@ opens a working session. In that case,
         if field in details:
             print(f"{field}: {details[field]}")
     ```
+
+    With `results.to_dict(raw=True)`, the corresponding outcome key is `Failed`.
+    `to_json()` uses the same normalized keys; `to_json(raw=True)` uses raw keys.
+    This switch belongs to `TaskResults`. An individual native
+    `HostTaskResult.to_dict()` uses Rust variant names, as do instance-level
+    processor callback payloads.
 
     Initial-setup close observations are also available in execution metadata,
     including cleanup from an opening attempt followed by successful recovery:
@@ -1778,37 +1797,21 @@ opens a working session. In that case,
             print("setup close error:", close["error"]["message"])
     ```
 
-Normalized output stores each host result with fields such as `status`,
-`summary`, `metadata`, and `messages`:
+In normalized output, success fields such as `summary`, `metadata`, and
+`messages` belong to the `outcome.passed` payload. Failure details belong to
+`outcome.failed.details`. This excerpt omits timing and execution metadata:
 
 ```json
 {
   "task_name": "collect_facts",
   "hosts": {
     "router1": {
-      "status": "passed",
-      "summary": "collected facts from 10.0.0.1",
-      "metadata": {
-        "platform": "ios"
-      }
-    }
-  },
-  "sub_tasks": {}
-}
-```
-
-Raw output preserves the underlying variant names, such as `Passed`,
-`PassedWithWarnings`, `Failed`, and `Skipped`:
-
-```json
-{
-  "task_name": "collect_facts",
-  "hosts": {
-    "router1": {
-      "Passed": {
-        "summary": "collected facts from 10.0.0.1",
-        "metadata": {
-          "platform": "ios"
+      "outcome": {
+        "passed": {
+          "summary": "collected facts from 10.0.0.1",
+          "metadata": {
+            "platform": "ios"
+          }
         }
       }
     }

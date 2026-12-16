@@ -308,7 +308,7 @@ class HostTaskResult:
         """Host result status as a lowercase string."""
         ...
     def to_dict(self) -> dict[str, Any]:
-        """Return the host task result as a dictionary."""
+        """Return native host serialization with Rust outcome names such as Failed."""
         ...
 
 class IdempotencyMode:
@@ -770,10 +770,11 @@ class TaskResults:
 
         Initial connection summaries survive success; deadline diagnostics also
         appear in failed-host details. Inapplicable connection fields are omitted.
+        Default outcome keys use snake_case, such as failed; raw=True retains Failed.
         """
         ...
     def to_json(self, *, raw: bool = False, pretty: bool = False) -> str:
-        """Return task results as JSON."""
+        """Return JSON with snake_case outcomes, or Rust variants with raw=True."""
         ...
 
 class Genja:

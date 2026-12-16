@@ -89,7 +89,7 @@ def test_runtime_run_task_async_executes_async_task():
     data = results.to_dict()
     assert (
         "async backup completed"
-        in data["hosts"]["router1"]["outcome"]["Passed"]["summary"]
+        in data["hosts"]["router1"]["outcome"]["passed"]["summary"]
     )
 
 
@@ -109,7 +109,7 @@ def test_runtime_run_task_async_handles_failures():
 
     data = results.to_dict()
     assert (
-        "async task failed" in data["hosts"]["router1"]["outcome"]["Failed"]["message"]
+        "async task failed" in data["hosts"]["router1"]["outcome"]["failed"]["message"]
     )
 
 
@@ -359,7 +359,7 @@ async def test_runtime_run_task_async_supports_dry_run():
     assert calls == ["dry_run_async"]
     assert results.passed_hosts == ["router1"]
     host_result = results.to_dict()["hosts"]["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["changed"] is True
     assert host_result["execution_metadata"]["dry_run"] is True
 
 
@@ -390,8 +390,8 @@ async def test_runtime_run_task_async_idempotent_converged_check_skips_start():
 
     assert calls == ["check_async"]
     assert results.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is False
-    assert host_result["outcome"]["Passed"]["summary"] == "10.0.0.1 already configured"
+    assert host_result["outcome"]["passed"]["changed"] is False
+    assert host_result["outcome"]["passed"]["summary"] == "10.0.0.1 already configured"
 
 
 @pytest.mark.asyncio
@@ -423,8 +423,8 @@ async def test_runtime_run_task_async_check_and_verify_reuses_check_hook():
 
     assert calls == ["check_async", "start_async", "check_async"]
     assert results.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
-    assert host_result["outcome"]["Passed"]["summary"] == "applied"
+    assert host_result["outcome"]["passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["summary"] == "applied"
 
 
 @pytest.mark.asyncio
@@ -461,7 +461,7 @@ async def test_runtime_run_task_async_dry_run_bypasses_idempotency_check():
 
     assert calls == ["dry_run_async"]
     assert results.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["changed"] is True
     assert host_result["execution_metadata"]["dry_run"] is True
 
 
@@ -485,7 +485,7 @@ def test_runtime_run_task_async_handles_exception_in_task():
     data = results.to_dict()
     assert (
         "something went wrong"
-        in data["hosts"]["router1"]["outcome"]["Failed"]["message"]
+        in data["hosts"]["router1"]["outcome"]["failed"]["message"]
     )
 
 
@@ -537,7 +537,7 @@ def test_runtime_task_timeout_observes_python_async_cancellation():
         )
 
     results = asyncio.run(run_case())
-    details = results.to_dict()["hosts"]["router1"]["outcome"]["Failed"]["details"]
+    details = results.to_dict()["hosts"]["router1"]["outcome"]["failed"]["details"]
     assert calls == ["10.0.0.1"]
     assert cancelled == ["10.0.0.1"]
     assert details["deadline_expired"] is True
@@ -663,7 +663,7 @@ def test_python_coroutine_still_running_after_grace_blocks_later_host_work():
         return results, later_result
 
     results, later_result = asyncio.run(run_case())
-    details = results[0].to_dict()["hosts"]["router1"]["outcome"]["Failed"]["details"]
+    details = results[0].to_dict()["hosts"]["router1"]["outcome"]["failed"]["details"]
     assert details["python_coroutine_completion_observed"] is False
     assert details["local_termination_confirmed"] is False
     assert results[1].skipped_hosts == ["router1"]

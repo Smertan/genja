@@ -15,10 +15,18 @@ struct Session {
     panic_on_close: bool,
     error_on_close: bool,
     opening_block: Option<Arc<OpeningBlock>>,
+    close_block: Option<Arc<CloseBlock>>,
+    close_return_key: Option<ConnectionKey>,
 }
 
 #[derive(Debug)]
 struct OpeningBlock {
+    entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+#[derive(Debug)]
+struct CloseBlock {
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
@@ -33,6 +41,8 @@ impl Connection for Session {
             panic_on_close: self.panic_on_close,
             error_on_close: self.error_on_close,
             opening_block: self.opening_block.clone(),
+            close_block: self.close_block.clone(),
+            close_return_key: self.close_return_key.clone(),
         })
     }
     fn is_alive(&self) -> bool {
@@ -48,12 +58,24 @@ impl Connection for Session {
     }
     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
         self.closes.fetch_add(1, Ordering::SeqCst);
+        if let Some(block) = &self.close_block {
+            let _ = block.entered.lock().unwrap().take().unwrap().send(());
+            block
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
         assert!(!self.panic_on_close, "controlled close panic");
         if self.error_on_close {
             return Err("controlled close failure".into());
         }
         self.alive = false;
-        Ok(self.key.clone())
+        Ok(self
+            .close_return_key
+            .clone()
+            .unwrap_or_else(|| self.key.clone()))
     }
 }
 
@@ -75,6 +97,8 @@ fn setup_with_close(
             panic_on_close,
             error_on_close,
             opening_block: None,
+            close_block: None,
+            close_return_key: None,
         })) as Arc<Mutex<dyn Connection>>)
     }));
     let pool = manager.managed_pool();
@@ -351,6 +375,12 @@ async fn parameter_change_waits_for_existing_execution_and_opens_a_new_generatio
     assert_eq!(closes.load(Ordering::SeqCst), 0);
     drop(first);
     let new = replacement.await.unwrap().unwrap();
+    let retired = pool.request_close(old.clone()).wait().await;
+    assert_eq!(
+        retired.reason,
+        genja_core::inventory::ConnectionCloseReason::ParameterChange
+    );
+    assert_eq!(retired.generation, Some(old.generation()));
     assert_ne!(old.generation(), new.handle().generation());
     assert_eq!(closes.load(Ordering::SeqCst), 1);
 }
@@ -481,6 +511,8 @@ async fn dropped_replacement_retains_ownership_until_its_unaccepted_session_clos
             panic_on_close: false,
             error_on_close: false,
             opening_block: (creation == 2).then(|| block.clone()),
+            close_block: None,
+            close_return_key: None,
         })) as Arc<Mutex<dyn Connection>>)
     }));
     let pool = manager.managed_pool();
@@ -556,4 +588,210 @@ async fn close_panic_fences_the_generation_and_does_not_repeat_close() {
         .unwrap_err();
     assert!(!error.local_termination_confirmed());
     assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unhealthy_cached_session_retains_first_reason_until_active_lease_releases() {
+    use genja_core::inventory::{ConnectionCloseReason, ConnectionCloseState};
+    use std::time::{Duration, Instant};
+
+    let closes = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let created = sessions.clone();
+    let count = closes.clone();
+    let manager = ConnectionManager::with_connection_factory(Arc::new(move |key| {
+        let session = Arc::new(Mutex::new(Session {
+            key: key.clone(),
+            alive: false,
+            closes: count.clone(),
+            panic_on_close: false,
+            error_on_close: false,
+            opening_block: None,
+            close_block: None,
+            close_return_key: None,
+        }));
+        created.lock().unwrap().push(session.clone());
+        Some(session as Arc<Mutex<dyn Connection>>)
+    }));
+    let pool = manager.managed_pool();
+    let key = ConnectionKey::new("unhealthy-router", "ssh");
+    let run = ConnectionRun::new();
+    let lease = pool
+        .acquire(&key, &params(), &ConnectionOpenOptions::default(), &run)
+        .await
+        .unwrap()
+        .unwrap();
+    let old = lease.handle();
+    let backend = sessions.lock().unwrap()[0].clone();
+    backend.lock().await.alive = false;
+    let error = pool
+        .acquire(
+            &key,
+            &params(),
+            &ConnectionOpenOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(10)),
+                ..Default::default()
+            },
+            &run,
+        )
+        .await
+        .unwrap_err();
+    let pending = error.cleanup_close().unwrap();
+    assert!(error.task_deadline_expired());
+    assert_eq!(pending.reason, ConnectionCloseReason::Unhealthy);
+    assert_eq!(pending.state, ConnectionCloseState::Pending);
+    assert!(pending.deferred_active_use);
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    let close = pool.request_close(old.clone());
+    drop(lease);
+    let completed = tokio::time::timeout(Duration::from_secs(5), close.wait())
+        .await
+        .unwrap();
+    assert_eq!(completed.reason, ConnectionCloseReason::Unhealthy);
+    assert_eq!(completed.state, ConnectionCloseState::Closed);
+    assert_eq!(completed.generation, Some(old.generation()));
+    let fresh = pool
+        .acquire(&key, &params(), &ConnectionOpenOptions::default(), &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(fresh.handle().generation(), old.generation());
+    assert_eq!(sessions.lock().unwrap().len(), 2);
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn blocked_close_keeps_one_owner_across_cancellation_deadlines_and_late_completion() {
+    use genja_core::inventory::{ConnectionCloseReason, ConnectionCloseState};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    for outcome in [
+        ConnectionCloseState::Closed,
+        ConnectionCloseState::Failed,
+        ConnectionCloseState::Unconfirmed,
+    ] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let closes = Arc::new(AtomicUsize::new(0));
+            let first_instance = Arc::new(AtomicBool::new(true));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let block = Arc::new(CloseBlock {
+                entered: std::sync::Mutex::new(Some(entered_tx)),
+                release: std::sync::Mutex::new(release_rx),
+            });
+            let close_count = closes.clone();
+            let manager = ConnectionManager::with_connection_factory(Arc::new(move |key| {
+                let controlled =
+                    key.hostname == "router1" && first_instance.swap(false, Ordering::SeqCst);
+                Some(Arc::new(Mutex::new(Session {
+                    key: key.clone(),
+                    alive: false,
+                    closes: close_count.clone(),
+                    panic_on_close: outcome == ConnectionCloseState::Unconfirmed,
+                    error_on_close: outcome == ConnectionCloseState::Failed,
+                    opening_block: None,
+                    close_block: controlled.then(|| block.clone()),
+                    // A backend-returned key must never select another cache slot.
+                    close_return_key: controlled.then(|| ConnectionKey::new("router2", "ssh")),
+                })) as Arc<Mutex<dyn Connection>>)
+            }));
+            let pool = manager.managed_pool();
+            let run = ConnectionRun::new();
+            let key = ConnectionKey::new("router1", "ssh");
+            let options = ConnectionOpenOptions::default();
+            let lease = pool
+                .acquire(&key, &params(), &options, &run)
+                .await
+                .unwrap()
+                .unwrap();
+            let old = lease.handle();
+            let close = pool.request_close(old.clone());
+            entered_rx.await.unwrap();
+            let pending = close.snapshot();
+            assert_eq!(pending.state, ConnectionCloseState::Pending);
+            assert!(pending.close_requested);
+            assert!(!pending.close_returned);
+            assert!(!pending.deferred_active_use);
+            assert!(old.lock().await.is_err());
+
+            // Poll and cancel an admitted observer while the backend remains blocked.
+            {
+                let waiting = close.wait();
+                tokio::pin!(waiting);
+                tokio::select! {
+                    biased;
+                    _ = &mut waiting => panic!("backend close is blocked"),
+                    _ = std::future::ready(()) => {}
+                }
+            }
+            let again = pool.request_close(old.clone());
+            let deadline = ConnectionOpenOptions {
+                deadline: Some(Instant::now() + Duration::from_millis(10)),
+                ..Default::default()
+            };
+            let error = pool
+                .acquire(&key, &params(), &deadline, &run)
+                .await
+                .unwrap_err();
+            assert!(error.task_deadline_expired());
+            assert!(!error.local_termination_confirmed());
+            assert_eq!(
+                error.cleanup_close().unwrap().state,
+                ConnectionCloseState::Pending
+            );
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+
+            let other_key = ConnectionKey::new("router2", "ssh");
+            let other = pool
+                .acquire(&other_key, &params(), &options, &run)
+                .await
+                .unwrap()
+                .unwrap();
+            let other_generation = other.handle().generation();
+            assert!(other.handle().lock().await.unwrap().is_alive());
+            release_tx.send(()).unwrap();
+            let completed = close.wait().await;
+            assert_eq!(completed, again.wait().await);
+            assert_eq!(completed.state, outcome);
+            assert_eq!(completed.reason, ConnectionCloseReason::TaskTimeout);
+            assert_eq!(
+                completed.close_returned,
+                outcome != ConnectionCloseState::Unconfirmed
+            );
+            assert_eq!(
+                completed.close_success,
+                outcome == ConnectionCloseState::Closed
+            );
+            assert_eq!(pending.state, ConnectionCloseState::Pending);
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+            let other_again = pool
+                .acquire(&other_key, &params(), &options, &run)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(other_generation, other_again.handle().generation());
+
+            if outcome == ConnectionCloseState::Closed {
+                let fresh = pool
+                    .acquire(&key, &params(), &options, &run)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(fresh.handle().generation(), old.generation());
+                assert_eq!(pool.request_close(old).wait().await, completed);
+                assert!(fresh.handle().lock().await.unwrap().is_alive());
+            } else {
+                let error = pool
+                    .acquire(&key, &params(), &options, &run)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.cleanup_close().unwrap(), &completed);
+                assert_eq!(pool.request_close(old).wait().await, completed);
+            }
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+        })
+        .await
+        .expect("blocked close regression must finish");
+    }
 }

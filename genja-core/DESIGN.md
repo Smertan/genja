@@ -2,10 +2,9 @@
 
 ## Connection Lifetime Implementation Target (#178)
 
-Status: phase-two lease foundation validated, including maintainer-run Python
-tests. Phase-3.1 fallible close APIs and phase-3.2 shared close outcomes are
-implemented; their Python execution
-validation requires a maintainer run. The shared
+Status: phase-two leases and phase-3.1/3.2 close contracts are validated, including
+maintainer-run Python tests. Phase-3.3 regression coverage, normalized output,
+and documentation review are validated, including maintainer-run Python tests. The shared
 runtime/API contract lives in
 [Connection lifetime contract](../docs/design/connection-lifetime-contract.md).
 
@@ -50,6 +49,12 @@ Opening, task-timeout, and failed-verification result diagnostics retain snapsho
 and primary errors. Unsafe retirement stops replacement attempts. Invocation
 cleanup reports and normal run finalization remain later work.
 
+Normalized `TaskResults` exports use snake_case outcome keys in the private human
+JSON view; native `HostTaskOutcome` and raw serde exports retain Rust variant
+names. The Python default exporter preserves this normalized contract and its
+input reader accepts either casing. Closure metadata is independent of the
+outcome key spelling and retains its complete snapshot in either format.
+
 High-level task-host lease ownership spans retries and checks and ends before
 subtasks execute. Context/handle clones do not extend authorization. Opening keeps
 the existing #177 worker ownership, with no new outer timeout around its cleanup.
@@ -62,7 +67,7 @@ tokens do not extend authorization for new commands after the task lease ends.
 
 ### Managed Connection Entry Flow
 
-This diagram describes the implemented phase-two entry path. Each high-level
+This diagram describes the implemented managed entry path. Each high-level
 invocation creates one run identity. Only a host execution that actually requests
 a connection acquires a lease; queued hosts do not enter this acquisition path.
 
@@ -120,7 +125,7 @@ flowchart TD
     Command --> Unlock["Release mutex, then release operation usage"]
 
     Finish["Task-host execution ends or its owner is dropped"] --> Revoke["Release lease and revoke its cloned handles"]
-    Revoke --> Cached["Eligible session remains cached; no automatic close in phase two"]
+    Revoke --> Cached["Eligible session remains cached; usage release alone does not close it"]
 
     Request["Timeout or explicit retirement request"] --> Fence["Mark generation retiring and revoke requesting execution access"]
     Fence --> Unused{"All leases and admitted work released?"}
@@ -129,9 +134,12 @@ flowchart TD
     Unlock -.->|Usage released| Unused
     Revoke -.->|Lease released| Unused
     Unused -->|Yes| Close["One owned worker calls backend close"]
-    Close --> Confirmed{"Local close confirmed?"}
-    Confirmed -->|Yes| Remove["Remove only the expected generation"]
-    Confirmed -->|No| Quarantine["Keep generation unavailable; report unconfirmed cleanup"]
+    Close --> Outcome{"Local close outcome?"}
+    Outcome -->|Success| Remove["Remove expected generation; publish closed"]
+    Outcome -->|Error returned| Failed["Publish failed with diagnostic; keep generation unavailable"]
+    Outcome -->|Still running| Pending["Snapshot pending; owned worker continues"]
+    Outcome -->|Worker panic| Unconfirmed["Publish unconfirmed; keep generation unavailable"]
+    Pending -.->|Late completion| Outcome
 ```
 
 The release arrows into the retirement check represent progress for an already

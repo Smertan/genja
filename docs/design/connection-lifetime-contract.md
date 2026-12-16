@@ -1,13 +1,12 @@
 # Connection lifetime contract (#178)
 
 Status: phase-two leases, phase-3.1 fallible close APIs, and phase-3.2 shared close
-outcomes and execution diagnostics are implemented.
-Generation-aware managed entries, run identity, task-host leases, and
-admitted-operation guards are wired into Rust and Python execution. Phase-two
-Rust and maintainer-run Python tests pass. Phase-3.1/3.2 Python execution tests
-require another maintainer run. Idle settings, automatic run finalization, shutdown
-APIs, and invocation cleanup reports below remain implementation targets and are not current
-runtime behavior.
+outcomes are implemented and validated, including maintainer-run Python tests.
+Phase 3.3 lifecycle regressions, normalized outcome naming, and documentation
+review are validated, including maintainer-run Python tests. Generation-aware entries, run
+identity, leases, operation guards, and close diagnostics are wired into both
+APIs. Idle settings, automatic run finalization, shutdown APIs, and invocation
+cleanup reports remain implementation targets, not current runtime behavior.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -342,10 +341,11 @@ Document device-side session timeouts as a separate operational safeguard.
    (implemented and validated, including maintainer-run Python tests).
 3. Unify fallible closure, invalidation, timeout cleanup, and fresh replacement.
    - 3.1: fallible core/plugin close APIs, Python error preservation, adapter and
-     implementation migration (implemented; Python execution validation pending).
+     implementation migration (implemented and validated).
    - 3.2: shared lifecycle close outcomes and structured diagnostics integration
-     (implemented; Python execution validation pending).
-   - 3.3: broader lifecycle regression coverage and documentation review.
+     (implemented and validated, including maintainer-run Python tests).
+   - 3.3: broader lifecycle regression coverage and documentation review
+     (implemented and validated, including maintainer-run Python tests).
 4. Add settings, idle expiry, optional independent capacity, and maintenance ownership.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
    Python context exit.
@@ -413,8 +413,8 @@ entries as behavior lands; do not publish proposed settings as working features.
 - `genja-core-python/src/plugin_manager.rs`: bridge tests cover synchronous and
   awaited key-instance success, rejection of dictionaries, `None`, and invalid returns,
   exceptions with traceback and
-  chained causes, missing instances, and factory placeholders. Execution requires
-  maintainer-run `pdm run test` and `pdm run test-rust` outside the harness.
+  chained causes, missing instances, and factory placeholders. Maintainer-run
+  `pdm run test` and `pdm run test-rust` passed after phase 3.2.
 - Workspace Rust tests, base-crate build without optional features, formatting,
   clippy, Python lint/type/API-documentation checks, and the documentation build
   validate the stage. Shared close records and execution diagnostics land in phase 3.2.
@@ -432,4 +432,35 @@ entries as behavior lands; do not publish proposed settings as working features.
   close errors, and stop fresh-session attempts after unsafe retirement.
 - Python tests cover sync/async close failures and invalid returns in structured
   results while preserving original opening diagnostics and traceback/causes.
-  Maintainer-run Python test commands remain required outside the harness.
+  Maintainer-run `pdm run test` and `pdm run test-rust` passed.
+
+### Phase-3.3 validation evidence
+
+- Controlled backend-close barriers cover late success, failure, and panic,
+  canceled observers, repeated requests, and acquisition deadlines. One close
+  owns each retired instance while unrelated host keys remain usable. A returned
+  backend key cannot remove another host's entry, and stale-generation requests
+  cannot close a newer instance.
+- Unhealthy-session and parameter-change tests retain the first retirement reason
+  while later timeout observers join it. Active leases defer closure and failed
+  or unconfirmed completion prevents replacement.
+- Sixteen concurrent observers receive the same terminal result without lost
+  notification. Repeated completion and owner drop preserve the terminal record;
+  log capture verifies one failure warning across observers and completion attempts.
+- Python tests compare close snapshots in raw and formatted output, retain passed
+  outcomes after opening recovery, and check blocked sync/async close with late
+  success or error. Backend completion alone does not clear a host safety guard
+  or rewrite observations already returned to the caller.
+- Normalized `TaskResults` JSON uses snake_case outcome variants (`passed`,
+  `passed_with_warnings`, `failed`, `skipped`) in both APIs, including subtasks.
+  This makes normalized field access explicit and consistent without changing
+  native Rust enum names. Raw JSON retains the native variants. Python result
+  readers accept both forms for processor/task-result round trips. Cleanup
+  diagnostics retain their fields and values across these output modes.
+- Rust format tests cover all four outcomes, nesting, pretty/compact output,
+  and original failure/close diagnostics. Python tests and bridge fixtures cover
+  default lowercase output, raw native variants, and both accepted input forms.
+- Maintainer-run `pdm run test` and `pdm run test-rust` passed against the final
+  lifecycle regressions and normalized outcome changes. Workspace Rust tests,
+  the no-default-features build, clippy, formatting, Python lint/type/stub checks,
+  and the documentation build also pass.

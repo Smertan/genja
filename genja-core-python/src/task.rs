@@ -604,6 +604,8 @@ impl PyHostTaskResult {
         self.inner.status()
     }
 
+    /// Return native host serialization with Rust outcome names, such as `Failed`.
+    /// Full `TaskResults` exporters provide the normalized/raw output switch.
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let value = host_task_result_to_json(&self.inner);
         json_value_to_py(py, &value)
@@ -1722,6 +1724,8 @@ impl PyTaskResults {
     /// remain in the failed host's `details` object in both output modes.
     /// Initial connection summaries appear under `execution_metadata.connection`
     /// for successful and failed setup; inapplicable optional diagnostics are omitted.
+    /// Default output uses snake_case outcome keys such as `failed`; `raw=True`
+    /// retains Rust variant names such as `Failed`.
     #[pyo3(signature = (*, raw=false))]
     fn to_dict(&self, py: Python<'_>, raw: bool) -> PyResult<Py<PyAny>> {
         let dumped = if raw {
@@ -1742,6 +1746,7 @@ impl PyTaskResults {
         json_value_to_py(py, &value)
     }
 
+    /// Return JSON with snake_case outcomes by default or Rust variants with `raw=True`.
     #[pyo3(signature = (*, raw=false, pretty=false))]
     fn to_json(&self, raw: bool, pretty: bool) -> PyResult<String> {
         let dumped = match (raw, pretty) {
@@ -2054,19 +2059,22 @@ fn host_task_result_from_payload(value: &Value) -> PyResult<HostTaskResult> {
         return host_task_result_from_payload(outcome);
     }
 
-    let result_value = if let Some(passed) = value.get("Passed") {
+    let result_value = if let Some(passed) = value.get("passed").or_else(|| value.get("Passed")) {
         let mut tagged = passed.clone();
         tagged["status"] = Value::String("passed".to_string());
         tagged
-    } else if let Some(passed_with_warnings) = value.get("PassedWithWarnings") {
+    } else if let Some(passed_with_warnings) = value
+        .get("passed_with_warnings")
+        .or_else(|| value.get("PassedWithWarnings"))
+    {
         let mut tagged = passed_with_warnings.clone();
         tagged["status"] = Value::String("passed_with_warnings".to_string());
         tagged
-    } else if let Some(failed) = value.get("Failed") {
+    } else if let Some(failed) = value.get("failed").or_else(|| value.get("Failed")) {
         let mut tagged = failed.clone();
         tagged["status"] = Value::String("failed".to_string());
         tagged
-    } else if let Some(skipped) = value.get("Skipped") {
+    } else if let Some(skipped) = value.get("skipped").or_else(|| value.get("Skipped")) {
         let mut tagged = skipped.clone();
         tagged["status"] = Value::String("skipped".to_string());
         tagged
@@ -2245,6 +2253,12 @@ fn normalize_task_results_json(value: &Value) -> Value {
             .map(|(hostname, result)| {
                 let normalized_result = host_task_result_from_payload(result).map(|host_result| {
                     let mut normalized_result = host_task_result_to_json(&host_result);
+                    let payload = normalized_result["outcome"]
+                        .as_object()
+                        .and_then(|outcome| outcome.values().next())
+                        .cloned()
+                        .expect("serialized host outcome has one variant");
+                    normalized_result["outcome"] = json!({host_result.status(): payload});
                     if let Some(execution_metadata) = result
                         .get("execution_metadata")
                         .or_else(|| result.get("execution_metadata_raw"))
@@ -3212,6 +3226,55 @@ mod tests {
         }
 
         type_fn.call1((name, bases, attrs))
+    }
+
+    #[test]
+    fn normalized_results_use_snake_case_and_accept_both_input_shapes() {
+        for (lower, rust, payload) in [
+            ("passed", "Passed", json!({"summary": "ok"})),
+            (
+                "passed_with_warnings",
+                "PassedWithWarnings",
+                json!({"warnings": ["check state"]}),
+            ),
+            (
+                "failed",
+                "Failed",
+                json!({"message": "original failure", "details": {"connection_close": {"state": "failed", "error": {"message": "close failed"}}}}),
+            ),
+            ("skipped", "Skipped", json!({"reason": "unavailable"})),
+        ] {
+            for key in [lower, rust] {
+                let host = json!({"outcome": {key: payload.clone()}, "execution_metadata": {"connection": {"attempts": 1}}});
+                let input = json!({"task_name": "formats", "hosts": {"router1": host.clone()}, "sub_tasks": {"child": {"task_name": "child", "hosts": {"router1": host}}}});
+                let parsed = json_to_task_results(&input).unwrap();
+                assert_eq!(parsed.host_result("router1").unwrap().status(), lower);
+                assert_eq!(
+                    parsed
+                        .sub_task("child")
+                        .unwrap()
+                        .host_result("router1")
+                        .unwrap()
+                        .status(),
+                    lower
+                );
+                let normalized = normalize_task_results_json(&input);
+                for node in [&normalized, &normalized["sub_tasks"]["child"]] {
+                    assert!(node["hosts"]["router1"]["outcome"].get(lower).is_some());
+                    assert!(node["hosts"]["router1"]["outcome"].get(rust).is_none());
+                    assert_eq!(
+                        node["hosts"]["router1"]["execution_metadata"],
+                        input["hosts"]["router1"]["execution_metadata"]
+                    );
+                    if lower == "failed" {
+                        assert_eq!(
+                            node["hosts"]["router1"]["outcome"][lower]["details"],
+                            payload["details"]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Compare only metadata keys so the synthetic Rust-built task classes stay

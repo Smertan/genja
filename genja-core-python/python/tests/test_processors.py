@@ -28,7 +28,7 @@ def test_plugin_manager_register_plugin_executes_python_processor():
     data = results.to_dict()
 
     assert data["summary"] == "processed by audit"
-    assert data["hosts"]["router1"]["outcome"]["Passed"]["metadata"] == {
+    assert data["hosts"]["router1"]["outcome"]["passed"]["metadata"] == {
         "platform": "ios",
         "processor": "audit",
         "hostname": "router1",
@@ -82,6 +82,6 @@ def test_plugin_manager_loads_python_processors_from_pyproject(tmp_path):
 
     data = results.to_dict()
     assert (
-        data["hosts"]["router1"]["outcome"]["Passed"]["metadata"]["loaded_from"]
+        data["hosts"]["router1"]["outcome"]["passed"]["metadata"]["loaded_from"]
         == "pyproject"
     )
