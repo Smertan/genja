@@ -20,8 +20,9 @@ def make_runtime(plugin, settings=None):
 
 @pytest.mark.parametrize("async_close", [False, True])
 @pytest.mark.parametrize("fail_close", [False, True])
-def test_configured_idle_expiry_closes_python_sessions_in_background(
-    async_close, fail_close
+@pytest.mark.parametrize("reason", ["idle_expiry", "idle_capacity"])
+def test_configured_idle_maintenance_closes_python_sessions_in_background(
+    async_close, fail_close, reason
 ):
     closed = threading.Event()
     closes = []
@@ -67,7 +68,16 @@ def test_configured_idle_expiry_closes_python_sessions_in_background(
             return TaskSuccessResult()
 
     runtime = make_runtime(
-        Plugin(), genja.Settings(core=genja.CoreConfig(connection_idle_timeout=0.05))
+        Plugin(),
+        genja.Settings(
+            core=genja.CoreConfig(
+                **(
+                    {"connection_idle_timeout": 0.05}
+                    if reason == "idle_expiry"
+                    else {"max_idle_connections": 0}
+                )
+            )
+        ),
     )
     results = runtime.run_task(Read)
     assert results.host_summary()["passed"] == 1
@@ -80,8 +90,61 @@ def test_configured_idle_expiry_closes_python_sessions_in_background(
         later = runtime.run_task(Read).to_dict()["hosts"]["router1"]
         assert "failed" in later["outcome"]
         close = later["execution_metadata"]["connection"]["cleanup"]["close"]
-        assert close["reason"] == "idle_expiry"
+        assert close["reason"] == reason
         assert "idle close failed" in close["error"]["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workers", [1, 4])
+async def test_python_idle_capacity_is_shared_across_hosts_independently_of_workers(
+    workers,
+):
+    closed = threading.Event()
+    keys = []
+
+    class Session:
+        def __init__(self, key):
+            self.key = key
+
+        def open(self, params):
+            pass
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            keys.append(self.key)
+            closed.set()
+            return self.key
+
+    class Plugin:
+        name = "ssh"
+        group = "ConnectionPlugin"
+
+        def create(self, key):
+            return Session(key)
+
+    @task(name="capacity_read", connection_plugin_name="ssh")
+    class Read:
+        def start(self, task, host, context):
+            assert context.connection() is not None
+            return TaskSuccessResult()
+
+    plugins = genja.PluginManager()
+    plugins.register_plugin(Plugin())
+    runtime = genja.Genja.from_hosts(
+        {"router1": Host(hostname="192.0.2.1"), "router2": Host(hostname="192.0.2.2")},
+        settings=genja.Settings(
+            core=genja.CoreConfig(max_idle_connections=1),
+            runner=genja.RunnerConfig(plugin="threaded", worker_count=workers),
+        ),
+        plugin_manager=plugins,
+    )
+    results = await runtime.run_task_async(Read)
+    assert results.host_summary()["passed"] == 2
+    assert await asyncio.to_thread(closed.wait, 3)
+    assert len(keys) == 1
+    assert runtime.settings().core.connection_idle_timeout is None
 
 
 def test_connection_retained_by_python_task_expires_after_execution():

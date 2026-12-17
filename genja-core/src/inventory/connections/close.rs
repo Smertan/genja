@@ -24,6 +24,8 @@ pub enum ConnectionCloseReason {
     AbandonedReplacement,
     /// A configured idle timeout elapsed after final usage release.
     IdleExpiry,
+    /// The configured maximum retained idle connection count was exceeded.
+    IdleCapacity,
 }
 
 /// State observed for one close operation; no state proves remote termination.

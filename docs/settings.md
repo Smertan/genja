@@ -354,10 +354,12 @@ and running operations keep the connection active and prevent idle expiry.
 Long tasks retain their connection even while they send no commands. Acquisition
 clears the idle timestamp. Expiry runs during unrelated host work and uses the
 shared retirement path; failed or unconfirmed
-closure prevents reuse. Null disables expiry and starts no maintenance service.
+closure prevents reuse. Null disables time-based expiry. Maintenance starts when
+either an idle timeout or an idle count limit is configured; with both null,
+no maintenance service starts.
 
-Capacity eviction and automatic end-of-run cleanup are not enabled by these
-settings yet. The capacity and cross-run values are stored and validated.
+Automatic end-of-run cleanup and run-finalization retention are not enabled by
+these settings yet. The cross-run value is stored and validated.
 
 See [Managed Connection Lifecycle](connection.md#managed-connection-lifecycle)
 for the sequence from acquisition and lease protection through idle expiry and closure.
@@ -370,7 +372,24 @@ range are rejected. Booleans and numeric strings are rejected.
 `max_idle_connections` accepts a nonnegative integer or null. Null requests no
 count limit; zero requests no idle retention. Fractional values, including `1.0`,
 booleans, numeric strings, and counts exceeding the platform's unsigned pointer
-size are rejected. This limit is independent of runner worker count.
+size are rejected. This limit applies per shared connection manager, independently
+of runner worker count and `connection_idle_timeout`. It also works when time-based
+expiry is disabled. Active leases, operations, and opening connections do not
+count toward it.
+
+When the idle count exceeds `core.max_idle_connections`, maintenance selects the
+oldest idle connections and rechecks their generation, idle period, and usage
+before requesting closure. Retiring connections stop counting immediately;
+backend closure can finish later. With zero, final usage release makes a connection
+eligible for closure without an idle waiting interval. This is asynchronous and
+does not interrupt active work or limit total simultaneous connections.
+
+For example, a limit of 100 with 120 idle connections selects the 20 oldest idle
+instances for retirement. Reacquisition removes a connection from idle capacity,
+and its next idle period starts at the end of that new usage. Expired instances
+are selected before capacity eviction. A busy oldest connection defers capacity
+selection until its lifecycle work releases access; younger idle connections
+are retained while that selection waits.
 
 `reuse_connections_across_runs` accepts a boolean and defaults to false. Enabling
 it requires a positive `connection_idle_timeout`. Omitted fields use the defaults
@@ -409,7 +428,7 @@ This policy covers the three retention fields independently of runner selection.
     Invalid timeout values panic at the setter; requesting cross-run reuse
     without a positive timeout panics at `build()`.
 
-    With idle expiry enabled, reuse requires the same Tokio runtime that opened
+    With idle expiry or an idle count limit enabled, reuse requires the same Tokio runtime that opened
     the connection. Keep one persistent runtime for repeated async invocations.
     Synchronous invocations create temporary runtimes; a later invocation cannot
     reuse their still-cached idle-managed sessions and returns an error until they

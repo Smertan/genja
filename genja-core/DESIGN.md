@@ -14,8 +14,8 @@ Defaults are `None`, `None`, and `false`. Cross-run reuse requires positive idle
 expiry. Python uses seconds and optional integers; file loading preserves numeric
 types, including unsigned counts above `i64::MAX`, before strict field validation.
 Numeric strings and booleans cannot silently become retention durations or counts.
-Settings snapshots survive runner changes and filtered views. Capacity eviction
-and automatic run finalization are later implementation work.
+Settings snapshots survive runner changes and filtered views. Automatic run
+finalization is later implementation work.
 
 Phase 4.2 records each generation's `idle_since` and `idle_epoch` under the usage
 mutex. The final lease or operation release starts an idle interval only when
@@ -210,11 +210,11 @@ Phase 4.3 binds one immutable policy to each shared pool. Configured constructor
 bind it immediately; other paths validate it before execution. Direct pool users
 configure before acquisition, which otherwise binds defaults. Matching settings
 are idempotent; conflicts across shared inventories/views fail without mutation.
-The identity includes idle timeout, capacity, and cross-run reuse, although only
-idle expiry is applied at this stage.
+The identity includes idle timeout, capacity, and cross-run reuse. Idle expiry and
+capacity are applied; run-finalization retention remains later work.
 
-A positive timeout starts one manager-owned thread and a dedicated Tokio runtime;
-disabled expiry starts neither. Usage changes signal a generation-counted condition
+A positive timeout or configured count limit starts one manager-owned thread and
+a dedicated Tokio runtime; disabling both starts neither. Usage changes signal a generation-counted condition
 variable. The worker snapshots its wake epoch before scanning, then waits until
 the next deadline or a state change, preventing lost wakeups. It holds only a weak
 pool reference while waiting. Pool destruction sets the explicit stop flag and
@@ -223,20 +223,21 @@ retirement workers retain their existing independent completion responsibility.
 
 ```mermaid
 flowchart TD
-    Policy["Bind immutable retention policy"] --> Enabled{"Positive idle timeout?"}
+    Policy["Bind immutable retention policy"] --> Enabled{"Timeout or count limit configured?"}
     Enabled -->|No| Disabled["No maintenance service"]
     Enabled -->|Yes| Service["Start owned thread and Tokio runtime"]
     Service --> Scan["Upgrade weak pool; snapshot idle epochs and deadlines"]
     Scan --> Due{"Deadline reached?"}
-    Due -->|No| Wait["Release pool; wait for earliest deadline or usage change"]
+    Due -->|No| Capacity["Apply configured idle capacity after expiry selection"]
+    Capacity --> Wait["Release pool; wait for earliest deadline or usage change"]
     Wait --> Scan
     Due -->|Yes| Gate{"Lifecycle gate available?"}
     Gate -->|No| Retry["Retry this key after 25 ms; continue other keys"]
-    Retry --> Wait
+    Retry --> Capacity
     Gate -->|Yes| Check{"Same generation and idle epoch; zero usage; not retiring?"}
-    Check -->|No| Wait
+    Check -->|No| Capacity
     Check -->|Yes| Retire["Fence under usage mutex; start shared IdleExpiry retirement"]
-    Retire --> Wait
+    Retire --> Capacity
     Drop["Pool dropped or explicit stop flag"] --> Stop["Wake service; stop scheduling and tear down owned runtime"]
 ```
 
@@ -254,6 +255,49 @@ survives temporary invocation runtimes, but a handle does not keep a shut-down
 runtime's drivers alive. Runtime-dependent backend completion after teardown is
 therefore not guaranteed. Python plugins must keep required event loops alive;
 maintenance does not migrate loop-bound objects or implement cross-run retention.
+
+### Idle Capacity Selection
+
+Phase 4.4 applies `max_idle_connections` per shared manager, independently of
+worker count and idle timeout. `None` has no count limit; zero requests retirement
+after final usage release. Only reusable idle intervals count. Opening, active,
+and retiring instances are excluded, even while a backend close is pending or has
+failed. This is not a limit on total open connections or backend termination time.
+
+Each entry shares its pool's idle counter. Recording an idle interval increments
+it; acquisition and retirement remove that interval. Entry destruction removes
+any remaining contribution. Mutations lock entry usage before the shared counter;
+no path acquires usage while holding that counter. Capacity selection validates
+generation/epoch/usage, then checks the current count and fences/removes the idle
+interval under those same locks. A concurrent reacquisition therefore cannot leave
+a stale count that causes an extra eviction. Backend work runs after unlocking.
+
+After time-based expiry selection, maintenance sorts idle snapshots by idle start
+time, with generation identity breaking ties. It requests retirement from oldest
+to newest until the current count fits. Stale candidates are skipped. A busy oldest
+key defers capacity selection for 25 ms instead of closing younger idle instances;
+expiry on other keys still progresses. State-change wakeups trigger another scan.
+Capacity-only policies start the same owned service and obey the same runtime
+lifetime restrictions as time-based expiry.
+
+```mermaid
+flowchart TD
+    Begin["Expiry selection completed or no idle timeout configured"] --> Limit{"Idle count limit configured?"}
+    Limit -->|No| Unlimited["No capacity eviction"]
+    Limit -->|Yes| Count{"Current idle count exceeds limit?"}
+    Count -->|No| Wait["Wait for usage changes or next expiry"]
+    Count -->|Yes| Oldest["Sort idle snapshots; choose oldest current interval"]
+    Oldest --> Gate{"Key lifecycle gate available?"}
+    Gate -->|No| Retry["Retain younger instances; retry capacity selection after 25 ms"]
+    Gate -->|Yes| Validate{"Same generation and idle epoch; zero usage; not retiring?"}
+    Validate -->|No| Next["Skip stale candidate"]
+    Next --> Count
+    Validate -->|Yes| Check{"Shared idle count still exceeds limit?"}
+    Check -->|No| Wait
+    Check -->|Yes| Fence["Mark retiring; clear idle timestamp; decrement count atomically"]
+    Fence --> Close["Start shared IdleCapacity retirement outside metadata locks"]
+    Close --> Count
+```
 
 Normal end-of-run cleanup, shutdown APIs, and cleanup summary logs
 remain later phases of the shared lifetime contract. They are not implemented

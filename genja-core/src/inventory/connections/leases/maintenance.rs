@@ -1,4 +1,4 @@
-//! Manager-owned idle expiry, independent of temporary invocation executors.
+//! Manager-owned idle expiry and capacity, independent of invocation executors.
 
 use super::*;
 use std::sync::Condvar;
@@ -101,21 +101,88 @@ impl ManagedConnectionPool {
                 ))
             };
         }
-        if let Some(timeout) = policy.idle_timeout {
-            start(Arc::downgrade(&self.0), self.0.signal.clone(), timeout)?;
+        if policy.idle_timeout.is_some() || policy.maximum.is_some() {
+            start(
+                Arc::downgrade(&self.0),
+                self.0.signal.clone(),
+                policy.clone(),
+            )?;
         }
         maintenance.policy = Some(policy);
         Ok(())
     }
 
-    pub(super) fn idle_timeout(&self) -> Option<Duration> {
+    pub(super) fn has_idle_maintenance(&self) -> bool {
         self.0
             .maintenance
             .lock()
             .expect("maintenance poisoned")
             .policy
             .as_ref()
-            .and_then(|policy| policy.idle_timeout)
+            .is_some_and(|policy| policy.idle_timeout.is_some() || policy.maximum.is_some())
+    }
+
+    /// Apply expiry first so expired instances no longer consume idle capacity.
+    fn maintain_idle(&self, policy: &RetentionPolicy, now: Instant) -> Option<Instant> {
+        let expiry = policy
+            .idle_timeout
+            .and_then(|timeout| self.expire_idle(timeout, now));
+        let capacity = policy
+            .maximum
+            .and_then(|maximum| self.enforce_capacity(maximum, now));
+        match (expiry, capacity) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Retire oldest idle intervals until the shared count is within its limit.
+    /// Reacquisition removes an instance from the count before a candidate can be
+    /// selected. Busy oldest keys defer capacity selection instead of sacrificing
+    /// younger idle sessions; time-based expiry still progresses on other keys.
+    fn enforce_capacity(&self, maximum: usize, now: Instant) -> Option<Instant> {
+        if *self.0.idle_count.lock().expect("idle count poisoned") <= maximum {
+            return None;
+        }
+        let entries: Vec<_> = self
+            .0
+            .entries
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        let mut candidates: Vec<_> = entries
+            .into_iter()
+            .filter_map(|entry| {
+                let idle = {
+                    let usage = entry.usage.lock().expect("connection usage poisoned");
+                    usage.idle_since.map(|since| (since, usage.idle_epoch))
+                };
+                idle.map(|(since, epoch)| (since, entry.generation, epoch, entry))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(since, generation, _, _)| (*since, *generation));
+        for (since, _, epoch, entry) in candidates {
+            if *self.0.idle_count.lock().expect("idle count poisoned") <= maximum {
+                break;
+            }
+            {
+                let usage = entry.usage.lock().expect("connection usage poisoned");
+                if usage.idle_since != Some(since) || usage.idle_epoch != epoch || usage.retiring {
+                    continue;
+                }
+            }
+            let Ok(_gate) = self.gate(&entry.key).try_lock_owned() else {
+                return Some(now + Duration::from_millis(25));
+            };
+            self.retire_idle_candidate(
+                &entry,
+                epoch,
+                since,
+                ConnectionCloseReason::IdleCapacity,
+                Some(maximum),
+            );
+        }
+        None
     }
 
     /// Scan snapshots, then revalidate due instances under their lifecycle gates.
@@ -157,6 +224,19 @@ impl ManagedConnectionPool {
     /// Called with the key's lifecycle gate held. Admission and retirement share
     /// the usage mutex, so a stale epoch or reacquired generation cannot be closed.
     fn expire_candidate(&self, entry: &Arc<Entry>, epoch: u64, since: Instant) -> bool {
+        self.retire_idle_candidate(entry, epoch, since, ConnectionCloseReason::IdleExpiry, None)
+    }
+
+    /// The count check and idle removal occur together, after usage validation.
+    /// All transitions acquire usage before the count, never in reverse order.
+    fn retire_idle_candidate(
+        &self,
+        entry: &Arc<Entry>,
+        epoch: u64,
+        since: Instant,
+        reason: ConnectionCloseReason,
+        maximum: Option<usize>,
+    ) -> bool {
         if !self
             .0
             .entries
@@ -175,10 +255,15 @@ impl ManagedConnectionPool {
             {
                 return false;
             }
+            let mut count = entry.idle_count.lock().expect("idle count poisoned");
+            if maximum.is_some_and(|maximum| *count <= maximum) {
+                return false;
+            }
             usage.retiring = true;
             usage.idle_since = None;
+            *count -= 1;
         }
-        self.start_retirement(entry, ConnectionCloseReason::IdleExpiry);
+        self.start_retirement(entry, reason);
         true
     }
 }
@@ -188,7 +273,7 @@ impl ManagedConnectionPool {
 fn start(
     pool: Weak<PoolState>,
     signal: Arc<MaintenanceSignal>,
-    timeout: Duration,
+    policy: RetentionPolicy,
 ) -> Result<(), ConnectionOpenError> {
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -213,7 +298,7 @@ fn start(
                     let Some(pool) = pool.upgrade() else {
                         break;
                     };
-                    let next = ManagedConnectionPool(pool).expire_idle(timeout, Instant::now());
+                    let next = ManagedConnectionPool(pool).maintain_idle(&policy, Instant::now());
                     signal.wait(epoch, next);
                 }
             }
@@ -232,3 +317,6 @@ fn start(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod capacity_tests;

@@ -208,8 +208,8 @@ impl PyOptionsConfig {
 }
 
 /// Core runtime behavior settings.
-/// Positive idle expiry is applied by managed runtime connections; capacity and cross-run
-/// settings are stored but their retention behavior is not enabled yet.
+/// Managed connections apply optional idle expiry and oldest-idle capacity eviction.
+/// Run-finalization retention is not enabled yet.
 #[pyclass(name = "CoreConfig", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyCoreConfig {
@@ -229,8 +229,8 @@ impl PyCoreConfig {
     /// * `max_idle_connections` - Nonnegative integer, or `None` for no idle count limit.
     /// * `reuse_connections_across_runs` - Requested post-run retention; requires a positive idle timeout.
     ///
-    /// Positive idle expiry runs after final usage release. Capacity eviction and
-    /// run-finalization retention are not enabled by their settings yet.
+    /// Idle expiry and capacity eviction protect active usage. Zero idle capacity
+    /// requests closure after final usage release. Run-finalization retention is not enabled yet.
     #[new]
     #[pyo3(signature = (raise_on_error=None, *, connection_idle_timeout=None, max_idle_connections=None, reuse_connections_across_runs=false))]
     fn new(
@@ -289,7 +289,7 @@ impl PyCoreConfig {
             .map(|duration| duration.as_secs_f64())
     }
 
-    /// Configured idle count limit; `None` is unlimited and zero retains none. Configuration only.
+    /// Idle count limit; `None` is unlimited, zero retains none; oldest idle instances retire first.
     #[getter]
     pub(crate) fn max_idle_connections(&self) -> Option<usize> {
         self.inner.max_idle_connections()

@@ -10,7 +10,8 @@ core:
   # Managed idle expiry after final usage release; disabled by default.
   # null disables idle expiry; a positive value specifies seconds. Zero is invalid.
   connection_idle_timeout: null
-  # null requests no count limit; zero requests no idle retention.
+  # Oldest-idle eviction per shared manager; independent of worker count and timeout.
+  # null applies no count limit; zero requests closure after final usage release.
   max_idle_connections: null
   # true requires a positive connection_idle_timeout.
   reuse_connections_across_runs: false

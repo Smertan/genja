@@ -17,7 +17,7 @@ fn controlled_pool(
     (pool, closes)
 }
 
-async fn observe_close(handle: &ConnectionHandle) -> ConnectionCloseMetadata {
+pub(super) async fn observe_close(handle: &ConnectionHandle) -> ConnectionCloseMetadata {
     // Real worker threads do not advance with Tokio's paused clock. Yield while
     // observing them without letting automatic clock advancement expire the wait.
     let deadline = std::time::Instant::now() + Duration::from_secs(3);

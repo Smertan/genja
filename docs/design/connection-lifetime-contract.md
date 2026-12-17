@@ -10,6 +10,8 @@ phase 4.2 idle timestamps and epochs are implemented and validated after final
 lease/operation release, including maintainer-run Python tests;
 phase 4.3 owned idle maintenance and immutable manager policy binding are
 implemented and validated, including maintainer-run Python tests.
+Phase 4.4 optional oldest-idle capacity eviction is implemented and validated,
+including maintainer-run Python tests.
 Automatic run finalization, shutdown APIs, and invocation
 cleanup reports remain implementation targets, not current runtime behavior.
 
@@ -51,8 +53,8 @@ zero usage leases makes a connection eligible for idle eviction despite ownershi
 Settings belong to `CoreConfig`, with matching Rust builders, Python
 `CoreConfig` constructor/getters, and serialized configuration. Phase 4.1
 implements storage, validation, and settings preservation. Phase 4.3 applies idle
-expiry through manager-owned maintenance. Capacity eviction and run finalization
-described below remain targets for later phases:
+expiry through manager-owned maintenance. Phase 4.4 applies oldest-idle capacity
+eviction independently of that timeout. Run finalization remains a later target:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -112,6 +114,17 @@ instance generation, usage, and idle epoch before selecting an action. When a
 count limit is configured, capacity eviction selects the oldest eligible idle
 instance. Active leases never count
 against idle capacity and are never evicted to satisfy it.
+
+Capacity counts reusable idle intervals only. An instance stops counting when
+retirement is selected, before backend closure completes; failed/unconfirmed
+retirement remains fenced and excluded from idle capacity. This limit does not
+bound active connections, closing backends, or total open sessions. Shared count
+checks and idle removal serialize with acquisition to avoid extra eviction after
+concurrent reuse. Expiry selection runs before capacity selection. A busy oldest
+key defers capacity selection instead of evicting younger idle instances; expiry
+on unrelated keys continues. Zero requests retirement after final usage release,
+without an idle waiting interval. With both timeout and count limit disabled,
+no maintenance service starts; a configured count alone starts the owned service.
 
 Keep built-in root ordering: all eligible hosts finish one root before the next
 root starts. With an explicitly configured 120-second idle timeout, 50 hosts,
@@ -370,6 +383,7 @@ Document device-side session timeouts as a separate operational safeguard.
      Idle-managed reuse requires the opening
      Tokio runtime; runtime-dependent completion after its teardown is not guaranteed.
    - 4.4: optional capacity with oldest-idle eviction, independent of worker count.
+     Implemented and validated, including maintainer-run Python tests.
    - 4.5: integration regressions for concurrent usage, expiry/capacity races,
      large inventories, and disabled defaults.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
@@ -539,3 +553,22 @@ entries as behavior lands; do not publish proposed settings as working features.
 - Workspace Rust tests, the no-default-features build, formatting, clippy, Python
   lint/type/stub checks, and the documentation build passed. Capacity eviction,
   automatic run finalization, and graceful shutdown remain later work.
+
+### Phase-4.4 validation evidence
+
+- Capacity lifecycle tests retain 80 idle connections under unlimited defaults,
+  select oldest idle intervals under positive limits, and protect final command
+  usage and mutex waiters with zero capacity. Capacity-only policies run without
+  a time-based timeout.
+- Shared-count tests cover reacquisition before selection, an acquisition/retirement
+  race, revisiting hosts with new idle epochs, and busy oldest lifecycle gates.
+  Expiry reduces the count before capacity selection; failed capacity closure
+  stays fenced without consuming retained idle capacity or evicting extra sessions.
+- High-level Rust tests apply zero capacity with one and four workers. Python
+  tests cover positive per-manager capacity across hosts with both worker counts,
+  plus synchronous/awaited capacity closure success and failure, preserving
+  returned host outcomes and later `idle_capacity` cleanup diagnostics.
+- Maintainer-run `pdm run test` and `pdm run test-rust` passed. Workspace Rust tests,
+  the no-default-features build, formatting, clippy, Python lint/type/stub checks,
+  and the documentation build passed. Broad integration regressions remain phase
+  4.5; automatic run finalization and graceful shutdown remain later work.

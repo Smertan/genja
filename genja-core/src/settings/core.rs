@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 /// `raise_on_error` defaults from `GENJA_CORE_RAISE_ON_ERROR` and accepts the
 /// same loose boolean forms used elsewhere in the settings module.
 /// A positive idle timeout enables managed expiry after final usage release.
-/// Capacity and cross-run fields store validated policy values; capacity eviction
-/// and run-finalization retention are not applied by these fields yet.
+/// An optional idle count limit evicts the oldest idle instances independently
+/// of time-based expiry. Run-finalization retention is not enabled yet.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(try_from = "CoreConfigInput")]
 pub struct CoreConfig {
@@ -123,13 +123,14 @@ impl CoreConfig {
     }
 
     /// Configured idle expiry interval; `None` disables expiry and zero is invalid.
-    /// Positive values enable managed idle expiry; disabled expiry starts no service.
+    /// Positive values enable managed idle expiry independently of idle capacity.
     pub fn connection_idle_timeout(&self) -> Option<Duration> {
         self.connection_idle_timeout
     }
 
     /// Configured idle count limit; `None` is unlimited and `Some(0)` retains none.
-    /// This is stored configuration; runtime capacity eviction does not apply it yet.
+    /// The oldest idle instances are retired when this limit is exceeded.
+    /// Active usage is excluded; zero requests closure after final usage release.
     pub fn max_idle_connections(&self) -> Option<usize> {
         self.max_idle_connections
     }

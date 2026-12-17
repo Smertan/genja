@@ -1629,7 +1629,7 @@ execution failure and describe local connection cleanup:
 | --- | --- |
 | `hostname`, `plugin_name` | Inventory identity; resolved credentials are excluded. |
 | `generation` | Managed instance identity, omitted for unmanaged and initial-opening instances. |
-| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, or `idle_expiry`. |
+| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, `idle_expiry`, or `idle_capacity` (the configured idle connection count was exceeded). |
 | `state` | `pending`, `closed`, `failed`, `unconfirmed`, or `not_required`. A failed close returned an error; unconfirmed completion includes worker failure without a returned close. |
 | `close_requested`, `close_returned`, `close_success` | Separate facts: requesting closure, observing its return, and observing success. |
 | `deferred_active_use` | Closure currently waits for another lease or admitted operation. |

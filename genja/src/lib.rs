@@ -4906,6 +4906,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn zero_idle_capacity_is_applied_independently_of_runner_worker_count() {
+        for workers in [1, 4] {
+            let mut plugins = PluginManager::new();
+            plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+            let settings = Settings::builder()
+                .core(
+                    genja_core::settings::CoreConfig::builder()
+                        .max_idle_connections(0)
+                        .build(),
+                )
+                .runner(
+                    RunnerConfig::builder()
+                        .plugin("threaded")
+                        .worker_count(workers)
+                        .build(),
+                )
+                .build();
+            let runtime = Genja::builder(test_inventory())
+                .with_settings(settings)
+                .with_plugin_manager(plugins)
+                .build()
+                .unwrap();
+            assert_eq!(runtime.settings().core().connection_idle_timeout(), None);
+            let results = runtime
+                .run_task_async(
+                    ConnectionAwareTask {
+                        saw_connection: Arc::new(AtomicBool::new(false)),
+                    },
+                    0,
+                )
+                .await
+                .unwrap();
+            assert_eq!(results.passed_hosts().len(), 2);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if runtime
+                        .inventory()
+                        .unwrap()
+                        .connections()
+                        .connection_counters_for("test")
+                        .unwrap()
+                        .close_calls
+                        == 2
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("zero idle capacity should close both unused sessions");
+        }
+    }
+
     #[test]
     fn managed_leases_span_roots_and_subtasks_without_authorizing_retained_handles() {
         use genja_core::inventory::ConnectionHandle;

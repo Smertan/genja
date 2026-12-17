@@ -15,13 +15,15 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   selection, precedence, and safety rules.
 - [Connection lifetime contract](connection-lifetime-contract.md): implemented
   managed leases, fallible close APIs, and shared close outcome diagnostics, plus
-  validated retention settings and proposed idle maintenance, run cleanup, and
+  validated retention settings, owned idle maintenance, and proposed run cleanup and
   shutdown behavior for #178. Phases two through 3.3 passed validation, including
   maintainer-run Python tests; phase 4.1 settings also passed validation in both APIs.
   Phase 4.2 idle-state tracking passed validation, including maintainer-run Python
   tests, without enabling expiry or eviction.
   Phase 4.3 idle maintenance and shared policy binding passed validation, including
   maintainer-run Python tests.
+  Phase 4.4 oldest-idle capacity eviction passed validation independently of worker
+  count and time-based expiry, including maintainer-run Python tests.
 
 Crate-specific records remain beside their code:
 

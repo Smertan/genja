@@ -13,8 +13,8 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``RunnerTaskRetryConfig``
 - ``LoggingConfig``
 
-``CoreConfig`` configures managed idle expiry after final usage release.
-Capacity eviction and automatic end-of-run cleanup are not enabled by its settings yet.
+``CoreConfig`` configures managed idle expiry and oldest-idle capacity eviction.
+Automatic end-of-run cleanup is not enabled by its settings yet.
 """
 
 from __future__ import annotations
@@ -77,7 +77,8 @@ class CoreConfig:
             connection_idle_timeout: Positive finite seconds or None for disabled expiry.
                 Zero is invalid. Expiry starts after final lease and operation release.
             max_idle_connections: Nonnegative integer or None for no count limit.
-                Zero requests no idle retention. Runtime eviction does not apply it yet.
+                Oldest idle instances retire above the limit; zero requests no idle retention.
+                Active usage is excluded. This limit works with idle expiry disabled.
             reuse_connections_across_runs: Requested post-run retention, requiring
                 a positive idle timeout. Run-finalization retention is not applied yet.
         """
@@ -95,7 +96,7 @@ class CoreConfig:
 
     @property
     def max_idle_connections(self) -> int | None:
-        """Configured idle count limit; None is unlimited. Configuration only."""
+        """Idle count limit; None is unlimited, zero retains none; oldest idle instances retire first."""
         ...
 
     @property

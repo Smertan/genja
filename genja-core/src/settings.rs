@@ -11,7 +11,8 @@
 //! - Core connection retention settings validate optional idle seconds, an optional
 //!   idle count limit, and cross-run reuse. Defaults are disabled expiry, no count
 //!   limit, and no cross-run reuse. Positive idle expiry is applied by managed
-//!   runtime connections; capacity eviction and run finalization are not enabled yet.
+//!   runtime connections, and a configured idle count evicts the oldest idle
+//!   instances. Run finalization is not enabled yet.
 //!
 //! # Configuration Precedence
 //!

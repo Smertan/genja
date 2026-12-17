@@ -90,7 +90,8 @@ class CoreConfig:
         Idle seconds must be positive and finite, or None for disabled expiry.
         Capacity is a nonnegative integer or None for unlimited retention.
         Cross-run retention requires a positive idle timeout.
-        Capacity eviction and run-finalization retention are not enabled yet.
+        Idle capacity evicts oldest idle instances independently of time-based expiry.
+        Active usage is excluded. Run-finalization retention is not enabled yet.
         """
         ...
     @property
@@ -103,7 +104,7 @@ class CoreConfig:
         ...
     @property
     def max_idle_connections(self) -> int | None:
-        """Configured idle count limit; None is unlimited. Configuration only."""
+        """Idle count limit; None is unlimited, zero retains none; oldest idle instances retire first."""
         ...
     @property
     def reuse_connections_across_runs(self) -> bool:

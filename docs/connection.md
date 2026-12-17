@@ -508,7 +508,10 @@ active. The idle timeout measures unused time; it does not interrupt an active t
    connection does not by itself keep that connection active. Reacquisition clears
    the idle timestamp; the next idle period receives a new idle epoch, identifying
    that separate period on the same generation.
-4. **Expire and close.** When `core.connection_idle_timeout` elapses, maintenance
+4. **Select idle connections for cleanup.** When `core.connection_idle_timeout`
+   elapses, or the idle count exceeds `core.max_idle_connections`, maintenance
+   selects eligible idle instances. Capacity selection starts with the oldest
+   idle periods and works with time-based expiry disabled. Maintenance
    rechecks the generation, idle period, and usage before marking the connection
    unavailable and requesting backend closure. Successful closure removes the
    instance, allowing a later acquisition to open a fresh generation. Failed or
@@ -516,18 +519,24 @@ active. The idle timeout measures unused time; it does not interrupt an active t
 
 Maintenance runs independently of task execution, so one host's idle connection
 can expire while unrelated hosts are working. Connections with active leases or
-operations are protected from idle expiry, including long tasks that send no commands.
+operations are protected from idle expiry and capacity eviction, including long
+tasks that send no commands. Opening and retiring connections do not consume idle
+capacity. Retirement removes the instance from idle capacity before backend close
+finishes; a failed close still prevents reuse of that generation.
 
 ### Current Limitations
 
 - Idle expiry is disabled by default: `core.connection_idle_timeout: null`.
+- Idle capacity is unlimited by default: `core.max_idle_connections: null`.
+  Zero requests retirement after final usage release. This limit is per shared
+  manager and does not depend on runner worker count or cap active connections.
 - Close observations distinguish pending, closed, failed, and unconfirmed cleanup.
   Successful local closure does not prove that remote work stopped. Background
   closure does not modify task results already returned; a later acquisition
   reports failed or unconfirmed idle cleanup.
-- `core.max_idle_connections` and `core.reuse_connections_across_runs` are accepted
-  and bound as policy settings. Capacity eviction, automatic end-of-run cleanup,
-  and run-finalization retention are not enabled by these settings.
+- `core.reuse_connections_across_runs` is accepted and bound as a policy setting.
+  Automatic end-of-run cleanup and run-finalization retention are not enabled by
+  this setting.
 
 See [Connection Retention Configuration](settings.md#connection-retention-configuration)
 for settings, shared-policy checks, and Rust/Python runtime-lifetime restrictions.

@@ -2,7 +2,7 @@
 //!
 //! Idle metadata changes under the usage mutex alongside admission and retirement.
 //! A configured maintenance service observes idle timestamps independently of
-//! invocation runtimes. Disabled expiry starts no service.
+//! invocation runtimes. With expiry and capacity both disabled, no service starts.
 
 use super::{
     Connection, ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseReason,
@@ -112,17 +112,19 @@ struct Usage {
 impl Usage {
     /// Record an idle interval once, after both execution and operation usage end.
     /// Run ownership does not prevent idleness, and repeated revocation cannot reset it.
-    fn mark_idle_if_unused(&mut self) {
+    fn mark_idle_if_unused(&mut self, idle_count: &Mutex<usize>) {
         if !self.retiring
             && self.leases.is_empty()
             && self.operations == 0
             && self.idle_since.is_none()
         {
+            let mut count = idle_count.lock().expect("idle count poisoned");
             self.idle_epoch = self
                 .idle_epoch
                 .checked_add(1)
                 .expect("idle epoch exhausted");
             self.idle_since = Some(Instant::now());
+            *count += 1;
         }
     }
 }
@@ -142,6 +144,9 @@ struct Entry {
     changed: Notify,
     maintenance: Weak<MaintenanceSignal>,
     runtime: Option<tokio::runtime::Handle>,
+    /// Lock order is entry usage, then shared count; never acquire usage while
+    /// holding the count. Idle admission/removal and capacity checks share it.
+    idle_count: Arc<Mutex<usize>>,
 }
 
 impl fmt::Debug for Entry {
@@ -159,6 +164,7 @@ impl Entry {
         params: Option<ResolvedConnectionParams>,
         connection: Arc<AsyncMutex<dyn Connection>>,
         maintenance: Weak<MaintenanceSignal>,
+        idle_count: Arc<Mutex<usize>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             generation: next_id(),
@@ -170,6 +176,7 @@ impl Entry {
             changed: Notify::new(),
             maintenance,
             runtime: tokio::runtime::Handle::try_current().ok(),
+            idle_count,
         })
     }
 
@@ -214,6 +221,20 @@ impl Entry {
             .close
             .as_ref()
             .map(ConnectionCloseHandle::snapshot)
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if self
+            .usage
+            .get_mut()
+            .expect("connection usage poisoned")
+            .idle_since
+            .is_some()
+        {
+            *self.idle_count.lock().expect("idle count poisoned") -= 1;
+        }
     }
 }
 
@@ -301,7 +322,7 @@ impl ConnectionHandle {
         {
             let mut usage = self.entry.usage.lock().expect("connection usage poisoned");
             if usage.leases.remove(&self.lease_id) {
-                usage.mark_idle_if_unused();
+                usage.mark_idle_if_unused(&self.entry.idle_count);
             }
         }
         self.entry.notify_changed();
@@ -321,7 +342,7 @@ impl Drop for ConnectionUsageGuard {
         {
             let mut usage = self.0.usage.lock().expect("connection usage poisoned");
             usage.operations -= 1;
-            usage.mark_idle_if_unused();
+            usage.mark_idle_if_unused(&self.0.idle_count);
         }
         self.0.notify_changed();
     }
@@ -365,8 +386,11 @@ impl ConnectionLease {
             if usage.retiring {
                 return None;
             }
+            let mut count = entry.idle_count.lock().expect("idle count poisoned");
+            if usage.idle_since.take().is_some() {
+                *count -= 1;
+            }
             usage.leases.insert(lease_id);
-            usage.idle_since = None;
         }
         if let Some(run) = run {
             run.register(&entry);
@@ -383,7 +407,10 @@ impl ConnectionLease {
     /// The caller retains responsibility for any raw references outside Genja.
     /// Built-in invocations use the isolated managed pool instead.
     pub fn unmanaged(key: ConnectionKey, connection: Arc<AsyncMutex<dyn Connection>>) -> Self {
-        Self::new(Entry::new(key, None, connection, Weak::new()), None)
+        Self::new(
+            Entry::new(key, None, connection, Weak::new(), Arc::default()),
+            None,
+        )
     }
 
     /// Clone task access without extending its authorization beyond this lease.
@@ -405,6 +432,7 @@ struct PoolState {
     gates: dashmap::DashMap<ConnectionKey, Arc<AsyncMutex<()>>>,
     maintenance: Mutex<Maintenance>,
     signal: Arc<MaintenanceSignal>,
+    idle_count: Arc<Mutex<usize>>,
 }
 
 /// Managed task sessions isolated from legacy raw manager cache helpers.
@@ -412,7 +440,8 @@ struct PoolState {
 /// Uses the same factory and counters as its source manager. Leases track
 /// execution, operations, run identity, and idle intervals after final usage
 /// release. Configured idle expiry runs independently of invocation runtimes;
-/// capacity eviction and automatic run cleanup are not enabled yet.
+/// an optional count limit evicts the oldest idle instances. Automatic run cleanup
+/// is not enabled yet.
 #[derive(Clone, Debug)]
 pub struct ManagedConnectionPool(Arc<PoolState>);
 
@@ -424,15 +453,16 @@ impl ManagedConnectionPool {
             gates: dashmap::DashMap::new(),
             maintenance: Mutex::default(),
             signal: Arc::default(),
+            idle_count: Arc::default(),
         }))
     }
 
     /// Bind immutable retention settings to this shared manager.
     ///
     /// Matching calls are idempotent. Conflicting settings fail without changing
-    /// another runtime's policy. A positive timeout starts manager-owned idle
-    /// maintenance; `None` starts no service. Capacity and cross-run settings are
-    /// bound for consistency but their runtime behavior is not enabled yet.
+    /// another runtime's policy. A positive timeout or configured count limit
+    /// starts manager-owned idle maintenance. With both disabled, no service starts.
+    /// Cross-run settings are bound, but run-finalization retention is not enabled yet.
     /// Call before acquisition; direct unconfigured acquisition binds defaults.
     pub fn configure_retention(&self, core: &CoreConfig) -> Result<(), ConnectionOpenError> {
         self.configure_policy(RetentionPolicy::from(core))
@@ -522,6 +552,7 @@ impl ManagedConnectionPool {
                         Some(params.clone()),
                         connection.clone(),
                         Arc::downgrade(&self.0.signal),
+                        self.0.idle_count.clone(),
                     )
                 })
                 .clone();
@@ -531,6 +562,7 @@ impl ManagedConnectionPool {
                     Some(params.clone()),
                     connection,
                     Arc::downgrade(&self.0.signal),
+                    self.0.idle_count.clone(),
                 );
                 self.0.entries.insert(key.clone(), fresh.clone());
                 entry = fresh;
@@ -573,7 +605,7 @@ impl ManagedConnectionPool {
     /// Retained backends may depend on their opening runtime. Do not silently
     /// transfer an idle-managed session to an unrelated executor.
     fn check_runtime(&self, entry: &Entry) -> Result<(), ConnectionOpenError> {
-        if self.idle_timeout().is_some()
+        if self.has_idle_maintenance()
             && entry
                 .runtime
                 .as_ref()
@@ -594,8 +626,11 @@ impl ManagedConnectionPool {
     ) -> ConnectionCloseHandle {
         let deferred = {
             let mut usage = entry.usage.lock().expect("connection usage poisoned");
+            let mut count = entry.idle_count.lock().expect("idle count poisoned");
             usage.retiring = true;
-            usage.idle_since = None;
+            if usage.idle_since.take().is_some() {
+                *count -= 1;
+            }
             !usage.leases.is_empty() || usage.operations > 0
         };
         entry.notify_changed();
@@ -726,6 +761,7 @@ impl ManagedConnectionPool {
                         Some(params),
                         connection,
                         Arc::downgrade(&pool.0.signal),
+                        pool.0.idle_count.clone(),
                     );
                     let lease = ConnectionLease::new(entry.clone(), Some(&run));
                     pool.0.entries.insert(key, entry.clone());
