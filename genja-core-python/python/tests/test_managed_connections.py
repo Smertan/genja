@@ -21,7 +21,8 @@ def make_runtime(plugin, settings=None):
 @pytest.mark.parametrize("async_close", [False, True])
 @pytest.mark.parametrize("fail_close", [False, True])
 @pytest.mark.parametrize("reason", ["idle_expiry", "idle_capacity"])
-def test_configured_idle_maintenance_closes_python_sessions_in_background(
+@pytest.mark.asyncio
+async def test_configured_idle_maintenance_closes_python_sessions_in_background(
     async_close, fail_close, reason
 ):
     closed = threading.Event()
@@ -71,23 +72,31 @@ def test_configured_idle_maintenance_closes_python_sessions_in_background(
         Plugin(),
         genja.Settings(
             core=genja.CoreConfig(
+                reuse_connections_across_runs=True,
                 **(
                     {"connection_idle_timeout": 0.05}
                     if reason == "idle_expiry"
-                    else {"max_idle_connections": 0}
-                )
+                    else {"max_idle_connections": 0, "connection_idle_timeout": 60}
+                ),
             )
         ),
     )
-    results = runtime.run_task(Read)
+    try:
+        run = await runtime.run_task_async(Read)
+    except genja.RunError as error:
+        assert fail_close
+        run = error.run_results
+    results = run.task_results[0]
     assert results.host_summary()["passed"] == 1
-    assert closed.wait(3), (
-        "idle maintenance must run after the synchronous invocation returns"
-    )
+    assert await asyncio.to_thread(closed.wait, 3)
     assert len(closes) == 1
     assert results.host_summary()["passed"] == 1
     if fail_close:
-        later = runtime.run_task(Read).to_dict()["hosts"]["router1"]
+        later = (
+            (await runtime.run_task_async(Read))
+            .task_results[0]
+            .to_dict()["hosts"]["router1"]
+        )
         assert "failed" in later["outcome"]
         close = later["execution_metadata"]["connection"]["cleanup"]["close"]
         assert close["reason"] == reason
@@ -140,10 +149,10 @@ async def test_python_idle_capacity_is_shared_across_hosts_independently_of_work
         ),
         plugin_manager=plugins,
     )
-    results = await runtime.run_task_async(Read)
+    results = (await runtime.run_task_async(Read)).task_results[0]
     assert results.host_summary()["passed"] == 2
     assert await asyncio.to_thread(closed.wait, 3)
-    assert len(keys) == 1
+    assert len(keys) == 2
     assert runtime.settings().core.connection_idle_timeout is None
 
 
@@ -188,7 +197,7 @@ def test_connection_retained_by_python_task_expires_after_execution():
             return TaskSuccessResult()
 
     runtime = make_runtime(Plugin())
-    result = runtime.run_task(RetainConnection)
+    result = (runtime.run_task(RetainConnection)).task_results[0]
     assert result.host_summary()["passed"] == 1
     with pytest.raises(RuntimeError, match="access expired"):
         retained[0].execute_command("show version")
@@ -250,5 +259,7 @@ async def test_concurrent_python_invocations_serialize_managed_command_operation
     results = await asyncio.gather(
         runtime.run_task_async(Command), runtime.run_task_async(Command)
     )
-    assert all(result.host_summary()["passed"] == 1 for result in results)
+    assert all(
+        result.task_results[0].host_summary()["passed"] == 1 for result in results
+    )
     assert state == {"created": 1, "active": 0, "max_active": 1, "commands": 2}

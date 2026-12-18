@@ -15,8 +15,9 @@ including maintainer-run Python tests.
 Phase 4.5 adds public-API workflow regressions for large inventories, ordered roots,
 filtered revisits, and concurrent runs. Its caller-loop bridge correction and
 regressions are validated, including maintainer-run Python tests.
-Automatic run finalization, shutdown APIs, and invocation
-cleanup reports remain implementation targets, not current runtime behavior.
+Phase 5.1 automatic run finalization and uniform invocation results are implemented
+and validated, including maintainer-run Python tests. Shutdown APIs, cleanup summaries/logging, and Python
+context exit remain implementation targets.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -57,7 +58,7 @@ Settings belong to `CoreConfig`, with matching Rust builders, Python
 `CoreConfig` constructor/getters, and serialized configuration. Phase 4.1
 implements storage, validation, and settings preservation. Phase 4.3 applies idle
 expiry through manager-owned maintenance. Phase 4.4 applies oldest-idle capacity
-eviction independently of that timeout. Run finalization remains a later target:
+eviction independently of that timeout. Phase 5.1 applies run finalization:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -243,7 +244,7 @@ without spending further replacement attempts. The original opening or task
 failure stays primary. `connection_close_observed` consistently means the backend
 returned, including an error; success is a separate fact. Failed/unconfirmed
 operations emit one WARN per shared record, rather than per waiter. These are
-execution diagnostics; invocation cleanup reports remain a later phase.
+execution diagnostics. Phase 5.1 also includes them in invocation cleanup reports.
 
 Normal high-level invocations always finalize after success, failed results, or
 execution errors. Finalization drops run ownership, requests eligible closes,
@@ -267,13 +268,16 @@ Explicit shutdown returns the report, including active work it could not drain.
 
 ### Cleanup summaries, accessors, and logs
 
-Expose one cleanup report per invocation, including successful runs. Provide
-structured summary and detail access in Rust and Python, analogous to
-`host_summary()`. Proposed names are `cleanup_summary()` and `cleanup_details()`;
-the report owner and final API signatures remain an open decision. Resolve this
-before implementing finalization: single-task calls currently return `TaskResults`,
-whereas task-list calls return a collection of root results. A run-level report
-containing task results is one option, with an explicit return-type migration.
+All high-level single-task and task-list calls return `RunResults`. Rust exposes
+`task_results()` and `cleanup()`; Python exposes read-only `task_results` and
+`cleanup` properties. The root collection has one entry for a single task and
+may be empty for a list. JSON uses the same outer `task_results`/`cleanup` shape.
+Execution or unsuccessful required cleanup produces `GenjaError::Run` in Rust
+and `RunError` in Python, preserving collected roots and the original error.
+Preflight errors retain their existing error path. Custom Rust runners can attach
+partial roots through `GenjaError::with_partial_task_results`.
+Structured summary/detail convenience methods analogous to `host_summary()`
+remain phase 5.2, with proposed names `cleanup_summary()` and `cleanup_details()`.
 Do not duplicate the same cleanup report on every root or store it in a shared
 mutable "last report" slot that concurrent runs could overwrite.
 
@@ -394,6 +398,14 @@ Document device-side session timeouts as a separate operational safeguard.
      `genja/tests/`; Python workflow tests live under `python/tests/`.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
    Python context exit.
+   - 5.1: default run finalization, uniform `RunResults`, partial execution results,
+     bounded close workers, and drop-triggered cleanup. Implemented and validated,
+     including maintainer-run Python tests.
+   - 5.2: structured cleanup summaries/details and correlated summary logging.
+   - 5.3: explicit shutdown and active-work draining.
+   - 5.4: Python synchronous/asynchronous context management.
+   - 5.5: graceful interruption and process-termination documentation.
+   - 5.6: end-to-end lifecycle regressions and documentation review.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
 
 Use controlled barriers and a controllable monotonic clock for lifecycle races.
@@ -614,3 +626,25 @@ entries as behavior lands; do not publish proposed settings as working features.
   passed against the final workflow regressions and caller-loop bridge correction.
 - Automatic run-finalization assertions belong to phase 5; these tests verify
   current retention behavior without claiming end-of-run cleanup is implemented.
+
+### Phase-5.1 validation evidence
+
+- High-level single-task, ordered-list, empty-list, synchronous, and asynchronous
+  invocations return `RunResults` after one finalization observation. Default
+  closure and explicit cross-run retention have separate workflow assertions.
+  Failed host outcomes retain their meaning; fatal processor errors preserve
+  completed and partial roots and the original execution error.
+- Core finalization regressions cover idempotence, finished-run admission,
+  other run owners, retained generations, failed closure, deferred work, and
+  existing timeout budgets. Executor tests bound forty blocked callbacks to
+  sixteen active workers and verify final usage release after runtime teardown.
+  High-level cancellation requests cleanup independently of the dropped waiter.
+- Rust workspace tests, base-crate check, formatting, and full workspace clippy
+  pass. Python bindings build, type checks, lint, and stub/docstring checks pass;
+  the documentation build passes. The maintainer confirmed `pdm run test` and
+  `pdm run test-rust` passed after correcting two test migration assumptions.
+- Custom runner hooks continue returning their task results to the high-level
+  runtime. The breaking migration applies to high-level invocations, with
+  migration guidance in `CHANGELOG.md`. Cleanup summary methods and correlated
+  logging remain phase 5.2; explicit shutdown, contexts, and interruption remain
+  later phases.

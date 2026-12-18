@@ -97,9 +97,9 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
         {"host": Host(hostname="127.0.0.1")}, plugin_manager=plugins
     ).with_runner("serial")
     results = (
-        await runtime.run_task_async(ClassifiedOpeningTask)
+        (await runtime.run_task_async(ClassifiedOpeningTask)).task_results[0]
         if invoke_async
-        else runtime.run_task(ClassifiedOpeningTask)
+        else (runtime.run_task(ClassifiedOpeningTask)).task_results[0]
     )
     host = results.to_dict(raw=True)["hosts"]["host"]
     metadata = host["execution_metadata"]
@@ -108,7 +108,7 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
     assert connection["last_failure"]["kind"] == expected_kind
     assert "backend cause" in connection["last_failure"]["message"]
     assert "failed in open" in connection["last_failure"]["message"]
-    assert len(closes) == 1
+    assert len(closes) == (2 if failure == "transient" else 1)
     close = connection["cleanup"]["close"]
     assert close["state"] == "closed"
     assert close["close_returned"] is True
@@ -182,7 +182,10 @@ def test_failed_close_preserves_opening_failure_and_structured_diagnostics(
     runtime = genja.Genja.from_hosts(
         {"host": Host(hostname="127.0.0.1")}, plugin_manager=plugins
     ).with_runner("serial")
-    host = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"]["host"]
+    with pytest.raises(genja.RunError) as raised:
+        runtime.run_task(ClassifiedOpeningTask)
+    host = raised.value.run_results.task_results[0].to_dict(raw=True)["hosts"]["host"]
+    assert raised.value.run_results.cleanup["entries"][0]["disposition"] == "failed"
     connection = host["execution_metadata"]["connection"]
     assert "opening failed" in connection["last_failure"]["message"]
     assert connection["attempts"] == 1
@@ -258,7 +261,9 @@ def test_blocked_close_returns_pending_cleanup_and_late_completion_keeps_host_gu
         plugin_manager=plugins,
     ).with_runner("serial")
     try:
-        results = runtime.run_task(ClassifiedOpeningTask)
+        with pytest.raises(genja.RunError) as raised:
+            runtime.run_task(ClassifiedOpeningTask)
+        results = raised.value.run_results.task_results[0]
         host = results.to_dict(raw=True)["hosts"]["host"]
         connection = host["execution_metadata"]["connection"]
         assert connection["stop_reason"] == "cleanup_unconfirmed"
@@ -271,9 +276,11 @@ def test_blocked_close_returns_pending_cleanup_and_late_completion_keeps_host_gu
         assert "opening failed" in connection["last_failure"]["message"]
         release.set()
         assert finished.wait(timeout=5)
-        later = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
-            "host"
-        ]
+        later = (
+            (runtime.run_task(ClassifiedOpeningTask))
+            .task_results[0]
+            .to_dict(raw=True)["hosts"]["host"]
+        )
         assert "Skipped" in later["outcome"]
         assert opens == ["open"]
         assert closes == ["close"]
@@ -319,7 +326,9 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
         {"host": Host(hostname="127.0.0.1")}, settings=settings, plugin_manager=plugins
     ).with_runner("serial")
     try:
-        host = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
+        with pytest.raises(genja.RunError) as raised:
+            runtime.run_task(ClassifiedOpeningTask)
+        host = raised.value.run_results.task_results[0].to_dict(raw=True)["hosts"][
             "host"
         ]
         connection = host["execution_metadata"]["connection"]
@@ -328,9 +337,11 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
         assert connection["stop_reason"] == "cleanup_unconfirmed"
         assert connection["cleanup"]["local_termination_confirmed"] is False
         assert host["execution_metadata"]["attempts"] == 0
-        later = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
-            "host"
-        ]
+        later = (
+            (runtime.run_task(ClassifiedOpeningTask))
+            .task_results[0]
+            .to_dict(raw=True)["hosts"]["host"]
+        )
         assert "Skipped" in later["outcome"]
     finally:
         release.set()

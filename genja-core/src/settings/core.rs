@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 /// same loose boolean forms used elsewhere in the settings module.
 /// A positive idle timeout enables managed expiry after final usage release.
 /// An optional idle count limit evicts the oldest idle instances independently
-/// of time-based expiry. Run-finalization retention is not enabled yet.
+/// of time-based expiry. High-level finalization closes eligible sessions unless
+/// cross-run reuse explicitly retains them.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(try_from = "CoreConfigInput")]
 pub struct CoreConfig {
@@ -136,7 +137,7 @@ impl CoreConfig {
     }
 
     /// Whether retention after a run is requested; requires positive idle expiry.
-    /// This is stored configuration; run-finalization retention does not apply it yet.
+    /// High-level finalization retains eligible unused sessions when enabled.
     pub fn reuse_connections_across_runs(&self) -> bool {
         self.reuse_connections_across_runs
     }

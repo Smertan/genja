@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from .genja import Genja, PluginManager, Settings, TaskResults, Tasks
+    from .genja import Genja, PluginManager, Settings, RunResults, Tasks
     from .task import GenjaTaskProtocol
 
 
@@ -44,7 +44,7 @@ async def run_task_async(
     runtime: "Genja",
     task_class: type["GenjaTaskProtocol"],
     run_options: Any | None = None,
-) -> "TaskResults":
+) -> "RunResults":
     runtime_any = cast(Any, runtime)
     return await runtime_any._run_task_async_native(
         task_class,
@@ -56,7 +56,7 @@ async def run_tasks_async(
     runtime: "Genja",
     tasks: "Tasks",
     run_options: Any | None = None,
-) -> list["TaskResults"]:
+) -> "RunResults":
     runtime_any = cast(Any, runtime)
     return await runtime_any._run_tasks_async_native(
         tasks,

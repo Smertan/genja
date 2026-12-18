@@ -144,7 +144,7 @@ then run the task against the selected hosts.
 
     fn main() -> Result<(), genja::GenjaError> {
         let genja = Genja::from_settings_file("settings.yaml")?;
-        let results = genja.run_task(CollectFacts, 1)?;
+        let results = genja.run_task(CollectFacts, 1)?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -165,7 +165,7 @@ then run the task against the selected hosts.
         let genja = Genja::from_settings_file("settings.yaml")?;
         let results = genja
             .run_task_async(CollectFacts, 1)
-            .await?;
+            .await?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -182,10 +182,10 @@ then run the task against the selected hosts.
     import genja as genja_lib
 
     genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
+    results = (genja.run_task(
         CollectFacts,
         run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
+    )).task_results[0]
 
     print(results.to_json(pretty=True))
     ```
@@ -198,10 +198,20 @@ limit high enough for the deepest subtask you intend to run.
 
 ## Inspect Results
 
-`run_task(...)` returns a task result tree. Check the host summary before
-assuming the task succeeded for every host.
+High-level task calls return `RunResults`: an ordered `task_results` collection
+and one invocation `cleanup` report. A single-task call has one root; subtasks
+stay inside that root. A task-list call may have several roots or none. Check
+both host outcomes and cleanup evidence before treating the run as successful.
 
 === ":fontawesome-brands-rust: Rust"
+
+    Keep the wrapper when inspecting cleanup, and select a root for task summaries:
+
+    ```rust
+    let run = genja.run_task(CollectFacts, 1)?;
+    let results = &run.task_results()[0];
+    println!("cleanup successful: {}", run.cleanup().is_successful());
+    ```
 
     ```rust
     let summary = results.task_summary();
@@ -221,6 +231,14 @@ assuming the task succeeded for every host.
 
 === ":fontawesome-brands-python: Python"
 
+    Keep the wrapper when inspecting cleanup, and select a root for host summaries:
+
+    ```python
+    run = genja.run_task(CollectFacts, run_options=genja_lib.TaskRunOptions(max_depth=1))
+    results = run.task_results[0]
+    print(run.cleanup)
+    ```
+
     ```python
     print(results.host_summary())
 
@@ -230,6 +248,44 @@ assuming the task succeeded for every host.
 
 Use `task_summary()` when you need recursive counts for a task tree with
 sub-tasks. See [Result Formats](#result-formats) for normalized and raw output.
+
+Execution errors and unsuccessful required cleanup preserve collected results.
+Preflight errors, such as invalid configuration or a missing runner, occur before
+task execution. Failed host outcomes alone are recorded in the task trees.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    match genja.run_task(CollectFacts, 1) {
+        Ok(run) => println!("{} root(s)", run.task_results().len()),
+        Err(genja::GenjaError::Run(error)) => {
+            println!("cleanup: {:?}", error.results().cleanup());
+            println!("collected roots: {}", error.results().task_results().len());
+            if let Some(original) = error.execution_error() {
+                eprintln!("execution: {original}");
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    import genja
+
+    try:
+        run = runtime.run_task(CollectFacts)
+    except genja.RunError as error:
+        print(error.run_results.cleanup)
+        print(error.run_results.task_results)
+        if error.execution_error is not None:
+            print(error.execution_error)  # also available as error.__cause__
+    ```
+
+`RunResults` JSON has `task_results` and `cleanup` fields. Each task tree uses
+the [result format](#result-formats) selected by the exporter. Cleanup is separate
+from host outcomes and appears once for the whole invocation, including an empty list.
 
 ## Ordered Task Lists And Recovery
 
@@ -332,7 +388,7 @@ sub-tasks for execution trees such as deploy, validate, and collect logs.
 
     let options = TaskRunOptions::new(2)
         .with_subtask_continuation(SubtaskContinuation::Always);
-    let results = genja.run_task_with_options(my_task, options)?;
+    let results = genja.run_task_with_options(my_task, options)?.into_task_results().remove(0);
     ```
 
 === ":fontawesome-brands-python: Python"
@@ -355,7 +411,7 @@ sub-tasks for execution trees such as deploy, validate, and collect logs.
         max_depth=2,
         subtask_continuation=genja.SubtaskContinuation.ALWAYS,
     )
-    results = runtime.run_task(MyTask, run_options=options)
+    results = (runtime.run_task(MyTask, run_options=options)).task_results[0]
     ```
 
 ## Task Metadata
@@ -1052,8 +1108,8 @@ policy themselves. Each task retains its own `allow`, `max_attempts`, and
     }
 
     // One task tree, with synchronous or asynchronous invocation:
-    let results = genja.run_task_with_retry_policy(my_task, 1, ImmediateRetry)?;
-    // genja.run_task_with_retry_policy_async(my_task, 1, ImmediateRetry).await?;
+    let results = genja.run_task_with_retry_policy(my_task, 1, ImmediateRetry)?.into_task_results().remove(0);
+    // genja.run_task_with_retry_policy_async(my_task, 1, ImmediateRetry).await?.into_task_results().remove(0);
     ```
 
     For a task that supports dry-run, pass runtime options alongside the policy:
@@ -1066,7 +1122,7 @@ policy themselves. Each task retains its own `allow`, `max_attempts`, and
         my_dry_run_task,
         options,
         ImmediateRetry,
-    )?;
+    )?.into_task_results().remove(0);
     ```
 
     The async form is `run_task_with_retry_policy_and_options_async(...)`.
@@ -1082,7 +1138,7 @@ policy themselves. Each task retains its own `allow`, `max_attempts`, and
         RetryableBackup,
         ExponentialRetry::new(3, 60_000)?,
     );
-    let results = genja.run_tasks(tasks, 1)?;
+    let results = genja.run_tasks(tasks, 1)?.into_task_results();
     ```
 
     `add_task(task)` still adds a task without an invocation policy. For a policy
@@ -1182,7 +1238,7 @@ The check hook must match the task execution mode:
     }
 
     let genja = Genja::from_settings_file("settings.yaml")?;
-    let results = genja.run_task(EnsureNtp, 1)?;
+    let results = genja.run_task(EnsureNtp, 1)?.into_task_results().remove(0);
     # Ok::<(), genja::GenjaError>(())
     ```
 
@@ -1254,10 +1310,10 @@ The check hook must match the task execution mode:
 
     async def main() -> None:
         genja = genja_lib.Genja.from_settings_file("settings.yaml")
-        results = await genja.run_task_async(
+        results = (await genja.run_task_async(
             EnsureNtp,
             run_options=genja_lib.TaskRunOptions(max_depth=1),
-        )
+        )).task_results[0]
 
         print(results.to_json(pretty=True))
 
@@ -1419,7 +1475,7 @@ a host failure before calling the task body.
     let results = genja.run_task_with_options(
         ConfigureInterface,
         TaskRunOptions::new(1).with_dry_run(true),
-    )?;
+    )?.into_task_results().remove(0);
     # Ok::<(), genja::GenjaError>(())
     ```
 
@@ -1463,10 +1519,10 @@ a host failure before calling the task body.
 
 
     genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
+    results = (genja.run_task(
         ConfigureInterface,
         run_options=genja_lib.TaskRunOptions(max_depth=1, dry_run=True),
-    )
+    )).task_results[0]
     ```
 
 During dry-run, Genja resolves the task normally and opens any declared task
@@ -1537,7 +1593,90 @@ centralized result decoration. Tasks opt into them by plugin name:
 
 ## Result Formats
 
-Full results expose normalized and raw output:
+High-level invocations return `RunResults`. Its exports contain two top-level
+fields: `task_results`, an ordered list of root task trees, and `cleanup`, one
+report for the entire invocation. Single-task calls contain one root; an empty
+task list contains no roots. Subtasks stay inside their parent's result tree.
+
+This normalized run excerpt omits task timing and detailed close evidence:
+
+```json
+{
+  "task_results": [
+    {
+      "task_name": "collect_facts",
+      "hosts": {
+        "router1": {
+          "outcome": {
+            "passed": {
+              "summary": "collected facts"
+            }
+          }
+        }
+      },
+      "sub_tasks": {}
+    }
+  ],
+  "cleanup": {
+    "run_id": 42,
+    "entries": [
+      {
+        "hostname": "router1",
+        "plugin_name": "ssh",
+        "generation": 7,
+        "disposition": "closed"
+      }
+    ],
+    "elapsed_seconds": 0.002
+  }
+}
+```
+
+Each cleanup entry describes a tracked connection instance, so cleanup counts
+can differ from host counts. `generation` is absent for initial-opening cleanup.
+The optional `close` object contains the close evidence described below; shared
+and intentionally retained instances have no close object. An invocation with
+no tracked connections has an empty `entries` list.
+
+| Cleanup disposition | Meaning at the observation boundary |
+| --- | --- |
+| `closed` | Local closure is confirmed. |
+| `failed` | Closure returned an error. |
+| `unconfirmed` | Local cleanup could not be confirmed. |
+| `deferred` | Closure waits for active usage to finish. |
+| `shared` | Another active invocation owns the connection. |
+| `retained` | Explicit cross-run policy retains the connection. |
+
+Cleanup snapshots do not change after return and do not rewrite host outcomes.
+On execution or required cleanup failure, access the same wrapper through the
+[run error](#inspect-results).
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    let run = genja.run_task(CollectFacts, 1)?;
+    println!("{}", run.to_pretty_json_string()?);
+    println!("{}", run.to_raw_pretty_json_string()?);
+
+    let results = &run.task_results()[0];
+    println!("{}", results.to_pretty_json_string()?); // one task tree
+    println!("cleanup: {:?}", run.cleanup());
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    run = runtime.run_task(CollectFacts)
+    print(run.to_json(pretty=True))
+    data = run.to_dict()
+    raw = run.to_dict(raw=True)
+
+    results = run.task_results[0]
+    print(results.to_json(pretty=True))  # one task tree
+    print(run.cleanup)
+    ```
+
+Both run and task-result exporters expose normalized and raw output:
 
 - normalized output: default, with lowercase outcome keys and display timestamps and durations
 - raw output: the underlying serialized timestamps and duration fields
@@ -1634,7 +1773,7 @@ execution failure and describe local connection cleanup:
 | --- | --- |
 | `hostname`, `plugin_name` | Inventory identity; resolved credentials are excluded. |
 | `generation` | Managed instance identity, omitted for unmanaged and initial-opening instances. |
-| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, `idle_expiry`, or `idle_capacity` (the configured idle connection count was exceeded). |
+| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, `idle_expiry`, `idle_capacity` (the configured idle connection count was exceeded), or `run_finalization` (end-of-run cleanup). |
 | `state` | `pending`, `closed`, `failed`, `unconfirmed`, or `not_required`. A failed close returned an error; unconfirmed completion includes worker failure without a returned close. |
 | `close_requested`, `close_returned`, `close_success` | Separate facts: requesting closure, observing its return, and observing success. |
 | `deferred_active_use` | Closure currently waits for another lease or admitted operation. |
@@ -1785,7 +1924,7 @@ opens a working session. In that case,
 
     With `results.to_dict(raw=True)`, the corresponding outcome key is `Failed`.
     `to_json()` uses the same normalized keys; `to_json(raw=True)` uses raw keys.
-    This switch belongs to `TaskResults`. An individual native
+    This switch is available on `RunResults` and `TaskResults`. An individual native
     `HostTaskResult.to_dict()` uses Rust variant names, as do instance-level
     processor callback payloads.
 
@@ -1802,9 +1941,9 @@ opens a working session. In that case,
             print("setup close error:", close["error"]["message"])
     ```
 
-In normalized output, success fields such as `summary`, `metadata`, and
+Within each normalized task tree, success fields such as `summary`, `metadata`, and
 `messages` belong to the `outcome.passed` payload. Failure details belong to
-`outcome.failed.details`. This excerpt omits timing and execution metadata:
+`outcome.failed.details`. This single-task-tree excerpt omits timing and execution metadata:
 
 ```json
 {

@@ -16,8 +16,9 @@ Defaults are `None`, `None`, and `false`. Cross-run reuse requires positive idle
 expiry. Python uses seconds and optional integers; file loading preserves numeric
 types, including unsigned counts above `i64::MAX`, before strict field validation.
 Numeric strings and booleans cannot silently become retention durations or counts.
-Settings snapshots survive runner changes and filtered views. Automatic run
-finalization is later implementation work.
+Settings snapshots survive runner changes and filtered views. Phase 5.1 applies
+automatic finalization through high-level invocations, validated with workspace
+Rust checks and maintainer-run Python and Rust-backed tests.
 
 Phase 4.2 records each generation's `idle_since` and `idle_epoch` under the usage
 mutex. The final lease or operation release starts an idle interval only when
@@ -71,7 +72,8 @@ the existing lock ordering. `connection_close_observed` records return, includin
 failure; close success and local termination confirmation are separate facts.
 Opening, task-timeout, and failed-verification result diagnostics retain snapshots
 and primary errors. Unsafe retirement stops replacement attempts. Invocation
-cleanup reports and normal run finalization remain later work.
+cleanup reports preserve tracked generation observations and initial-opening
+cleanup snapshots from collected task results.
 
 Normalized `TaskResults` exports use snake_case outcome keys in the private human
 JSON view; native `HostTaskOutcome` and raw serde exports retain Rust variant
@@ -88,6 +90,53 @@ Blocking bodies retain separate admitted-work guards in their actual worker
 closures. Python coroutine wrappers retain completion tokens through `finally`;
 dropping a Rust waiter cannot release their usage before Python exits. These
 tokens do not extend authorization for new commands after the task lease ends.
+
+### Run Finalization
+
+A run ledger holds strong references to generations it used, including retired
+generations already removed from the cache. Entries hold run identifiers rather
+than run owners, avoiding a reference cycle. Admission locks the run ledger before
+entry usage; finalization uses the same order, finishes admission, and removes
+only its own ownership. A low-level `ConnectionRun` drop releases ownership only;
+high-level invocation guards explicitly request finalization on completion or drop.
+
+Finalization shares one idempotent operation and fixed observation deadline.
+Another run owner produces `Shared`; explicit cross-run reuse produces `Retained`
+only for unused reusable instances. Other generations are fenced before owned
+closure waits for their admitted usage. All closes are queued before observation;
+existing task-timeout budgets are not reset. Reports freeze each instance's final
+disposition at the observation boundary, without rewriting host outcomes.
+
+One lazily prepared executor belongs to each pool: one async coordinator and at
+most sixteen blocking close callbacks. Admission prepares it before opening so
+high-level drop cleanup never needs to build a runtime. Async usage waits occupy
+no callback slot. Owned workers retain the pool and instance through closure and
+survive caller runtime teardown. Dropping the executor uses background shutdown,
+including when its own worker releases the last pool owner. There is no global
+executor and no thread per connection. Backend close enters the opening runtime
+context when available; this does not keep its event loop running.
+
+`RunResults` owns ordered root results and a `RunCleanupReport`. `RunError`
+preserves this wrapper and an optional execution error. Built-in runners attach
+collected partial roots through `GenjaError::TaskExecution` on fatal errors.
+Failed initial-opening evidence has no managed generation and is copied from
+collected host metadata without receiving a new observation interval. Opening
+workers retain their existing independent ownership and cleanup responsibility.
+
+```mermaid
+flowchart TD
+    Finish["Execution completes, fails, or caller drops"] --> Ledger["Finish admission and release this run's ownership"]
+    Ledger --> Other{"Another run owns the generation?"}
+    Other -->|Yes| Shared["Report shared; preserve its work"]
+    Other -->|No| Retain{"Explicit retention and no active usage?"}
+    Retain -->|Yes| Cached["Report retained; maintenance still applies"]
+    Retain -->|No| Fence["Fence and join or request owned close"]
+    Fence --> Wait["Close after final usage; bounded backend workers"]
+    Wait --> Observe["Observe one total interval without resetting timeout cleanup"]
+    Shared --> Report["One immutable invocation cleanup report"]
+    Cached --> Report
+    Observe --> Report
+```
 
 ### Managed Connection Entry Flow
 
@@ -213,7 +262,7 @@ bind it immediately; other paths validate it before execution. Direct pool users
 configure before acquisition, which otherwise binds defaults. Matching settings
 are idempotent; conflicts across shared inventories/views fail without mutation.
 The identity includes idle timeout, capacity, and cross-run reuse. Idle expiry and
-capacity are applied; run-finalization retention remains later work.
+capacity are applied; high-level finalization also applies cross-run retention.
 
 A positive timeout or configured count limit starts one manager-owned thread and
 a dedicated Tokio runtime; disabling both starts neither. Usage changes signal a generation-counted condition

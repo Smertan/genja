@@ -75,13 +75,13 @@ genja = genja.Genja.from_hosts({
     "router2": {"hostname": "10.0.0.2", "platform": "nxos"},
 }).with_runner("serial")
 
-results = genja.run_task(BackupTask)
+results = (genja.run_task(BackupTask)).task_results[0]
 print(results.to_dict())
 
 tasks = genja.Tasks()
 tasks.add_task(BackupTask)
 
-all_results = genja.run_tasks(tasks)
+all_results = (genja.run_tasks(tasks)).task_results
 print([result.task_name for result in all_results])
 ```
 
@@ -125,7 +125,7 @@ async def main() -> None:
         "router1": {"hostname": "10.0.0.1", "platform": "ios"},
     }).with_runner("serial")
 
-    results = await runtime.run_task_async(BackupTaskAsync)
+    results = (await runtime.run_task_async(BackupTaskAsync)).task_results[0]
     print(results.to_dict())
 
 

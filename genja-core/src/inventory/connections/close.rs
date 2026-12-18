@@ -26,6 +26,8 @@ pub enum ConnectionCloseReason {
     IdleExpiry,
     /// The configured maximum retained idle connection count was exceeded.
     IdleCapacity,
+    /// The final invocation owner finished and cross-run retention is disabled.
+    RunFinalization,
 }
 
 /// State observed for one close operation; no state proves remote termination.

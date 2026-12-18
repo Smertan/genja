@@ -51,10 +51,10 @@
 //! genja = Genja.builder(inventory).with_settings(settings).build()
 //!
 //! # Execute task
-//! results = genja.run_task(
+//! results = (genja.run_task(
 //!     TaskClass,
 //!     run_options=genja.TaskRunOptions(max_depth=10),
-//! )
+//! )).task_results[0]
 //! ```
 //!
 //! ## Plugin Management

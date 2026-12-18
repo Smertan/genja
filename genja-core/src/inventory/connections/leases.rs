@@ -2,7 +2,9 @@
 //!
 //! Idle metadata changes under the usage mutex alongside admission and retirement.
 //! A configured maintenance service observes idle timestamps independently of
-//! invocation runtimes. With expiry and capacity both disabled, no service starts.
+//! invocation runtimes. With expiry and capacity disabled, no idle service starts.
+//! High-level invocation guards request finalization independently of maintenance;
+//! one pool-owned executor keeps closure alive after caller runtime teardown.
 
 use super::{
     Connection, ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseReason,
@@ -18,7 +20,10 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
 
+mod finalization;
 mod maintenance;
+mod retirement;
+pub use finalization::ConnectionRunFinalization;
 use maintenance::{Maintenance, MaintenanceSignal, RetentionPolicy};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -34,7 +39,17 @@ pub struct ConnectionRun(Arc<RunState>);
 #[derive(Debug)]
 struct RunState {
     id: u64,
-    entries: Mutex<Vec<Weak<Entry>>>,
+    // Preserve completed generations until run finalization can report them.
+    // Entries store run IDs, not run objects, so this does not form an ownership cycle.
+    ledger: Mutex<RunLedger>,
+}
+
+#[derive(Debug, Default)]
+struct RunLedger {
+    entries: Vec<Arc<Entry>>,
+    pool: Option<Weak<PoolState>>,
+    finished: bool,
+    finalization: Option<ConnectionRunFinalization>,
 }
 
 impl ConnectionRun {
@@ -42,7 +57,7 @@ impl ConnectionRun {
     pub fn new() -> Self {
         Self(Arc::new(RunState {
             id: next_id(),
-            entries: Mutex::default(),
+            ledger: Mutex::default(),
         }))
     }
 
@@ -51,12 +66,37 @@ impl ConnectionRun {
         self.0.id
     }
 
-    fn register(&self, entry: &Arc<Entry>) {
-        let mut entries = self.0.entries.lock().expect("run ownership poisoned");
-        let mut usage = entry.usage.lock().expect("connection usage poisoned");
-        if usage.runs.insert(self.id()) {
-            entries.push(Arc::downgrade(entry));
+    fn ensure_active(&self) -> Result<(), ConnectionOpenError> {
+        if self
+            .0
+            .ledger
+            .lock()
+            .expect("run ownership poisoned")
+            .finished
+        {
+            return Err(ConnectionOpenError::new(
+                super::ConnectionFailureKind::Permanent,
+                "connection invocation has finished",
+            ));
         }
+        Ok(())
+    }
+
+    fn bind_pool(&self, pool: &ManagedConnectionPool) -> Result<(), ConnectionOpenError> {
+        let mut ledger = self.0.ledger.lock().expect("run ownership poisoned");
+        let owner = Arc::downgrade(&pool.0);
+        if ledger
+            .pool
+            .as_ref()
+            .is_some_and(|current| !Weak::ptr_eq(current, &owner))
+        {
+            return Err(ConnectionOpenError::new(
+                super::ConnectionFailureKind::Permanent,
+                "a connection run scope belongs to one shared connection manager",
+            ));
+        }
+        ledger.pool.get_or_insert(owner);
+        Ok(())
     }
 }
 
@@ -69,11 +109,11 @@ impl Default for ConnectionRun {
 impl Drop for RunState {
     fn drop(&mut self) {
         for entry in self
-            .entries
+            .ledger
             .get_mut()
             .expect("run ownership poisoned")
+            .entries
             .iter()
-            .filter_map(Weak::upgrade)
         {
             entry
                 .usage
@@ -132,6 +172,7 @@ impl Usage {
 #[derive(Default)]
 struct Retirement {
     close: Option<ConnectionCloseHandle>,
+    budget: Option<Arc<super::ConnectionCleanupBudget>>,
 }
 
 struct Entry {
@@ -259,6 +300,7 @@ pub struct ConnectionUsage {
 pub struct ConnectionHandle {
     entry: Arc<Entry>,
     lease_id: u64,
+    cleanup: Option<Arc<super::ConnectionCleanupBudget>>,
 }
 
 impl ConnectionHandle {
@@ -381,6 +423,10 @@ impl ConnectionLease {
 
     fn try_new(entry: Arc<Entry>, run: Option<&ConnectionRun>) -> Option<Self> {
         let lease_id = next_id();
+        let mut ledger = run.map(|run| run.0.ledger.lock().expect("run ownership poisoned"));
+        if ledger.as_ref().is_some_and(|ledger| ledger.finished) {
+            return None;
+        }
         {
             let mut usage = entry.usage.lock().expect("connection usage poisoned");
             if usage.retiring {
@@ -391,13 +437,24 @@ impl ConnectionLease {
                 *count -= 1;
             }
             usage.leases.insert(lease_id);
+            if let Some(run) = run {
+                if usage.runs.insert(run.id()) {
+                    ledger
+                        .as_mut()
+                        .expect("run ledger exists")
+                        .entries
+                        .push(entry.clone());
+                }
+            }
         }
-        if let Some(run) = run {
-            run.register(&entry);
-        }
+        drop(ledger);
         entry.notify_changed();
         Some(Self {
-            handle: ConnectionHandle { entry, lease_id },
+            handle: ConnectionHandle {
+                entry,
+                lease_id,
+                cleanup: None,
+            },
             _run: run.cloned(),
         })
     }
@@ -433,6 +490,7 @@ struct PoolState {
     maintenance: Mutex<Maintenance>,
     signal: Arc<MaintenanceSignal>,
     idle_count: Arc<Mutex<usize>>,
+    retirement_executor: std::sync::OnceLock<Result<retirement::RetirementExecutor, String>>,
 }
 
 /// Managed task sessions isolated from legacy raw manager cache helpers.
@@ -454,6 +512,7 @@ impl ManagedConnectionPool {
             maintenance: Mutex::default(),
             signal: Arc::default(),
             idle_count: Arc::default(),
+            retirement_executor: std::sync::OnceLock::new(),
         }))
     }
 
@@ -462,7 +521,7 @@ impl ManagedConnectionPool {
     /// Matching calls are idempotent. Conflicting settings fail without changing
     /// another runtime's policy. A positive timeout or configured count limit
     /// starts manager-owned idle maintenance. With both disabled, no service starts.
-    /// Cross-run settings are bound, but run-finalization retention is not enabled yet.
+    /// Run finalization also honors the bound cross-run retention setting.
     /// Call before acquisition; direct unconfigured acquisition binds defaults.
     pub fn configure_retention(&self, core: &CoreConfig) -> Result<(), ConnectionOpenError> {
         self.configure_policy(RetentionPolicy::from(core))
@@ -493,6 +552,13 @@ impl ManagedConnectionPool {
         run: &ConnectionRun,
     ) -> Result<Option<ConnectionLease>, ConnectionOpenError> {
         self.ensure_policy()?;
+        run.ensure_active()?;
+        run.bind_pool(self)?;
+        self.retirement_handle().map_err(|error| {
+            ConnectionOpenError::from(format!(
+                "could not prepare connection cleanup executor: {error}"
+            ))
+        })?;
         let gate = self.gate(key);
         let _gate = match options.deadline {
             Some(deadline) => tokio::time::timeout_at(deadline.into(), gate.lock_owned())
@@ -501,6 +567,7 @@ impl ManagedConnectionPool {
             None => gate.lock_owned().await,
         };
         loop {
+            run.ensure_active()?;
             let old = self.0.entries.get(key).map(|entry| entry.value().clone());
             if let Some(entry) = old {
                 let retiring = entry
@@ -567,8 +634,16 @@ impl ManagedConnectionPool {
                 self.0.entries.insert(key.clone(), fresh.clone());
                 entry = fresh;
             }
-            if let Some(lease) = ConnectionLease::try_new(entry.clone(), Some(run)) {
+            if let Some(mut lease) = ConnectionLease::try_new(entry.clone(), Some(run)) {
+                lease.handle.cleanup = Some(options.cleanup.clone());
                 return Ok(Some(lease));
+            }
+            if run.ensure_active().is_err() {
+                self.start_retirement(&entry, ConnectionCloseReason::RunFinalization);
+                return Err(ConnectionOpenError::new(
+                    super::ConnectionFailureKind::Permanent,
+                    "connection invocation has finished",
+                ));
             }
             self.observe_retirement(&entry, options).await?;
         }
@@ -624,6 +699,15 @@ impl ManagedConnectionPool {
         entry: &Arc<Entry>,
         reason: ConnectionCloseReason,
     ) -> ConnectionCloseHandle {
+        self.start_retirement_with_budget(entry, reason, None)
+    }
+
+    fn start_retirement_with_budget(
+        &self,
+        entry: &Arc<Entry>,
+        reason: ConnectionCloseReason,
+        budget: Option<Arc<super::ConnectionCleanupBudget>>,
+    ) -> ConnectionCloseHandle {
         let deferred = {
             let mut usage = entry.usage.lock().expect("connection usage poisoned");
             let mut count = entry.idle_count.lock().expect("idle count poisoned");
@@ -645,48 +729,8 @@ impl ManagedConnectionPool {
         close.request();
         close.set_deferred_active_use(deferred);
         retirement.close = Some(close.clone());
-        let backend = self.clone();
-        let entry = entry.clone();
-        let worker_close = close.clone();
-        let runtime = entry
-            .runtime
-            .clone()
-            .unwrap_or_else(tokio::runtime::Handle::current);
-        // The owned worker continues after a waiter drops. Backend code runs
-        // outside the async executor, and failed retirement fences this generation.
-        let spawned = std::thread::Builder::new()
-            .name("genja-connection-retire".into())
-            .spawn(move || {
-                let _context = runtime.enter();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runtime.block_on(entry.wait_unused());
-                    worker_close.set_deferred_active_use(false);
-                    backend
-                        .0
-                        .backend
-                        .close_connection_if_current(&entry.key, &entry.connection)
-                }));
-                if matches!(result, Ok(Ok(true))) {
-                    backend
-                        .0
-                        .entries
-                        .remove_if(&entry.key, |_, current| Arc::ptr_eq(current, &entry));
-                }
-                match result {
-                    Ok(Ok(true)) => worker_close.complete(Ok(())),
-                    Ok(Err(error)) => worker_close.complete(Err(error)),
-                    Ok(Ok(false)) => worker_close
-                        .unconfirmed("expected connection instance was absent during retirement"),
-                    Err(_) => worker_close.unconfirmed(
-                        "connection retirement worker panicked; local cleanup is unconfirmed",
-                    ),
-                }
-            });
-        if let Err(error) = spawned {
-            close.unconfirmed(format!(
-                "could not start connection retirement worker: {error}"
-            ));
-        }
+        retirement.budget = budget;
+        self.dispatch_retirement(entry.clone(), close.clone());
         close
     }
 
@@ -699,6 +743,14 @@ impl ManagedConnectionPool {
         previous: Option<&ConnectionHandle>,
     ) -> Result<Option<ConnectionLease>, ConnectionOpenError> {
         self.ensure_policy()?;
+        run.ensure_active()?;
+        run.bind_pool(self)?;
+        self.retirement_handle().map_err(|error| {
+            ConnectionOpenError::from(format!(
+                "could not prepare connection cleanup executor: {error}"
+            ))
+        })?;
+        let cleanup = previous.and_then(|handle| handle.cleanup.clone());
         if let Some(previous) = previous {
             previous.revoke();
         }
@@ -763,7 +815,16 @@ impl ManagedConnectionPool {
                         Arc::downgrade(&pool.0.signal),
                         pool.0.idle_count.clone(),
                     );
-                    let lease = ConnectionLease::new(entry.clone(), Some(&run));
+                    let Some(mut lease) = ConnectionLease::try_new(entry.clone(), Some(&run))
+                    else {
+                        pool.0.entries.insert(key, entry.clone());
+                        pool.start_retirement(&entry, ConnectionCloseReason::RunFinalization);
+                        let _ = tx.send(Err(ConnectionOpenError::from(
+                            "connection invocation has finished",
+                        )));
+                        return;
+                    };
+                    lease.handle.cleanup = cleanup;
                     pool.0.entries.insert(key, entry.clone());
                     let sent = tx.send(Ok(Some(lease))).is_ok();
                     if !(sent && accepted.recv().is_ok()) {
@@ -798,8 +859,12 @@ impl ManagedConnectionPool {
     /// Panics when called outside a Tokio runtime.
     pub fn request_close(&self, handle: ConnectionHandle) -> ConnectionCloseHandle {
         handle.revoke();
-        self.start_retirement(&handle.entry, ConnectionCloseReason::TaskTimeout)
-            .with_gate(self.gate(handle.key()))
+        self.start_retirement_with_budget(
+            &handle.entry,
+            ConnectionCloseReason::TaskTimeout,
+            handle.cleanup.clone(),
+        )
+        .with_gate(self.gate(handle.key()))
     }
 }
 

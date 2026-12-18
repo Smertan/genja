@@ -18,6 +18,9 @@
 //!   values with a semantic [`HostTaskOutcome`] and separate [`HostExecutionMetadata`].
 //! - **Result Tracking**: The [`TaskResults`] structure maintains a hierarchical tree
 //!   of execution results for tasks and their sub-tasks across all hosts.
+//!   High-level invocations return [`RunResults`] with ordered root trees and one
+//!   separate cleanup report. [`RunError`] retains this wrapper and the original
+//!   execution error when execution or required cleanup fails.
 //! - **Rich Metadata**: Tasks can attach detailed metadata including per-host execution
 //!   timing, retry state, warnings, messages, diffs, and custom data to their results.
 //!   Optional `execution_metadata.connection` summaries retain initial connection
@@ -677,6 +680,8 @@ use tokio::time::{Duration, Instant, sleep, timeout};
 
 pub mod registration;
 mod retry;
+mod run;
+pub use run::{RunError, RunResults};
 pub mod spec;
 
 pub use registration::{

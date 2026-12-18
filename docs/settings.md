@@ -358,8 +358,11 @@ closure prevents reuse. Null disables time-based expiry. Maintenance starts when
 either an idle timeout or an idle count limit is configured; with both null,
 no maintenance service starts.
 
-Automatic end-of-run cleanup and run-finalization retention are not enabled by
-these settings yet. The cross-run value is stored and validated.
+At the end of each high-level invocation, Genja releases that run's ownership and
+closes eligible connections by default. A task-list invocation shares connections
+across all its roots before this cleanup. Null disables idle expiry between tasks;
+it does not disable end-of-run cleanup. Connections owned by another active run
+stay available to that run.
 
 See [Managed Connection Lifecycle](connection.md#managed-connection-lifecycle)
 for the sequence from acquisition and lease protection through idle expiry and closure.
@@ -392,7 +395,9 @@ selection until its lifecycle work releases access; younger idle connections
 are retained while that selection waits.
 
 `reuse_connections_across_runs` accepts a boolean and defaults to false. Enabling
-it requires a positive `connection_idle_timeout`. Omitted fields use the defaults
+it requires a positive `connection_idle_timeout`. When enabled, finalization retains
+eligible unused sessions for later invocations on the same supported runtime;
+idle expiry and capacity limits still apply. Omitted fields use the defaults
 shown above. Switching runners and filtering hosts preserve these settings.
 
 Configured constructors bind one retention policy to the shared manager; other
@@ -467,8 +472,8 @@ This policy covers the three retention fields independently of runner selection.
     Keep any event loop required by the connection plugin running until cleanup
     completes. Idle maintenance does not keep a Python event loop alive or transfer
     loop-bound objects to another loop. An async close that cannot complete reports
-    failed or unconfirmed cleanup. Runtime-affine cross-run retention is not enabled
-    by the stored cross-run setting.
+    failed or unconfirmed cleanup. Cross-run reuse requires a persistent supported
+    runtime and does not transfer connections between unrelated event loops.
 
 ## Inventory
 

@@ -14,7 +14,7 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``LoggingConfig``
 
 ``CoreConfig`` configures managed idle expiry and oldest-idle capacity eviction.
-Automatic end-of-run cleanup is not enabled by its settings yet.
+High-level invocations close eligible sessions unless cross-run reuse retains them.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ class CoreConfig:
                 Oldest idle instances retire above the limit; zero requests no idle retention.
                 Active usage is excluded. This limit works with idle expiry disabled.
             reuse_connections_across_runs: Requested post-run retention, requiring
-                a positive idle timeout. Run-finalization retention is not applied yet.
+                a positive idle timeout. Retains eligible unused sessions at run completion.
         """
         ...
 

@@ -91,7 +91,7 @@ class CoreConfig:
         Capacity is a nonnegative integer or None for unlimited retention.
         Cross-run retention requires a positive idle timeout.
         Idle capacity evicts oldest idle instances independently of time-based expiry.
-        Active usage is excluded. Run-finalization retention is not enabled yet.
+        Active usage is excluded. Cross-run reuse retains eligible unused sessions at run completion.
         """
         ...
     @property
@@ -763,6 +763,36 @@ class Tasks:
         """Return a task definition by index."""
         ...
 
+class RunResults:
+    """One invocation's ordered root results and immutable cleanup report."""
+
+    @property
+    def task_results(self) -> list[TaskResults]:
+        """One root for a single task, or zero or more roots for a task list."""
+        ...
+
+    @property
+    def cleanup(self) -> dict[str, Any]:
+        """Cleanup snapshot with run_id, entries, and elapsed_seconds."""
+        ...
+
+    def to_dict(self, *, raw: bool = False) -> dict[str, Any]:
+        """Export task_results and cleanup; raw retains native task variants."""
+        ...
+
+    def to_json(self, *, raw: bool = False, pretty: bool = False) -> str:
+        """Serialize the invocation, including its single cleanup report."""
+        ...
+
+class RunError(RuntimeError):
+    """Execution or cleanup failure preserving run_results and its original cause."""
+
+    run_results: RunResults
+    """Collected root results and the final cleanup observation."""
+
+    execution_error: BaseException | None
+    """Original execution error, also exposed as __cause__, if present."""
+
 class TaskResults:
     """Aggregated task execution results."""
 
@@ -1233,7 +1263,7 @@ class Genja:
         self,
         task_class: type[GenjaTaskProtocol],
         run_options: TaskRunOptions | None = None,
-    ) -> TaskResults:
+    ) -> RunResults:
         """Execute one decorated task class against selected hosts.
 
         The task runs through the configured runner plugin and results are
@@ -1245,41 +1275,40 @@ class Genja:
                 dry-run mode.
 
         Returns:
-            Aggregated task results containing passed, failed, and skipped hosts.
+            One invocation with a single item in task_results and a cleanup report.
 
         Raises:
-            ValueError: If the task class is invalid, task execution fails, the
-                runner fails, or the task exceeds the allowed sub-task depth.
+            ValueError: If task configuration or invocation validation fails.
+            RunError: If execution or cleanup fails; inspect run_results and execution_error.
         """
         ...
     def run_task_async(
         self,
         task_class: type[GenjaTaskProtocol],
         run_options: TaskRunOptions | None = None,
-    ) -> Awaitable[TaskResults]:
+    ) -> Awaitable[RunResults]:
         """Asynchronously execute one decorated task class against selected hosts.
 
         This is the async counterpart to `run_task()` and returns an awaitable that
-        resolves to aggregated task results.
+        resolves to one RunResults after bounded finalization.
         """
         ...
     def run_tasks(
         self,
         tasks: Tasks,
         run_options: TaskRunOptions | TaskListRunOptions | None = None,
-    ) -> list[TaskResults]:
+    ) -> RunResults:
         """Execute an ordered task collection against selected hosts.
 
         Each entry in `tasks` is a root task and may declare nested sub-tasks. The
-        returned list preserves input order, so `results[n]` corresponds to
-        `tasks[n]`.
+        task_results list preserves input order; cleanup belongs to the whole invocation.
         """
         ...
     def run_tasks_async(
         self,
         tasks: Tasks,
         run_options: TaskRunOptions | TaskListRunOptions | None = None,
-    ) -> Awaitable[list[TaskResults]]:
+    ) -> Awaitable[RunResults]:
         """Asynchronously execute an ordered task collection against selected hosts.
 
         This is the async counterpart to `run_tasks()` and preserves task result

@@ -608,16 +608,23 @@ pub trait PluginRunner: Plugin {
     ) -> Result<Vec<TaskResults>, genja_core::GenjaError> {
         let mut results = Vec::with_capacity(tasks.len());
         for task in tasks.iter() {
-            results.push(
-                self.run_task(
+            let result = self
+                .run_task(
                     task,
                     hosts,
                     connection_resolver.clone(),
                     runner_config,
                     run_options,
                 )
-                .await?,
-            );
+                .await;
+            match result {
+                Ok(result) => results.push(result),
+                Err(error) => {
+                    return Err(genja_core::GenjaError::with_partial_task_results(
+                        results, error,
+                    ));
+                }
+            }
         }
         Ok(results)
     }

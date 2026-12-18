@@ -12,7 +12,7 @@
 //!   idle count limit, and cross-run reuse. Defaults are disabled expiry, no count
 //!   limit, and no cross-run reuse. Positive idle expiry is applied by managed
 //!   runtime connections, and a configured idle count evicts the oldest idle
-//!   instances. Run finalization is not enabled yet.
+//!   instances. High-level finalization closes eligible sessions by default.
 //!
 //! # Configuration Precedence
 //!

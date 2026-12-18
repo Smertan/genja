@@ -36,6 +36,8 @@ from .genja import (
     TaskRunOptions,
     SubtaskContinuation,
     TaskResults,
+    RunResults,
+    RunError,
     Tasks,
 )
 from .connection import (
@@ -111,6 +113,8 @@ __all__ = [
     "SubtaskContinuation",
     "Tasks",
     "TaskResults",
+    "RunResults",
+    "RunError",
     "Genja",
     "GenjaBuilder",
     "task",

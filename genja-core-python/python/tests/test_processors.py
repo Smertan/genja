@@ -2,6 +2,7 @@ import sys
 import textwrap
 
 import genja
+import pytest
 from tests.fixtures.processor_plugins import AuditProcessor
 from genja.task import Host, TaskSuccessResult, task
 
@@ -15,6 +16,42 @@ class ProcessorBackupTask:
         )
 
 
+@pytest.mark.parametrize("runner", ["serial", "threaded"])
+def test_fatal_processor_error_preserves_collected_roots_and_original_cause(runner):
+    class FailingAudit(AuditProcessor):
+        def on_task_finish(self, context, results):
+            raise RuntimeError("controlled processor failure")
+
+    @task(name="before_processor_failure")
+    class Before:
+        def start(self, task, host, context):
+            return TaskSuccessResult()
+
+    plugins = genja.PluginManager()
+    plugins.register_plugin(FailingAudit())
+    runtime = genja.Genja.from_hosts(
+        {"router1": Host(hostname="192.0.2.1")},
+        plugin_manager=plugins,
+    ).with_runner(runner)
+    tasks = genja.Tasks()
+    tasks.add_task(Before)
+    tasks.add_task(ProcessorBackupTask)
+    tasks.add_task(Before)
+    with pytest.raises(genja.RunError) as raised:
+        runtime.run_tasks(tasks)
+    error = raised.value
+    assert error.__cause__ is error.execution_error
+    assert "controlled processor failure" in str(error.execution_error)
+    assert [root.task_name for root in error.run_results.task_results] == [
+        "before_processor_failure",
+        "processor_backup",
+    ]
+    assert all(
+        root.passed_hosts == ["router1"] for root in error.run_results.task_results
+    )
+    assert error.run_results.cleanup["entries"] == []
+
+
 def test_plugin_manager_register_plugin_executes_python_processor():
     plugins = genja.PluginManager()
     processor = AuditProcessor()
@@ -24,7 +61,7 @@ def test_plugin_manager_register_plugin_executes_python_processor():
         {"router1": Host(hostname="10.0.0.1", platform="ios")},
         plugin_manager=plugins,
     ).with_runner("serial")
-    results = runtime.run_task(ProcessorBackupTask)
+    results = (runtime.run_task(ProcessorBackupTask)).task_results[0]
     data = results.to_dict()
 
     assert data["summary"] == "processed by audit"
@@ -75,7 +112,7 @@ def test_plugin_manager_loads_python_processors_from_pyproject(tmp_path):
             {"router1": Host(hostname="10.0.0.1", platform="ios")},
             plugin_manager=plugins,
         ).with_runner("serial")
-        results = runtime.run_task(ProcessorBackupTask)
+        results = (runtime.run_task(ProcessorBackupTask)).task_results[0]
     finally:
         sys.path.remove(str(tmp_path))
         sys.modules.pop("processor_plugins", None)

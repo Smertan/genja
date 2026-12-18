@@ -26,6 +26,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   count and time-based expiry, including maintainer-run Python tests.
   Phase 4.5 public-API workflow regressions and the Python caller-loop bridge
   correction passed validation, including maintainer-run Python tests.
+  Phase 5.1 automatic finalization and uniform `RunResults` passed validation,
+  including maintainer-run Python tests. Summary logging, shutdown, and context
+  management are later work.
 
 Crate-specific records remain beside their code:
 

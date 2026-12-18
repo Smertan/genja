@@ -1,3 +1,10 @@
+//! Backend connection APIs, managed usage, and independently owned cleanup.
+//!
+//! Managed pools track task leases separately from invocation ownership. High-level
+//! finalization releases one run's ownership and returns a snapshot in
+//! [`RunCleanupReport`]; idle maintenance and finalization share close observations.
+//! Raw manager helpers retain their separate unmanaged ownership contract.
+
 use super::ResolvedConnectionParams;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -8,8 +15,10 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod attempts;
+mod cleanup;
 mod close;
 pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
+pub use cleanup::{RunCleanupDisposition, RunCleanupEntry, RunCleanupReport};
 pub use close::{
     ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseOperation,
     ConnectionCloseReason, ConnectionCloseState,
@@ -19,7 +28,7 @@ pub use metadata::*;
 mod leases;
 pub use leases::{
     ConnectionAccessError, ConnectionGuard, ConnectionHandle, ConnectionLease, ConnectionRun,
-    ConnectionUsage, ConnectionUsageGuard, ManagedConnectionPool,
+    ConnectionRunFinalization, ConnectionUsage, ConnectionUsageGuard, ManagedConnectionPool,
 };
 
 /// Backend-established eligibility for retrying an initial connection failure.

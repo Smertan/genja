@@ -360,6 +360,15 @@ pub enum GenjaError {
     InventoryLoad(InventoryLoadError),
     /// Connection setup or retirement failed, preserving typed cleanup diagnostics.
     ConnectionSetup(Box<crate::inventory::ConnectionOpenError>),
+    /// Invocation failure preserving task results, cleanup, and any original execution error.
+    Run(Box<crate::task::RunError>),
+    /// Runner failure with root results collected before the failure occurred.
+    TaskExecution {
+        /// Complete or partial root results in original order.
+        results: Vec<crate::task::TaskResults>,
+        /// Original execution error.
+        error: Box<GenjaError>,
+    },
     /// A human-readable error message.
     Message(String),
     /// Functionality is not implemented yet.
@@ -394,13 +403,46 @@ impl fmt::Display for GenjaError {
             GenjaError::ConfigLoad(err) => write!(f, "failed to load settings: {err}"),
             GenjaError::InventoryLoad(err) => write!(f, "failed to load inventory: {err}"),
             GenjaError::ConnectionSetup(err) => fmt::Display::fmt(err, f),
+            GenjaError::Run(err) => fmt::Display::fmt(err, f),
+            GenjaError::TaskExecution { error, .. } => fmt::Display::fmt(error, f),
             GenjaError::Message(msg) => write!(f, "{msg}"),
             GenjaError::NotImplemented(msg) => write!(f, "{msg}"),
         }
     }
 }
 
-impl std::error::Error for GenjaError {}
+impl std::error::Error for GenjaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Run(error) => Some(error.as_ref()),
+            Self::TaskExecution { error, .. } => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl GenjaError {
+    /// Attach already-collected roots without losing nested runner observations.
+    pub fn with_partial_task_results(
+        mut results: Vec<crate::task::TaskResults>,
+        error: Self,
+    ) -> Self {
+        let (nested, error) = error.into_partial_task_results();
+        results.extend(nested);
+        Self::TaskExecution {
+            results,
+            error: Box::new(error),
+        }
+    }
+
+    /// Recover collected roots and the original execution failure for run finalization.
+    pub fn into_partial_task_results(self) -> (Vec<crate::task::TaskResults>, Self) {
+        match self {
+            Self::TaskExecution { results, error } => (results, *error),
+            error => (Vec::new(), error),
+        }
+    }
+}
 
 impl fmt::Debug for GenjaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

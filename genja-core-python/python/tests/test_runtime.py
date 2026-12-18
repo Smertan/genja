@@ -248,7 +248,7 @@ def test_genja_runtime_runs_python_task_definition():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
         "router2": Host(hostname="10.0.0.2", platform="ios"),
     }).with_runner("serial")
-    results = runtime.run_task(RuntimeBackupTask)
+    results = (runtime.run_task(RuntimeBackupTask)).task_results[0]
     data = results.to_dict()
     summary = results.host_summary()
 
@@ -273,7 +273,7 @@ def test_genja_runtime_run_task_async_awaits_async_python_task():
             "router1": Host(hostname="10.0.0.1", platform="ios"),
             "router2": Host(hostname="10.0.0.2", platform="ios"),
         }).with_runner("serial")
-        return await runtime.run_task_async(RuntimeAsyncBackupTask)
+        return (await runtime.run_task_async(RuntimeAsyncBackupTask)).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -297,10 +297,12 @@ def test_genja_runtime_run_tasks_async_preserves_order():
         tasks = genja.Tasks()
         tasks.add_task(RuntimeBackupTask)
         tasks.add_task(RuntimeAsyncBackupTask)
-        return await runtime.run_tasks_async(
-            tasks,
-            run_options=genja.TaskRunOptions(max_depth=1),
-        )
+        return (
+            await runtime.run_tasks_async(
+                tasks,
+                run_options=genja.TaskRunOptions(max_depth=1),
+            )
+        ).task_results
 
     results = asyncio.run(run_case())
 
@@ -321,7 +323,7 @@ def test_genja_runtime_run_task_async_supports_asyncio_gather():
             runtime.run_task_async(RuntimeBackupTask),
             runtime.run_task_async(RuntimeAsyncBackupTask),
         )
-        return first, second
+        return first.task_results[0], second.task_results[0]
 
     first, second = asyncio.run(run_case())
 
@@ -348,7 +350,9 @@ def test_genja_runtime_runs_ordered_task_list_with_nested_subtasks():
         "runtime_parent",
     ]
 
-    results = runtime.run_tasks(tasks, run_options=genja.TaskRunOptions(max_depth=1))
+    results = (
+        runtime.run_tasks(tasks, run_options=genja.TaskRunOptions(max_depth=1))
+    ).task_results
 
     assert [result.task_name for result in results] == [
         "runtime_backup",
@@ -382,7 +386,9 @@ def test_python_invocation_can_select_subtask_continuation():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
 
-    default = runtime.run_task(Parent, run_options=genja.TaskRunOptions(max_depth=1))
+    default = (
+        runtime.run_task(Parent, run_options=genja.TaskRunOptions(max_depth=1))
+    ).task_results[0]
     default_child = default.to_dict(raw=True)["sub_tasks"]["continuation_child"]
     assert (
         default_child["hosts"]["router1"]["outcome"]["Skipped"]["reason"]
@@ -390,13 +396,15 @@ def test_python_invocation_can_select_subtask_continuation():
     )
     assert child_starts == []
 
-    always = runtime.run_task(
-        Parent,
-        run_options=genja.TaskRunOptions(
-            max_depth=1,
-            subtask_continuation=genja.SubtaskContinuation.ALWAYS,
-        ),
-    )
+    always = (
+        runtime.run_task(
+            Parent,
+            run_options=genja.TaskRunOptions(
+                max_depth=1,
+                subtask_continuation=genja.SubtaskContinuation.ALWAYS,
+            ),
+        )
+    ).task_results[0]
     always_child = always.to_dict(raw=True)["sub_tasks"]["continuation_child"]
     assert "Passed" in always_child["hosts"]["router1"]["outcome"]
     assert child_starts == ["10.0.0.1"]
@@ -408,10 +416,12 @@ def test_genja_runtime_run_tasks_rejects_plain_task_iterable():
     }).with_runner("serial")
 
     try:
-        runtime.run_tasks(
-            [RuntimeBackupTask, RuntimeParentTask],
-            run_options=genja.TaskRunOptions(max_depth=1),
-        )
+        (
+            runtime.run_tasks(
+                [RuntimeBackupTask, RuntimeParentTask],
+                run_options=genja.TaskRunOptions(max_depth=1),
+            )
+        ).task_results
     except ValueError as err:
         assert "tasks must be a genja.Tasks instance" in str(err)
     else:
@@ -422,7 +432,7 @@ def test_task_results_to_dict_normalizes_non_raw_and_preserves_raw_shape():
     runtime = genja.Genja.from_hosts({
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
-    results = runtime.run_task(RuntimeBackupTask)
+    results = (runtime.run_task(RuntimeBackupTask)).task_results[0]
 
     normalized = results.to_dict()
     raw = results.to_dict(raw=True)
@@ -530,7 +540,7 @@ def test_genja_filter_accessors_and_execution_respect_selected_hosts():
     }).with_runner("serial")
 
     filtered = runtime.filter_by_key_value("data.site.role", "^core$")
-    results = filtered.run_task(RuntimeBackupTask)
+    results = (filtered.run_task(RuntimeBackupTask)).task_results[0]
 
     assert results.passed_hosts == ["router1"]
     assert filtered.inventory()["router2"]["hostname"] == "10.0.0.2"
@@ -636,10 +646,12 @@ def test_genja_runtime_hides_depth_from_python_task_context():
     runtime = genja.Genja.from_hosts({
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
-    results = runtime.run_task(
-        RuntimeParentTask,
-        run_options=genja.TaskRunOptions(max_depth=1),
-    )
+    results = (
+        runtime.run_task(
+            RuntimeParentTask,
+            run_options=genja.TaskRunOptions(max_depth=1),
+        )
+    ).task_results[0]
     data = results.to_dict(raw=True)
 
     assert data["hosts"]["router1"]["outcome"]["Passed"]["metadata"] == {
@@ -668,7 +680,7 @@ def test_genja_runtime_passes_python_connection_into_runtime_context():
         },
         plugin_manager=plugins,
     ).with_runner("serial")
-    results = runtime.run_task(RuntimeConnectionTask)
+    results = (runtime.run_task(RuntimeConnectionTask)).task_results[0]
     data = results.to_dict()
 
     assert results.passed_hosts == ["router1"], data["hosts"]["router1"]
@@ -684,7 +696,7 @@ def test_connection_execution_metadata_is_preserved_in_raw_and_normalized_result
     runtime = genja.Genja.from_hosts(
         {"router1": Host(hostname="10.0.0.1")}, plugin_manager=plugins
     ).with_runner("serial")
-    first = runtime.run_task(RuntimeConnectionTask)
+    first = (runtime.run_task(RuntimeConnectionTask)).task_results[0]
     raw = first.to_dict(raw=True)["hosts"]["router1"]["execution_metadata"]
     normal = first.to_dict()["hosts"]["router1"]["execution_metadata"]
     assert raw["connection"] == normal["connection"]
@@ -694,15 +706,15 @@ def test_connection_execution_metadata_is_preserved_in_raw_and_normalized_result
     assert "cleanup" not in normal["connection"]
     assert "recovered" not in normal["connection"]
     assert "retry_exhausted" not in normal["connection"]
-    second = runtime.run_task(RuntimeConnectionTask).to_dict()
+    second = (runtime.run_task(RuntimeConnectionTask)).task_results[0].to_dict()
     cached = second["hosts"]["router1"]["execution_metadata"]["connection"]
-    assert cached["attempts"] == 0
-    assert cached["cache_reused"] is True
-    assert cached["outcome"] == "cache_reused"
+    assert cached["attempts"] == 1
+    assert cached["cache_reused"] is False
+    assert cached["outcome"] == "opened"
     assert "last_failure" not in cached
     assert "recovered" not in cached
     assert "retry_exhausted" not in cached
-    no_connection = runtime.run_task(RuntimeBackupTask).to_dict()
+    no_connection = (runtime.run_task(RuntimeBackupTask)).task_results[0].to_dict()
     assert "connection" not in no_connection["hosts"]["router1"]["execution_metadata"]
 
 
@@ -749,10 +761,12 @@ def test_genja_runtime_opens_python_connection_for_dry_run():
         },
         plugin_manager=plugins,
     ).with_runner("serial")
-    results = runtime.run_task(
-        RuntimeConnectionDryRunTask,
-        run_options=genja.TaskRunOptions(dry_run=True),
-    )
+    results = (
+        runtime.run_task(
+            RuntimeConnectionDryRunTask,
+            run_options=genja.TaskRunOptions(dry_run=True),
+        )
+    ).task_results[0]
     data = results.to_dict()
 
     assert calls == ["dry_run"]
@@ -781,5 +795,5 @@ def test_genja_builder_registers_plugin_and_builds_runtime():
         .build()
     )
 
-    results = runtime.run_task(RuntimeConnectionTask)
+    results = (runtime.run_task(RuntimeConnectionTask)).task_results[0]
     assert results.passed_hosts == ["router1"], results.to_dict()

@@ -1,9 +1,9 @@
 use ::genja::Genja as RuntimeGenja;
 use ::genja_core::inventory::{ConnectionHandle, ConnectionKey, ConnectionUsageGuard, Host, Hosts};
 use ::genja_core::task::{
-    HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, SessionVerificationConfig,
-    SubtaskContinuation, Task, TaskConnectionResolver, TaskDefinition, TaskError,
-    TaskExecutionMode, TaskFailure, TaskFailureKind, TaskInfo, TaskListFailureControl,
+    HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, RunResults,
+    SessionVerificationConfig, SubtaskContinuation, Task, TaskConnectionResolver, TaskDefinition,
+    TaskError, TaskExecutionMode, TaskFailure, TaskFailureKind, TaskInfo, TaskListFailureControl,
     TaskListRunOptions, TaskListTimeoutControl, TaskMessage, TaskResults, TaskResultsSummary,
     TaskRetryConfig, TaskRunOptions, TaskRuntimeContext, TaskSkip, TaskSuccess, Tasks,
     validate_explicit_task_id, validate_task_version,
@@ -1794,12 +1794,111 @@ impl PyTaskResults {
     }
 }
 
+// Invocation failure with immutable run_results and an optional execution cause.
+pyo3::create_exception!(
+    genja,
+    RunError,
+    PyRuntimeError,
+    "Invocation failure preserving run_results and execution_error; host outcomes are unchanged."
+);
+
+/// One high-level invocation's ordered task results and cleanup report.
+#[pyclass(name = "RunResults", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyRunResults {
+    pub(crate) inner: RunResults,
+}
+
+#[pymethods]
+impl PyRunResults {
+    /// Ordered root task results; one for a single task and possibly empty for a list.
+    #[getter]
+    fn task_results(&self) -> Vec<PyTaskResults> {
+        self.inner
+            .task_results()
+            .iter()
+            .cloned()
+            .map(|inner| PyTaskResults { inner })
+            .collect()
+    }
+
+    /// Immutable invocation cleanup snapshot returned as an independent dictionary.
+    #[getter]
+    fn cleanup(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let value = serde_json::to_value(self.inner.cleanup())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Export task_results and cleanup; `raw=True` retains native Rust task variants.
+    #[pyo3(signature = (*, raw=false))]
+    fn to_dict(&self, py: Python<'_>, raw: bool) -> PyResult<Py<PyAny>> {
+        let encoded = if raw {
+            self.inner.to_raw_json_string()
+        } else {
+            self.inner.to_json_string()
+        }
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let value = serde_json::from_str(&encoded)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Export one invocation object as JSON, with optional raw task formatting.
+    #[pyo3(signature = (*, raw=false, pretty=false))]
+    fn to_json(&self, raw: bool, pretty: bool) -> PyResult<String> {
+        match (raw, pretty) {
+            (false, false) => self.inner.to_json_string(),
+            (false, true) => self.inner.to_pretty_json_string(),
+            (true, false) => self.inner.to_raw_json_string(),
+            (true, true) => self.inner.to_raw_pretty_json_string(),
+        }
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RunResults(task_results={}, cleanup_success={})",
+            self.inner.task_results().len(),
+            self.inner.cleanup().is_successful()
+        )
+    }
+}
+
+fn run_error_to_python(error: ::genja_core::GenjaError) -> PyErr {
+    match error {
+        ::genja_core::GenjaError::Run(run) => Python::attach(|py| {
+            let exception = RunError::new_err(run.to_string());
+            let value = exception.value(py);
+            let results = Py::new(
+                py,
+                PyRunResults {
+                    inner: run.results().clone(),
+                },
+            )?;
+            value.setattr("run_results", results)?;
+            if let Some(original) = run.execution_error() {
+                let cause = PyValueError::new_err(original.to_string());
+                value.setattr("execution_error", cause.value(py))?;
+                exception.set_cause(py, Some(cause));
+            } else {
+                value.setattr("execution_error", py.None())?;
+            }
+            Ok::<_, PyErr>(exception)
+        })
+        .unwrap_or_else(|error| error),
+        error => {
+            PyValueError::new_err(format!("failed to run task through Genja runtime: {error}"))
+        }
+    }
+}
+
 pub fn run_task(
     py: Python<'_>,
     runtime: &RuntimeGenja,
     task_class: Bound<'_, PyAny>,
     run_options: Option<Bound<'_, PyAny>>,
-) -> PyResult<PyTaskResults> {
+) -> PyResult<PyRunResults> {
     let spec = extract_python_task_spec(task_class)?;
     let task = task_from_spec(&spec);
     let run_options = resolve_task_run_options(
@@ -1808,10 +1907,8 @@ pub fn run_task(
     )?;
     let inner = py
         .detach(|| runtime.run_task_with_options(task, run_options))
-        .map_err(|err| {
-            PyValueError::new_err(format!("failed to run task through Genja runtime: {err}"))
-        })?;
-    Ok(PyTaskResults { inner })
+        .map_err(run_error_to_python)?;
+    Ok(PyRunResults { inner })
 }
 
 pub fn run_task_async(
@@ -1839,10 +1936,8 @@ pub fn run_task_async(
         let inner = runtime
             .run_task_with_options_async(task, run_options)
             .await
-            .map_err(|err| {
-                PyValueError::new_err(format!("failed to run task through Genja runtime: {err}"))
-            })?;
-        Ok(PyTaskResults { inner })
+            .map_err(run_error_to_python)?;
+        Ok(PyRunResults { inner })
     })
     .map(Bound::unbind)
 }
@@ -1852,7 +1947,7 @@ pub fn run_tasks(
     runtime: &RuntimeGenja,
     task_input: Bound<'_, PyAny>,
     run_options: Option<Bound<'_, PyAny>>,
-) -> PyResult<Vec<PyTaskResults>> {
+) -> PyResult<PyRunResults> {
     let tasks = task_input
         .extract::<PyRef<'_, PyTasks>>()
         .map_err(|_| PyValueError::new_err("tasks must be a genja.Tasks instance"))?
@@ -1864,13 +1959,8 @@ pub fn run_tasks(
     )?;
     let results = py
         .detach(|| runtime.run_tasks_with_options(tasks, run_options))
-        .map_err(|err| {
-            PyValueError::new_err(format!("failed to run tasks through Genja runtime: {err}"))
-        })?;
-    Ok(results
-        .into_iter()
-        .map(|inner| PyTaskResults { inner })
-        .collect())
+        .map_err(run_error_to_python)?;
+    Ok(PyRunResults { inner: results })
 }
 
 pub fn run_tasks_async(
@@ -1901,13 +1991,8 @@ pub fn run_tasks_async(
         let results = runtime
             .run_tasks_with_options_async(tasks, run_options)
             .await
-            .map_err(|err| {
-                PyValueError::new_err(format!("failed to run tasks through Genja runtime: {err}"))
-            })?;
-        Ok(results
-            .into_iter()
-            .map(|inner| PyTaskResults { inner })
-            .collect::<Vec<_>>())
+            .map_err(run_error_to_python)?;
+        Ok(PyRunResults { inner: results })
     })
     .map(Bound::unbind)
 }
@@ -2029,6 +2114,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyTaskListTimeoutControl>()?;
     module.add_class::<PyTaskListRunOptions>()?;
     module.add_class::<PyTaskResults>()?;
+    module.add_class::<PyRunResults>()?;
+    module.add("RunError", module.py().get_type::<RunError>())?;
     module.add_function(wrap_pyfunction!(validate_registered_task_id, module)?)?;
     module.add_function(wrap_pyfunction!(validate_registered_task_version, module)?)?;
     Ok(())

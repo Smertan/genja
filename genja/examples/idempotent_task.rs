@@ -81,7 +81,7 @@ fn main() -> Result<(), genja::GenjaError> {
 
     let inventory = Inventory::builder().hosts(hosts).build();
     let genja = Genja::builder(inventory).build()?;
-    let results = genja.run_task(EnsureNtp, 1)?;
+    let results = genja.run_task(EnsureNtp, 1)?.into_task_results().remove(0);
 
     let output = results.to_pretty_json_string().map_err(|err| {
         genja::GenjaError::Message(format!("failed to serialize task results: {err}"))

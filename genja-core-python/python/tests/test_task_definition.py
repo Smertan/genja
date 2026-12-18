@@ -655,8 +655,8 @@ def test_python_task_policy_overrides_runner_policy_during_execution():
         {"router1": Host(hostname="router1")}, settings=settings
     )
 
-    inherited = runtime.run_task(RunnerNoRetryTask)
-    overridden = runtime.run_task(TaskFixedRetryTask)
+    inherited = (runtime.run_task(RunnerNoRetryTask)).task_results[0]
+    overridden = (runtime.run_task(TaskFixedRetryTask)).task_results[0]
 
     assert inherited_attempts == [1]
     assert (
@@ -897,7 +897,7 @@ def test_python_backed_idempotent_pre_check_exception_fails_only_affected_host()
         "router1": Host(hostname="10.0.0.1"),
         "router2": Host(hostname="10.0.0.2"),
     }).with_runner("serial")
-    result = runtime.run_task(IdempotentCheckExceptionTask)
+    result = (runtime.run_task(IdempotentCheckExceptionTask)).task_results[0]
     data = result.to_dict()
 
     assert calls == ["check:10.0.0.1", "check:10.0.0.2"]

@@ -14,7 +14,7 @@ from genja.task import (
 )
 
 
-def _runtime(host_count, core=None):
+def _runtime(host_count, core=None, *, close_error=False):
     created = {}
     closed = []
     events = {f"router{index}": threading.Event() for index in range(host_count)}
@@ -41,6 +41,8 @@ def _runtime(host_count, core=None):
             with lock:
                 closed.append(self.key.hostname)
             events[self.key.hostname].set()
+            if close_error:
+                raise ConnectionError("controlled finalization failure")
             return self.key
 
     class Plugin:
@@ -69,6 +71,61 @@ def _runtime(host_count, core=None):
     return runtime, created, closed, events
 
 
+def test_default_run_results_and_empty_list_include_one_cleanup_report():
+    runtime, created, closed, _ = _runtime(2)
+
+    @task(name="finalization_read", connection_plugin_name="ssh")
+    class Read:
+        def start(self, task, host, context):
+            return TaskSuccessResult()
+
+    for _ in range(2):
+        run = runtime.run_task(Read)
+        assert isinstance(run, genja.RunResults)
+        assert len(run.task_results) == 1
+        assert run.task_results[0].host_summary()["passed"] == 2
+        assert {entry["disposition"] for entry in run.cleanup["entries"]} == {"closed"}
+        assert {entry["close"]["reason"] for entry in run.cleanup["entries"]} == {
+            "run_finalization"
+        }
+        exported = run.to_dict()
+        assert set(exported) == {"task_results", "cleanup"}
+        assert "passed" in exported["task_results"][0]["hosts"]["router0"]["outcome"]
+        assert (
+            "Passed"
+            in run.to_dict(raw=True)["task_results"][0]["hosts"]["router0"]["outcome"]
+        )
+        snapshot = run.cleanup
+        snapshot["entries"].clear()
+        assert len(run.cleanup["entries"]) == 2
+    assert created == {"router0": 2, "router1": 2}
+    assert len(closed) == 4
+    empty = runtime.run_tasks(genja.Tasks())
+    assert empty.task_results == []
+    assert empty.cleanup["entries"] == []
+
+
+@pytest.mark.asyncio
+async def test_failed_run_cleanup_preserves_successful_host_outcomes():
+    runtime, _, closed, _ = _runtime(1, close_error=True)
+
+    @task(name="finalization_close_failure", connection_plugin_name="ssh")
+    class Read:
+        async def start_async(self, task, host, context):
+            return TaskSuccessResult()
+
+    with pytest.raises(genja.RunError) as raised:
+        await runtime.run_task_async(Read)
+    error = raised.value
+    assert error.execution_error is None
+    assert error.__cause__ is None
+    assert error.run_results.task_results[0].host_summary()["passed"] == 1
+    entry = error.run_results.cleanup["entries"][0]
+    assert entry["disposition"] == "failed"
+    assert "controlled finalization failure" in entry["close"]["error"]["message"]
+    assert closed == ["router0"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("runner", ["serial", "threaded"])
 async def test_async_checks_and_commands_use_caller_loop_without_deadline(runner):
@@ -94,7 +151,7 @@ async def test_async_checks_and_commands_use_caller_loop_without_deadline(runner
             bodies.append(await context.connection().execute_command_async("read"))
             return TaskSuccessResult()
 
-    result = await asyncio.wait_for(runtime.run_task_async(Read), 5)
+    result = (await asyncio.wait_for(runtime.run_task_async(Read), 5)).task_results[0]
     assert result.host_summary()["passed"] == 2
     assert sorted(checks) == sorted(bodies)
     assert len(checks) == 2
@@ -103,7 +160,13 @@ async def test_async_checks_and_commands_use_caller_loop_without_deadline(runner
 
 @pytest.mark.asyncio
 async def test_unlimited_large_inventory_reuses_sessions_across_filtered_revisits():
-    runtime, created, closed, _ = _runtime(80)
+    runtime, created, closed, _ = _runtime(
+        80,
+        genja.CoreConfig(
+            connection_idle_timeout=3600,
+            reuse_connections_across_runs=True,
+        ),
+    )
     seen = {}
     caller_loop = asyncio.get_running_loop()
 
@@ -120,7 +183,7 @@ async def test_unlimited_large_inventory_reuses_sessions_across_filtered_revisit
     first = runtime.filter_hosts(lambda host: host["hostname"] in first_addresses)
     other = runtime.filter_hosts(lambda host: host["hostname"] not in first_addresses)
     for view in [first, other, first.with_runner("serial")]:
-        result = await asyncio.wait_for(view.run_task_async(Read), 10)
+        result = (await asyncio.wait_for(view.run_task_async(Read), 10)).task_results[0]
         assert result.host_summary()["passed"] == 40
     assert len(created) == 80
     assert all(count == 1 for count in created.values())
@@ -183,19 +246,20 @@ async def test_concurrent_filtered_runs_protect_shared_usage_during_other_host_c
             asyncio.create_task(view.with_runner("serial").run_task_async(hold(1)))
         )
         await asyncio.wait_for(entered[1].wait(), 3)
-        result = await asyncio.wait_for(other.run_task_async(Read), 3)
+        result = (await asyncio.wait_for(other.run_task_async(Read), 3)).task_results[0]
         assert result.host_summary()["passed"] == 1
         assert await asyncio.to_thread(events["router1"].wait, 3)
         assert not events["router0"].is_set()
         assert len(set(tokens)) == 1
         release[0].set()
         first = await asyncio.wait_for(pending[0], 3)
-        assert first.host_summary()["passed"] == 1
+        assert first.task_results[0].host_summary()["passed"] == 1
+        assert first.cleanup["entries"][0]["disposition"] == "shared"
         assert not pending[1].done()
         assert not events["router0"].is_set()
         release[1].set()
         second = await asyncio.wait_for(pending[1], 3)
-        assert second.host_summary()["passed"] == 1
+        assert second.task_results[0].host_summary()["passed"] == 1
         assert await asyncio.to_thread(events["router0"].wait, 3)
         assert created == {"router0": 1, "router1": 1}
         assert sorted(closed) == ["router0", "router1"]

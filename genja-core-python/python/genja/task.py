@@ -17,6 +17,10 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``IdempotencyCheckResult``
 - task ``options`` metadata
 
+High-level invocations return ``RunResults`` with ordered ``task_results`` and a
+separate ``cleanup`` report. ``RunError`` preserves these as ``run_results`` and
+the original execution failure as ``execution_error`` when available.
+
 The canonical authoring shape is:
 
 .. code-block:: python
@@ -166,6 +170,8 @@ from pydantic import (
 )
 
 from .genja import (
+    RunResults,
+    RunError,
     IdempotencyCheckResult,
     IdempotencyMode,
     SessionVerificationConfig,
@@ -1986,6 +1992,8 @@ class TaskSkipResult(_GenjaModel):
 
 
 __all__ = [
+    "RunResults",
+    "RunError",
     "TaskConnection",
     "task",
     "CustomTaskFactory",

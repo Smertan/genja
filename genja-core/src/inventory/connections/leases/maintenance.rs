@@ -4,7 +4,7 @@ use super::*;
 use std::sync::Condvar;
 use std::time::Duration;
 
-/// Immutable policy identity, including settings implemented by later stages.
+/// Immutable idle maintenance and run-finalization retention policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct RetentionPolicy {
     idle_timeout: Option<Duration>,
@@ -86,6 +86,16 @@ impl Drop for PoolState {
 }
 
 impl ManagedConnectionPool {
+    pub(super) fn reuse_across_runs(&self) -> bool {
+        self.0
+            .maintenance
+            .lock()
+            .expect("maintenance poisoned")
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.cross_run)
+    }
+
     pub(super) fn configure_policy(
         &self,
         policy: RetentionPolicy,

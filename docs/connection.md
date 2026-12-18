@@ -534,14 +534,40 @@ finishes; a failed close still prevents reuse of that generation.
   Successful local closure does not prove that remote work stopped. Background
   closure does not modify task results already returned; a later acquisition
   reports failed or unconfirmed idle cleanup.
-- `core.reuse_connections_across_runs` is accepted and bound as a policy setting.
-  Automatic end-of-run cleanup and run-finalization retention are not enabled by
-  this setting.
+- High-level invocations close eligible managed connections at the end of the run.
+  `core.reuse_connections_across_runs: true` retains eligible unused sessions and
+  requires a positive idle timeout. Another active run's ownership also protects
+  a shared session from end-of-run cleanup.
 
 See [Connection Retention Configuration](settings.md#connection-retention-configuration)
 for settings, shared-policy checks, and Rust/Python runtime-lifetime restrictions.
 See [Closing Errors](#closing-errors) for close observations and
 [Result Formats](tasks.md#result-formats) for diagnostics captured in task results.
+
+## End Of Run Cleanup
+
+A single-task call or an entire ordered task list owns one run. Finalization
+releases its ownership after execution, including failed host outcomes and
+execution errors. It requests all eligible closes, then observes them for one
+total `runner.cleanup_timeout` interval. Existing task-timeout cleanup receives
+no fresh observation budget. Backend closure continues independently when that
+interval ends; pending work does not become safe merely because time elapsed.
+
+The returned `RunResults` contains the ordered task trees and one `cleanup`
+report. Each report entry identifies a host, plugin, optional generation, final
+disposition, and available close evidence. Dispositions are `closed`, `failed`,
+`unconfirmed`, `deferred`, `shared`, or `retained`. The last two describe intentional
+sharing or retention. Reports are snapshots; later completion does not rewrite
+them. Successful local closure does not prove that remote work stopped.
+
+An execution error or unsuccessful required cleanup exposes the same results
+through a run error. Individual host outcomes retain their execution meaning.
+See [Inspect Results](tasks.md#inspect-results) for access in each API.
+
+Dropping a running invocation requests cleanup without waiting. Connections with
+admitted work stay unavailable to new work while closure waits for that usage to
+end. Process termination cannot guarantee cleanup; explicit shutdown and signal
+handling are not exposed by these APIs.
 
 ## Runtime Context
 

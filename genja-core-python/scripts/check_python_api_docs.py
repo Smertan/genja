@@ -63,6 +63,8 @@ DUPLICATED_TOP_LEVEL_CLASSES = [
     "SubtaskContinuation",
     "Tasks",
     "TaskResults",
+    "RunResults",
+    "RunError",
     "Genja",
     "GenjaBuilder",
 ]
@@ -72,6 +74,7 @@ PLUGIN_MANAGER_RUST = ROOT / "src" / "plugin_manager.rs"
 TASK_RUST = ROOT / "src" / "task.rs"
 
 RUST_PYO3_DOC_CHECKS = [
+    (TASK_RUST, "impl PyRunResults {"),
     (TASK_RUST, "impl PyTaskConnection {"),
     (SETTINGS_RUST, None),
     (PLUGIN_MANAGER_RUST, "impl PyPluginManager"),

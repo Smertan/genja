@@ -209,7 +209,7 @@ impl PyOptionsConfig {
 
 /// Core runtime behavior settings.
 /// Managed connections apply optional idle expiry and oldest-idle capacity eviction.
-/// Run-finalization retention is not enabled yet.
+/// High-level finalization closes eligible sessions unless cross-run reuse retains them.
 #[pyclass(name = "CoreConfig", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyCoreConfig {
@@ -230,7 +230,8 @@ impl PyCoreConfig {
     /// * `reuse_connections_across_runs` - Requested post-run retention; requires a positive idle timeout.
     ///
     /// Idle expiry and capacity eviction protect active usage. Zero idle capacity
-    /// requests closure after final usage release. Run-finalization retention is not enabled yet.
+    /// requests closure after final usage release. Cross-run reuse retains eligible
+    /// unused sessions at high-level run completion.
     #[new]
     #[pyo3(signature = (raise_on_error=None, *, connection_idle_timeout=None, max_idle_connections=None, reuse_connections_across_runs=false))]
     fn new(

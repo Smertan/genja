@@ -237,7 +237,7 @@ let inventory = Inventory::builder().hosts(hosts).build();
 
 let genja = Genja::builder(inventory).build()?;
 
-let results = genja.run_task(CheckConfigTask, 10)?;
+let results = genja.run_task(CheckConfigTask, 10)?.into_task_results().remove(0);
 
 assert!(results.host_result("router1").unwrap().is_passed());
 
@@ -260,7 +260,7 @@ async fn main() -> Result<(), genja::GenjaError> {
             CheckConfigTask,
             10,
         )
-        .await?;
+        .await?.into_task_results().remove(0);
 
     assert!(results.host_result("router1").unwrap().is_passed());
     Ok(())
@@ -417,7 +417,7 @@ let genja = Genja::builder(inventory).build()?;
 
 let task = DeployTask;
 
-let results = genja.run_task(task, 2)?;
+let results = genja.run_task(task, 2)?.into_task_results().remove(0);
 
 assert!(results.host_result("router1").unwrap().is_passed());
 assert!(results.sub_task("validate").is_some());

@@ -1,5 +1,12 @@
 # Runners
 
+High-level single-task and task-list calls return `RunResults`, with ordered task
+trees and one separate cleanup report. Managed connections are finalized after
+the invocation, including execution errors. See [Inspect Results](tasks.md#inspect-results)
+for successful and failed invocation access, and [End Of Run Cleanup](connection.md#end-of-run-cleanup)
+for ownership and observation limits. Custom runner hooks return their task
+results to the high-level runtime, which owns invocation finalization.
+
 Runners control how Genja executes tasks across the selected hosts. A runner is
 selected by name in settings or with `with_runner(...)`.
 
@@ -295,7 +302,7 @@ when sub-tasks should run.
     `run_task(...)` and `run_tasks(...)` require the depth argument.
 
     ```rust
-    let results = genja.run_task(task, 1)?;
+    let results = genja.run_task(task, 1)?.into_task_results().remove(0);
     ```
 
 === ":fontawesome-brands-python: Python"
@@ -307,10 +314,10 @@ when sub-tasks should run.
     ```python
     import genja as genja_lib
 
-    results = genja.run_task(
+    results = (genja.run_task(
         CollectFacts,
         run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
+    )).task_results[0]
     ```
 
 ## Multiple Tasks
@@ -380,12 +387,12 @@ them.
 
     ```rust
     // Synchronous caller
-    genja.run_task(FirstTask, 0)?;
-    genja.run_task(SecondTask, 0)?;
+    genja.run_task(FirstTask, 0)?.into_task_results().remove(0);
+    genja.run_task(SecondTask, 0)?.into_task_results().remove(0);
 
     // Inside an async function
-    genja.run_task_async(FirstTask, 0).await?;
-    genja.run_task_async(SecondTask, 0).await?;
+    genja.run_task_async(FirstTask, 0).await?.into_task_results().remove(0);
+    genja.run_task_async(SecondTask, 0).await?.into_task_results().remove(0);
     ```
 
 === ":fontawesome-brands-python: Python"
@@ -417,12 +424,12 @@ them.
 
     ```python
     # Synchronous caller
-    runtime.run_task(FirstTask)
-    runtime.run_task(SecondTask)
+    (runtime.run_task(FirstTask)).task_results[0]
+    (runtime.run_task(SecondTask)).task_results[0]
 
     # Inside an async function
-    await runtime.run_task_async(FirstTask)
-    await runtime.run_task_async(SecondTask)
+    (await runtime.run_task_async(FirstTask)).task_results[0]
+    (await runtime.run_task_async(SecondTask)).task_results[0]
     ```
 
 If timeout cleanup remains unconfirmed, later work that reaches the host check
@@ -461,7 +468,7 @@ from async task deadlines.
     let options = TaskListRunOptions::new(
         TaskRunOptions::new(1).with_task_timeout(Duration::from_secs(30)),
     );
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
     ```
 
     Existing calls that pass `TaskRunOptions` use both blocking defaults. The
@@ -479,7 +486,7 @@ from async task deadlines.
     let options = TaskListRunOptions::new(TaskRunOptions::new(1))
         .with_failure_control(TaskListFailureControl::Continue)
         .with_timeout_control(TaskListTimeoutControl::Continue);
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
     ```
 
     Unconfirmed timeout cleanup still keeps the host unavailable. With either
@@ -499,7 +506,7 @@ from async task deadlines.
     options = genja.TaskListRunOptions(
         task_options=genja.TaskRunOptions(task_timeout=30),
     )
-    results = runtime.run_tasks(tasks, run_options=options)
+    results = (runtime.run_tasks(tasks, run_options=options)).task_results
     ```
 
     `run_tasks_async(...)` accepts the same options. Omitting `task_options`
@@ -513,7 +520,7 @@ from async task deadlines.
         failure_control=genja.TaskListFailureControl.CONTINUE,
         timeout_control=genja.TaskListTimeoutControl.CONTINUE,
     )
-    results = runtime.run_tasks(tasks, run_options=options)
+    results = (runtime.run_tasks(tasks, run_options=options)).task_results
     ```
 
     Unconfirmed timeout cleanup still keeps the host unavailable. With either

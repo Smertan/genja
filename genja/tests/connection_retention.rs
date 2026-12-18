@@ -9,11 +9,11 @@ use genja_core::inventory::{
 };
 use genja_core::settings::{CoreConfig, RunnerConfig};
 use genja_core::task::{
-    HostTaskResult, Task, TaskError, TaskExecutionMode, TaskInfo, TaskRuntimeContext, TaskSuccess,
-    Tasks,
+    HostTaskResult, Task, TaskError, TaskExecutionMode, TaskInfo, TaskProcessor,
+    TaskProcessorContext, TaskResults, TaskRuntimeContext, TaskSuccess, Tasks,
 };
 use genja_plugin_manager::PluginManager;
-use genja_plugin_manager::plugin_types::{Plugin, PluginConnection, Plugins};
+use genja_plugin_manager::plugin_types::{Plugin, PluginConnection, PluginProcessor, Plugins};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,12 +70,45 @@ struct Record {
     previous: Option<(&'static str, usize)>,
 }
 
+struct FailFinish;
+
+impl Plugin for FailFinish {
+    fn name(&self) -> String {
+        "fail_finish".into()
+    }
+}
+
+impl PluginProcessor for FailFinish {
+    fn processor(&self) -> Arc<dyn TaskProcessor> {
+        Arc::new(Self)
+    }
+}
+
+impl TaskProcessor for FailFinish {
+    fn on_task_finish(
+        &self,
+        _: &TaskProcessorContext,
+        _: &mut TaskResults,
+    ) -> Result<(), genja::GenjaError> {
+        Err(genja::GenjaError::Message(
+            "controlled processor failure".into(),
+        ))
+    }
+}
+
 impl TaskInfo for Record {
     fn name(&self) -> &str {
         self.name
     }
     fn connection_plugin_name(&self) -> Option<&str> {
         Some("test")
+    }
+    fn processor_names(&self) -> Vec<&str> {
+        if self.name == "fatal" {
+            vec!["fail_finish"]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -125,6 +158,7 @@ fn runtime(host_count: usize, runner: &str, workers: usize, core: CoreConfig) ->
         hosts.add_host(name.clone(), Host::builder().hostname(name).build());
     }
     let mut plugins = PluginManager::new();
+    plugins.register_plugin(Plugins::Processor(Box::new(FailFinish)));
     plugins.register_plugin(Plugins::Connection(Box::new(Session {
         key: ConnectionKey::new("", "test"),
         alive: false,
@@ -183,9 +217,118 @@ fn assert_one_generation_per_host(trace: &Trace, expected_hosts: usize) {
         assert!(previous.is_none_or(|previous| previous == handle.generation()));
         assert_eq!(handle.usage().leases, 0);
         assert_eq!(handle.usage().operations, 0);
-        assert!(!handle.usage().retiring);
     }
     assert_eq!(generations.len(), expected_hosts);
+}
+
+#[tokio::test]
+async fn default_invocations_close_before_return_and_expose_uniform_results() {
+    let runtime = runtime(1, "serial", 1, CoreConfig::default());
+    let trace = Arc::new(Trace::default());
+    for name in ["first", "second"] {
+        let run = runtime
+            .run_task_async(record(name, &trace), 0)
+            .await
+            .unwrap();
+        assert_eq!(run.task_results().len(), 1);
+        assert_eq!(run.task_results()[0].passed_hosts().len(), 1);
+        assert_eq!(run.cleanup().entries.len(), 1);
+        assert!(run.cleanup().is_successful());
+        assert_eq!(
+            run.cleanup().entries[0].disposition,
+            genja_core::inventory::RunCleanupDisposition::Closed
+        );
+        let json: serde_json::Value = serde_json::from_str(&run.to_json_string().unwrap()).unwrap();
+        assert!(json["task_results"][0]["hosts"]["router0"]["outcome"]["passed"].is_object());
+        assert_eq!(
+            json["cleanup"]["entries"][0]["close"]["reason"],
+            "run_finalization"
+        );
+    }
+    assert_eq!(counters(&runtime).open_calls, 2);
+    assert_eq!(counters(&runtime).close_calls, 2);
+    {
+        let handles = trace.handles.lock().unwrap();
+        assert_ne!(handles[0].1.generation(), handles[1].1.generation());
+    }
+    let empty = runtime.run_tasks_async(Tasks::new(), 0).await.unwrap();
+    assert!(empty.task_results().is_empty());
+    assert!(empty.cleanup().entries.is_empty());
+}
+
+#[test]
+fn synchronous_invocations_observe_cleanup_before_temporary_runtime_teardown() {
+    let runtime = runtime(2, "threaded", 2, CoreConfig::default());
+    let run = runtime
+        .run_task(record("sync", &Arc::new(Trace::default())), 0)
+        .unwrap();
+    assert_eq!(run.task_results()[0].passed_hosts().len(), 2);
+    assert!(run.cleanup().is_successful());
+    assert_eq!(counters(&runtime).close_calls, 2);
+}
+
+#[tokio::test]
+async fn fatal_execution_keeps_completed_and_partial_roots_through_cleanup() {
+    for runner in ["serial", "threaded"] {
+        let runtime = runtime(2, runner, 2, CoreConfig::default());
+        let trace = Arc::new(Trace::default());
+        let mut tasks = Tasks::new();
+        for name in ["before", "fatal", "unreached"] {
+            tasks.add_task(record(name, &trace));
+        }
+        let error = runtime.run_tasks_async(tasks, 0).await.unwrap_err();
+        let genja::GenjaError::Run(error) = error else {
+            panic!("expected run error");
+        };
+        assert!(
+            error
+                .execution_error()
+                .unwrap()
+                .to_string()
+                .contains("controlled processor failure")
+        );
+        assert_eq!(
+            error
+                .results()
+                .task_results()
+                .iter()
+                .map(|root| root.task_name())
+                .collect::<Vec<_>>(),
+            ["before", "fatal"]
+        );
+        assert!(
+            error
+                .results()
+                .task_results()
+                .iter()
+                .all(|root| root.passed_hosts().len() == 2)
+        );
+        assert!(error.results().cleanup().is_successful());
+        assert_eq!(counters(&runtime).close_calls, 2);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_invocation_requests_owned_cleanup_without_waiting() {
+    let runtime = runtime(1, "serial", 1, CoreConfig::default());
+    let view = runtime.clone();
+    let (entered, handle) = oneshot::channel();
+    let pending = tokio::spawn(async move {
+        view.run_task_async(
+            Hold {
+                entered: Mutex::new(Some(entered)),
+                release: Arc::new(Semaphore::new(0)),
+            },
+            0,
+        )
+        .await
+    });
+    let handle = handle.await.unwrap();
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    until(|| counters(&runtime).close_calls == 1).await;
+    assert!(handle.usage().retiring);
+    assert_eq!(handle.usage().leases, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -212,7 +355,10 @@ async fn default_retention_spans_long_worker_batches_and_ten_short_roots() {
         }
     };
     let (results, ()) = tokio::join!(runtime.run_tasks_async(tasks, 0), drive_batches);
-    let results = results.unwrap();
+    let run = results.unwrap();
+    assert_eq!(run.cleanup().entries.len(), 50);
+    assert!(run.cleanup().is_successful());
+    let results = run.into_task_results();
     assert_eq!(results.len(), 11);
     assert!(
         results
@@ -224,13 +370,21 @@ async fn default_retention_spans_long_worker_batches_and_ten_short_roots() {
     let counters = counters(&runtime);
     assert_eq!(counters.create_calls, 50);
     assert_eq!(counters.open_calls, 50);
-    assert_eq!(counters.close_calls, 0);
+    assert_eq!(counters.close_calls, 50);
 }
 
 #[tokio::test(start_paused = true)]
 async fn unlimited_inventory_reuses_connections_after_disjoint_filtered_host_visits() {
     for (runner, workers) in [("serial", 1), ("threaded", 4)] {
-        let runtime = runtime(80, runner, workers, CoreConfig::default());
+        let runtime = runtime(
+            80,
+            runner,
+            workers,
+            CoreConfig::builder()
+                .connection_idle_timeout(Duration::from_secs(3600))
+                .reuse_connections_across_runs(true)
+                .build(),
+        );
         let trace = Arc::new(Trace::default());
         let first = runtime
             .filter_hosts(|host| {
@@ -256,6 +410,7 @@ async fn unlimited_inventory_reuses_connections_after_disjoint_filtered_host_vis
             first
                 .run_task_async(record("first_subset", &trace), 0)
                 .await
+                .map(|run| run.into_task_results().remove(0))
                 .unwrap()
                 .passed_hosts()
                 .len(),
@@ -266,6 +421,7 @@ async fn unlimited_inventory_reuses_connections_after_disjoint_filtered_host_vis
             other
                 .run_task_async(record("other_subset", &trace), 0)
                 .await
+                .map(|run| run.into_task_results().remove(0))
                 .unwrap()
                 .passed_hosts()
                 .len(),
@@ -278,6 +434,7 @@ async fn unlimited_inventory_reuses_connections_after_disjoint_filtered_host_vis
                 .unwrap()
                 .run_task_async(record("revisit", &trace), 0)
                 .await
+                .map(|run| run.into_task_results().remove(0))
                 .unwrap()
                 .passed_hosts()
                 .len(),
@@ -366,6 +523,7 @@ async fn filtered_concurrent_runs_keep_shared_usage_protected_while_other_hosts_
                     0,
                 )
                 .await
+                .map(|run| run.into_task_results().remove(0))
                 .unwrap()
         });
         let first_handle = tokio::time::timeout(Duration::from_secs(3), first_handle)
@@ -382,6 +540,7 @@ async fn filtered_concurrent_runs_keep_shared_usage_protected_while_other_hosts_
                     0,
                 )
                 .await
+                .map(|run| run.into_task_results().remove(0))
                 .unwrap()
         });
         let second_handle = tokio::time::timeout(Duration::from_secs(3), second_handle)
@@ -396,6 +555,7 @@ async fn filtered_concurrent_runs_keep_shared_usage_protected_while_other_hosts_
             other
                 .run_task_async(record("unrelated", &trace), 0)
                 .await
+                .map(|run| run.into_task_results().remove(0))
                 .unwrap()
                 .passed_hosts()
                 .len(),

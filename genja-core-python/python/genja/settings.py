@@ -14,7 +14,7 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``LoggingConfig``
 
 ``CoreConfig`` configures managed idle expiry and oldest-idle capacity eviction.
-Automatic end-of-run cleanup is not enabled by its settings yet.
+High-level invocations close eligible sessions unless cross-run reuse retains them.
 """
 
 from .genja import (

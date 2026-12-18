@@ -146,7 +146,7 @@ router2
 
     fn main() -> Result<(), genja::GenjaError> {
         let genja = Genja::from_settings_file("settings.yaml")?;
-        let results = genja.run_task(CollectFacts, 1)?;
+        let results = genja.run_task(CollectFacts, 1)?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -167,7 +167,7 @@ router2
         let genja = Genja::from_settings_file("settings.yaml")?;
         let results = genja
             .run_task_async(CollectFacts, 1)
-            .await?;
+            .await?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -210,10 +210,10 @@ router2
 
 
     genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
+    results = (genja.run_task(
         CollectFacts,
         run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
+    )).task_results[0]
 
     print(results.to_json(pretty=True))
     ```
@@ -255,10 +255,10 @@ router2
 
     async def main() -> None:
         genja = genja_lib.Genja.from_settings_file("settings.yaml")
-        results = await genja.run_task_async(
+        results = (await genja.run_task_async(
             CollectFactsAsync,
             run_options=genja_lib.TaskRunOptions(max_depth=1),
-        )
+        )).task_results[0]
 
         print(results.to_json(pretty=True))
 

@@ -213,7 +213,7 @@ hosts.add_host("router1", Host::builder().hostname("10.0.0.1").build());
 let inventory = Inventory::builder().hosts(hosts).build();
 let genja = Genja::builder(inventory).build()?;
 
-let results = genja.run_task(CheckConfig, 1)?;
+let results = genja.run_task(CheckConfig, 1)?.into_task_results().remove(0);
 
 let host_result = results.host_result("router1").unwrap();
 assert!(host_result.is_passed());
@@ -231,7 +231,7 @@ use genja::TaskRunOptions;
 let results = genja.run_task_with_options(
     CheckConfig,
     TaskRunOptions::new(1).with_dry_run(true),
-)?;
+)?.into_task_results().remove(0);
 
 assert!(results.host_result("router1").unwrap().execution_metadata().dry_run());
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -276,7 +276,7 @@ async fn main() -> Result<(), genja::GenjaError> {
     let genja = Genja::from_settings_file("settings.yaml")?;
     let results = genja
         .run_task_async(CheckConfig, 1)
-        .await?;
+        .await?.into_task_results().remove(0);
 
     assert!(results.host_result("router1").unwrap().is_passed());
     Ok(())

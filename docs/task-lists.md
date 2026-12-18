@@ -39,7 +39,9 @@ appears in the [recovery walkthrough](#recovery-walkthrough).
     tasks.add_task(DeployConfig);
 
     let options = TaskListRunOptions::new(TaskRunOptions::new(0));
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let run = genja.run_tasks_with_options(tasks, options)?;
+    let results = run.task_results();
+    println!("cleanup: {:?}", run.cleanup());
     ```
 
     Use `run_tasks_with_options_async(tasks, options).await` from an async
@@ -65,7 +67,9 @@ appears in the [recovery walkthrough](#recovery-walkthrough).
     options = genja.TaskListRunOptions(
         task_options=genja.TaskRunOptions(max_depth=0),
     )
-    results = asyncio.run(runtime.run_tasks_async(tasks, run_options=options))
+    run = asyncio.run(runtime.run_tasks_async(tasks, run_options=options))
+    results = run.task_results
+    print(run.cleanup)
     ```
 
     Use `await runtime.run_tasks_async(tasks, run_options=options)` from an
@@ -74,10 +78,13 @@ appears in the [recovery walkthrough](#recovery-walkthrough).
 
 ## Ordered Results
 
-The return value contains one `TaskResults` entry per root in the same order
+The returned `RunResults.task_results` collection contains one `TaskResults` entry per root in the same order
 as the list, including roots skipped on blocked hosts. Each entry contains
 results for every selected host. A failed or skipped result is recorded in
-the returned data; it does not remove that root's position.
+the returned data; it does not remove that root's position. One cleanup report
+belongs to the entire list, including an empty list, and is observed after the last
+executed root or an execution error. See [Inspect Results](tasks.md#inspect-results)
+for result access when the invocation raises a run error.
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -278,7 +285,7 @@ result flow; replace the repair and verification with device operations.
         tasks.add_task(DeployConfig);
 
         let options = TaskListRunOptions::new(TaskRunOptions::new(0));
-        let results = genja.run_tasks_with_options(tasks, options)?;
+        let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
         assert!(results[0].host_result("router1").unwrap().is_failed());
         assert!(results[1].host_result("router1").unwrap().is_passed());
         assert!(results[2].host_result("router1").unwrap().is_passed());
@@ -330,7 +337,7 @@ result flow; replace the repair and verification with device operations.
     options = genja.TaskListRunOptions(
         task_options=genja.TaskRunOptions(max_depth=0),
     )
-    results = asyncio.run(runtime.run_tasks_async(tasks, run_options=options))
+    results = (asyncio.run(runtime.run_tasks_async(tasks, run_options=options))).task_results
     assert results[0].failed_hosts == ["router1"]
     assert results[1].passed_hosts == ["router1"]
     assert results[2].passed_hosts == ["router1"]
@@ -359,7 +366,7 @@ Unconfirmed timeout cleanup still prevents recovery work.
     tasks.add_task(DeployConfig);
 
     let options = TaskListRunOptions::new(TaskRunOptions::new(0));
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
     // results[1] and results[2] belong to the two recovery roots.
     ```
 
@@ -382,7 +389,7 @@ Unconfirmed timeout cleanup still prevents recovery work.
     options = genja.TaskListRunOptions(
         task_options=genja.TaskRunOptions(max_depth=0),
     )
-    results = asyncio.run(runtime.run_tasks_async(tasks, run_options=options))
+    results = (asyncio.run(runtime.run_tasks_async(tasks, run_options=options))).task_results
     # results[1] and results[2] belong to the two recovery roots.
     ```
 
@@ -407,7 +414,7 @@ blocking the host, a recovery marker has no scheduling effect.
     let options = TaskListRunOptions::new(TaskRunOptions::new(0))
         .with_failure_control(TaskListFailureControl::Continue)
         .with_timeout_control(TaskListTimeoutControl::Continue);
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
     ```
 
 === ":fontawesome-brands-python: Python"
@@ -422,7 +429,7 @@ blocking the host, a recovery marker has no scheduling effect.
         failure_control=genja.TaskListFailureControl.CONTINUE,
         timeout_control=genja.TaskListTimeoutControl.CONTINUE,
     )
-    results = asyncio.run(runtime.run_tasks_async(tasks, run_options=options))
+    results = (asyncio.run(runtime.run_tasks_async(tasks, run_options=options))).task_results
     ```
 
 ## Runner Compatibility

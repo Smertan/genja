@@ -158,21 +158,21 @@
 //!         return TaskSuccessResult(summary=f"backed up {host.hostname}")
 //!
 //! # Run task with default depth limit
-//! results = runtime.run_task(BackupTask)
+//! results = (runtime.run_task(BackupTask)).task_results[0]
 //!
 //! # Run with custom depth limit for sub-tasks
-//! results = runtime.run_task(
+//! results = (runtime.run_task(
 //!     BackupTask,
 //!     run_options=genja.TaskRunOptions(max_depth=5),
-//! )
+//! )).task_results[0]
 //!
 //! # Run an ordered Tasks collection
 //! tasks = genja.Tasks()
 //! tasks.add_task(BackupTask)
-//! all_results = runtime.run_tasks(
+//! all_results = (runtime.run_tasks(
 //!     tasks,
 //!     run_options=genja.TaskRunOptions(max_depth=5),
-//! )
+//! )).task_results
 //! ```
 //!
 //! # Plugin Integration
@@ -322,7 +322,7 @@
 //!         return TaskSuccessResult(summary=f"checked {host.hostname}")
 //!
 //! def worker(runtime):
-//!     results = runtime.run_task(ShowVersionTask)
+//!     results = (runtime.run_task(ShowVersionTask)).task_results[0]
 //!     print(results)
 //!
 //! runtime = Genja.from_hosts(hosts)
@@ -370,7 +370,7 @@
 //!
 //! # Filter and execute
 //! ios_runtime = runtime.filter_by_key_value("platform", "ios")
-//! results = ios_runtime.run_task(ShowVersionTask)
+//! results = (ios_runtime.run_task(ShowVersionTask)).task_results[0]
 //!
 //! # Process results
 //! for host_id, result in results.to_dict()["hosts"].items():
@@ -390,7 +390,7 @@
 //! #   worker_count: 10
 //!
 //! runtime = Genja.from_settings_file("config.yaml")
-//! results = runtime.run_task(ShowVersionTask)
+//! results = (runtime.run_task(ShowVersionTask)).task_results[0]
 //! ```
 
 use genja::Genja as RuntimeGenja;
@@ -407,7 +407,7 @@ use std::sync::Mutex;
 
 use crate::plugin_manager::{PyPluginManager, register_python_plugin_on_manager};
 use crate::settings::PySettings;
-use crate::task::{self, PyTaskResults};
+use crate::task::{self, PyRunResults};
 
 /// Python wrapper for the Genja runtime.
 ///
@@ -453,7 +453,7 @@ use crate::task::{self, PyTaskResults};
 /// runtime = Genja.from_hosts(hosts)
 ///
 /// ios_runtime = runtime.filter_by_key_value("platform", "ios")
-/// results = ios_runtime.run_task(ShowVersionTask)
+/// results = (ios_runtime.run_task(ShowVersionTask)).task_results[0]
 /// ```
 #[pyclass(name = "Genja", skip_from_py_object)]
 #[derive(Clone)]
@@ -1261,10 +1261,11 @@ impl PyGenja {
     ///
     /// # Returns
     ///
-    /// Returns a `PyResult<PyTaskResults>` containing the aggregated results from all host
-    /// executions on success, or a `PyValueError` if the task class is invalid, task execution
-    /// fails, or the runner encounters an error. The results include information about passed,
-    /// failed, and skipped hosts, along with any data returned by the task implementations.
+    /// Returns `RunResults` with one root in `task_results` and one invocation
+    /// `cleanup` report. Failed host outcomes stay in the root. Execution or
+    /// unsuccessful required cleanup raises `RunError`, carrying `run_results`
+    /// and the original `execution_error` as its cause. Invalid task classes and
+    /// other preflight errors use their ordinary validation exceptions.
     ///
     /// # Errors
     ///
@@ -1280,7 +1281,7 @@ impl PyGenja {
         py: Python<'_>,
         task_class: Bound<'_, PyAny>,
         run_options: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<PyTaskResults> {
+    ) -> PyResult<PyRunResults> {
         task::run_task(py, &self.inner, task_class, run_options)
     }
 
@@ -1319,7 +1320,7 @@ impl PyGenja {
         py: Python<'_>,
         tasks: Bound<'_, PyAny>,
         run_options: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<PyTaskResults>> {
+    ) -> PyResult<PyRunResults> {
         task::run_tasks(py, &self.inner, tasks, run_options)
     }
 
@@ -2617,16 +2618,15 @@ mod tests {
                 .expect("task should execute through python runner");
 
             assert_eq!(
-                results
-                    .inner
+                results.inner.task_results()[0]
                     .passed_hosts()
                     .into_iter()
                     .map(|host| host.to_string())
                     .collect::<Vec<_>>(),
                 vec!["10.0.0.1".to_string()]
             );
-            assert!(results.inner.failed_hosts().is_empty());
-            assert!(results.inner.skipped_hosts().is_empty());
+            assert!(results.inner.task_results()[0].failed_hosts().is_empty());
+            assert!(results.inner.task_results()[0].skipped_hosts().is_empty());
         });
     }
 

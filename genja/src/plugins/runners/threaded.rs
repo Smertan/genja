@@ -309,8 +309,12 @@ impl PluginRunner for ThreadedRunnerPlugin {
                 .with_started_at(started_at)
                 .with_finished_at(started_at)
                 .with_duration_ns(0);
-            task.process_task_start(&mut results)?;
-            task.process_task_finish(&mut results)?;
+            if let Err(error) = task
+                .process_task_start(&mut results)
+                .and_then(|()| task.process_task_finish(&mut results))
+            {
+                return Err(GenjaError::with_partial_task_results(vec![results], error));
+            }
             return Ok(results);
         }
 
@@ -320,7 +324,9 @@ impl PluginRunner for ThreadedRunnerPlugin {
         let mut join_set = JoinSet::new();
         let mut jobs_iter = jobs.into_iter();
         let mut results = TaskResults::new(task.name()).with_started_at(started_at);
-        task.process_task_start(&mut results)?;
+        if let Err(error) = task.process_task_start(&mut results) {
+            return Err(GenjaError::with_partial_task_results(vec![results], error));
+        }
 
         while join_set.len() < worker_count {
             let Some((host_id, host)) = jobs_iter.next() else {
@@ -351,7 +357,11 @@ impl PluginRunner for ThreadedRunnerPlugin {
                         task.name(),
                         err
                     );
-                    return Err(err);
+                    let (partial, err) = err.into_partial_task_results();
+                    for partial in partial {
+                        results.merge(partial);
+                    }
+                    return Err(GenjaError::with_partial_task_results(vec![results], err));
                 }
                 Err(err) => {
                     error!(
@@ -359,9 +369,10 @@ impl PluginRunner for ThreadedRunnerPlugin {
                         task.name(),
                         err
                     );
-                    return Err(GenjaError::Message(format!(
-                        "threaded runner worker task failed: {err}"
-                    )));
+                    return Err(GenjaError::with_partial_task_results(
+                        vec![results],
+                        GenjaError::Message(format!("threaded runner worker task failed: {err}")),
+                    ));
                 }
             }
 
@@ -392,7 +403,9 @@ impl PluginRunner for ThreadedRunnerPlugin {
         results = results
             .with_finished_at(finished_at)
             .with_duration_ns(duration_ns);
-        task.process_task_finish(&mut results)?;
+        if let Err(error) = task.process_task_finish(&mut results) {
+            return Err(GenjaError::with_partial_task_results(vec![results], error));
+        }
         Ok(results)
     }
 
@@ -414,7 +427,11 @@ impl PluginRunner for ThreadedRunnerPlugin {
                     runner_config,
                     run_options,
                 )
-                .await?;
+                .await;
+            let task_results = match task_results {
+                Ok(result) => result,
+                Err(error) => return Err(GenjaError::with_partial_task_results(results, error)),
+            };
             results.push(task_results);
         }
         Ok(results)
