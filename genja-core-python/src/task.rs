@@ -1069,11 +1069,15 @@ impl PythonBackedTask {
             wrap_python_task_usage(py, value, context.connection_handle.as_ref())
                 .map_err(python_task_error)
         })?;
-        let result = match (self.async_loop.as_deref(), async_work_state) {
-            (Some(event_loop), Some(state)) => {
+        // Threaded runner workers do not inherit PyO3 task-local loop state.
+        // Always use the captured caller loop, even without a task deadline;
+        // asyncio.run() here can block the same executor needed by commands.
+        let result = match self.async_loop.as_deref() {
+            Some(event_loop) => {
+                let state = async_work_state.unwrap_or_default();
                 resolve_python_cancellable_awaitable_async(result, event_loop, state).await
             }
-            _ => resolve_python_maybe_awaitable_async(result).await,
+            None => resolve_python_maybe_awaitable_async(result).await,
         }
         .map_err(python_task_error)?;
         Python::attach(|py| {
@@ -1170,11 +1174,14 @@ impl PythonBackedTask {
             wrap_python_task_usage(py, value, context.connection_handle.as_ref())
                 .map_err(python_task_error)
         })?;
-        let result = match (self.async_loop.as_deref(), async_work_state) {
-            (Some(event_loop), Some(state)) => {
+        // Async checks use the caller's loop independently of deadline tracking,
+        // just like task execution, so their command awaits do not block workers.
+        let result = match self.async_loop.as_deref() {
+            Some(event_loop) => {
+                let state = async_work_state.unwrap_or_default();
                 resolve_python_cancellable_awaitable_async(result, event_loop, state).await
             }
-            _ => resolve_python_maybe_awaitable_async(result).await,
+            None => resolve_python_maybe_awaitable_async(result).await,
         }
         .map_err(python_task_error)?;
         Python::attach(|py| {

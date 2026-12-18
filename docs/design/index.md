@@ -24,6 +24,8 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   maintainer-run Python tests.
   Phase 4.4 oldest-idle capacity eviction passed validation independently of worker
   count and time-based expiry, including maintainer-run Python tests.
+  Phase 4.5 public-API workflow regressions and the Python caller-loop bridge
+  correction passed validation, including maintainer-run Python tests.
 
 Crate-specific records remain beside their code:
 

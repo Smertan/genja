@@ -46,6 +46,8 @@ Changed packages:
 
 ### Changed
 
+- Python async task bodies and async idempotency checks use the caller's event loop through both built-in runners even without a configured task timeout. This prevents threaded managed-command awaits from blocking on Rust workers occupied by fallback event loops. Refs: #178
+
 - **Breaking:** `ConnectionCloseReason` includes `IdleExpiry` and `IdleCapacity` (serialized as `idle_expiry` and `idle_capacity`). Update exhaustive Rust matches and strict serialized reason schemas to accept them. Refs: #178
 
 - **Breaking:** Default Rust and Python `TaskResults` JSON uses snake_case outcome keys: `passed`, `passed_with_warnings`, `failed`, and `skipped`, including subtasks. Update normalized result access from `outcome.Failed` to `outcome.failed` and the corresponding keys for other outcomes. Raw exporters (`to_raw_json_string`/`raw=True`) retain Rust variant names; Python result readers accept both normalized and raw forms. Refs: #178

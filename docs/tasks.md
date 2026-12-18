@@ -616,6 +616,11 @@ controls such as dry-run, deadlines, or subtask continuation.
     Use the async entrypoints when composing Genja with `asyncio.gather(...)`,
     `asyncio.wait_for(...)`, or other coroutine-based application code.
 
+    Async task bodies and async idempotency checks submitted through these
+    entrypoints run on the caller's Python event loop with both built-in runners,
+    including when no task timeout is configured. They can await managed connection
+    commands without occupying the Rust worker that executes those commands.
+
 ## Runtime Context
 
 `TaskRuntimeContext` is passed into every task entrypoint call by the runtime.

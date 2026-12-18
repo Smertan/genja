@@ -1,0 +1,419 @@
+//! Runtime-wide regressions for managed retention across scheduling and views.
+
+use async_trait::async_trait;
+use genja::Genja;
+use genja_core::Settings;
+use genja_core::inventory::{
+    BaseBuilderHost, ConnectionCloseError, ConnectionCounters, ConnectionHandle, ConnectionKey,
+    ConnectionOpenError, Host, Hosts, Inventory, ResolvedConnectionParams,
+};
+use genja_core::settings::{CoreConfig, RunnerConfig};
+use genja_core::task::{
+    HostTaskResult, Task, TaskError, TaskExecutionMode, TaskInfo, TaskRuntimeContext, TaskSuccess,
+    Tasks,
+};
+use genja_plugin_manager::PluginManager;
+use genja_plugin_manager::plugin_types::{Plugin, PluginConnection, Plugins};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Semaphore, oneshot};
+
+/// Minimal plugin fixture, registered through the same public API as user plugins.
+struct Session {
+    key: ConnectionKey,
+    alive: bool,
+}
+
+impl Plugin for Session {
+    fn name(&self) -> String {
+        "test".into()
+    }
+}
+
+#[async_trait]
+impl PluginConnection for Session {
+    fn create(&self, key: &ConnectionKey) -> Box<dyn PluginConnection> {
+        Box::new(Self {
+            key: key.clone(),
+            alive: false,
+        })
+    }
+
+    async fn open(&mut self, _: &ResolvedConnectionParams) -> Result<(), ConnectionOpenError> {
+        self.alive = true;
+        Ok(())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive
+    }
+
+    fn close(&mut self) -> Result<ConnectionKey, ConnectionCloseError> {
+        self.alive = false;
+        Ok(self.key.clone())
+    }
+}
+
+#[derive(Default)]
+struct Trace {
+    handles: Mutex<Vec<(&'static str, ConnectionHandle)>>,
+    completed: Mutex<HashMap<&'static str, usize>>,
+    started: AtomicUsize,
+}
+
+struct Record {
+    name: &'static str,
+    trace: Arc<Trace>,
+    delay: Duration,
+    previous: Option<(&'static str, usize)>,
+}
+
+impl TaskInfo for Record {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn connection_plugin_name(&self) -> Option<&str> {
+        Some("test")
+    }
+}
+
+#[async_trait]
+impl Task for Record {
+    async fn start_async(
+        &self,
+        _: &Host,
+        context: &TaskRuntimeContext,
+    ) -> Result<HostTaskResult, TaskError> {
+        if let Some((previous, hosts)) = self.previous {
+            assert_eq!(
+                self.trace.completed.lock().unwrap().get(previous),
+                Some(&hosts),
+                "all hosts must finish the preceding root before the next root starts"
+            );
+        }
+        let handle = context.connection().unwrap().clone();
+        self.trace
+            .handles
+            .lock()
+            .unwrap()
+            .push((self.name, handle.clone()));
+        if !self.delay.is_zero() {
+            self.trace.started.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+        }
+        assert!(handle.lock().await.unwrap().is_alive());
+        *self
+            .trace
+            .completed
+            .lock()
+            .unwrap()
+            .entry(self.name)
+            .or_default() += 1;
+        Ok(HostTaskResult::passed(TaskSuccess::new()))
+    }
+    fn execution_mode(&self) -> TaskExecutionMode {
+        TaskExecutionMode::Async
+    }
+}
+
+fn runtime(host_count: usize, runner: &str, workers: usize, core: CoreConfig) -> Genja {
+    let mut hosts = Hosts::new();
+    for index in 0..host_count {
+        let name = format!("router{index}");
+        hosts.add_host(name.clone(), Host::builder().hostname(name).build());
+    }
+    let mut plugins = PluginManager::new();
+    plugins.register_plugin(Plugins::Connection(Box::new(Session {
+        key: ConnectionKey::new("", "test"),
+        alive: false,
+    })));
+    Genja::builder(Inventory::builder().hosts(hosts).build())
+        .with_plugin_manager(plugins)
+        .with_settings(
+            Settings::builder()
+                .core(core)
+                .runner(
+                    RunnerConfig::builder()
+                        .plugin(runner)
+                        .worker_count(workers)
+                        .build(),
+                )
+                .build(),
+        )
+        .build()
+        .unwrap()
+}
+
+fn record(name: &'static str, trace: &Arc<Trace>) -> Record {
+    Record {
+        name,
+        trace: trace.clone(),
+        delay: Duration::ZERO,
+        previous: None,
+    }
+}
+
+fn counters(runtime: &Genja) -> ConnectionCounters {
+    runtime
+        .inventory()
+        .unwrap()
+        .connections()
+        .connection_counters_for("test")
+        .unwrap()
+}
+
+/// Yield to actual opening/closing workers without automatically advancing a paused clock.
+async fn until(mut predicate: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !predicate() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "controlled worker did not progress"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+fn assert_one_generation_per_host(trace: &Trace, expected_hosts: usize) {
+    let mut generations = HashMap::new();
+    for (_, handle) in trace.handles.lock().unwrap().iter() {
+        let previous = generations.insert(handle.key().hostname.clone(), handle.generation());
+        assert!(previous.is_none_or(|previous| previous == handle.generation()));
+        assert_eq!(handle.usage().leases, 0);
+        assert_eq!(handle.usage().operations, 0);
+        assert!(!handle.usage().retiring);
+    }
+    assert_eq!(generations.len(), expected_hosts);
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_retention_spans_long_worker_batches_and_ten_short_roots() {
+    let runtime = runtime(50, "threaded", 10, CoreConfig::default());
+    let trace = Arc::new(Trace::default());
+    let mut tasks = Tasks::new();
+    let mut long = record("long", &trace);
+    long.delay = Duration::from_secs(120);
+    tasks.add_task(long);
+    let mut previous = "long";
+    for name in [
+        "show0", "show1", "show2", "show3", "show4", "show5", "show6", "show7", "show8", "show9",
+    ] {
+        let mut short = record(name, &trace);
+        short.previous = Some((previous, 50));
+        tasks.add_task(short);
+        previous = name;
+    }
+    let drive_batches = async {
+        for batch in 1..=5 {
+            until(|| trace.started.load(Ordering::SeqCst) == batch * 10).await;
+            tokio::time::advance(Duration::from_secs(120)).await;
+        }
+    };
+    let (results, ()) = tokio::join!(runtime.run_tasks_async(tasks, 0), drive_batches);
+    let results = results.unwrap();
+    assert_eq!(results.len(), 11);
+    assert!(
+        results
+            .iter()
+            .all(|result| result.passed_hosts().len() == 50)
+    );
+    assert_one_generation_per_host(&trace, 50);
+    assert_eq!(trace.handles.lock().unwrap().len(), 550);
+    let counters = counters(&runtime);
+    assert_eq!(counters.create_calls, 50);
+    assert_eq!(counters.open_calls, 50);
+    assert_eq!(counters.close_calls, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unlimited_inventory_reuses_connections_after_disjoint_filtered_host_visits() {
+    for (runner, workers) in [("serial", 1), ("threaded", 4)] {
+        let runtime = runtime(80, runner, workers, CoreConfig::default());
+        let trace = Arc::new(Trace::default());
+        let first = runtime
+            .filter_hosts(|host| {
+                host.hostname()
+                    .unwrap()
+                    .trim_start_matches("router")
+                    .parse::<usize>()
+                    .unwrap()
+                    < 40
+            })
+            .unwrap();
+        let other = runtime
+            .filter_hosts(|host| {
+                host.hostname()
+                    .unwrap()
+                    .trim_start_matches("router")
+                    .parse::<usize>()
+                    .unwrap()
+                    >= 40
+            })
+            .unwrap();
+        assert_eq!(
+            first
+                .run_task_async(record("first_subset", &trace), 0)
+                .await
+                .unwrap()
+                .passed_hosts()
+                .len(),
+            40
+        );
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            other
+                .run_task_async(record("other_subset", &trace), 0)
+                .await
+                .unwrap()
+                .passed_hosts()
+                .len(),
+            40
+        );
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(
+            first
+                .with_runner("threaded")
+                .unwrap()
+                .run_task_async(record("revisit", &trace), 0)
+                .await
+                .unwrap()
+                .passed_hosts()
+                .len(),
+            40
+        );
+        assert_one_generation_per_host(&trace, 80);
+        assert_eq!(trace.handles.lock().unwrap().len(), 120);
+        assert_eq!(counters(&runtime).create_calls, 80);
+        assert_eq!(counters(&runtime).open_calls, 80);
+        assert_eq!(counters(&runtime).close_calls, 0);
+    }
+}
+
+struct Hold {
+    entered: Mutex<Option<oneshot::Sender<ConnectionHandle>>>,
+    release: Arc<Semaphore>,
+}
+
+impl TaskInfo for Hold {
+    fn name(&self) -> &str {
+        "hold"
+    }
+    fn connection_plugin_name(&self) -> Option<&str> {
+        Some("test")
+    }
+}
+
+#[async_trait]
+impl Task for Hold {
+    async fn start_async(
+        &self,
+        _: &Host,
+        context: &TaskRuntimeContext,
+    ) -> Result<HostTaskResult, TaskError> {
+        let handle = context.connection().unwrap().clone();
+        self.entered
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(handle.clone())
+            .unwrap();
+        self.release.acquire().await.unwrap().forget();
+        assert!(handle.lock().await.unwrap().is_alive());
+        Ok(HostTaskResult::passed(TaskSuccess::new()))
+    }
+    fn execution_mode(&self) -> TaskExecutionMode {
+        TaskExecutionMode::Async
+    }
+}
+
+#[tokio::test]
+async fn filtered_concurrent_runs_keep_shared_usage_protected_while_other_hosts_retire() {
+    for core in [
+        CoreConfig::builder()
+            .connection_idle_timeout(Duration::from_millis(25))
+            .build(),
+        CoreConfig::builder().max_idle_connections(0).build(),
+        CoreConfig::builder()
+            .connection_idle_timeout(Duration::from_millis(25))
+            .max_idle_connections(0)
+            .build(),
+    ] {
+        let runtime = runtime(2, "threaded", 1, core);
+        let view = runtime
+            .filter_hosts(|host| host.hostname() == Some("router0"))
+            .unwrap();
+        let other = runtime
+            .filter_hosts(|host| host.hostname() == Some("router1"))
+            .unwrap();
+        let first_view = view.with_runner("serial").unwrap();
+        let second_view = view.clone();
+        let (first_started, first_handle) = oneshot::channel();
+        let (second_started, second_handle) = oneshot::channel();
+        let first_release = Arc::new(Semaphore::new(0));
+        let second_release = Arc::new(Semaphore::new(0));
+        let first_gate = first_release.clone();
+        let second_gate = second_release.clone();
+        let first = tokio::spawn(async move {
+            first_view
+                .run_task_async(
+                    Hold {
+                        entered: Mutex::new(Some(first_started)),
+                        release: first_gate,
+                    },
+                    0,
+                )
+                .await
+                .unwrap()
+        });
+        let first_handle = tokio::time::timeout(Duration::from_secs(3), first_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::spawn(async move {
+            second_view
+                .run_task_async(
+                    Hold {
+                        entered: Mutex::new(Some(second_started)),
+                        release: second_gate,
+                    },
+                    0,
+                )
+                .await
+                .unwrap()
+        });
+        let second_handle = tokio::time::timeout(Duration::from_secs(3), second_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_handle.generation(), second_handle.generation());
+        assert_eq!(second_handle.usage().leases, 2);
+        assert_eq!(second_handle.usage().runs, 2);
+        let trace = Arc::new(Trace::default());
+        assert_eq!(
+            other
+                .run_task_async(record("unrelated", &trace), 0)
+                .await
+                .unwrap()
+                .passed_hosts()
+                .len(),
+            1
+        );
+        until(|| counters(&runtime).close_calls == 1).await;
+        assert!(!second_handle.usage().retiring);
+        first_release.add_permits(1);
+        assert_eq!(first.await.unwrap().passed_hosts().len(), 1);
+        assert_eq!(second_handle.usage().leases, 1);
+        assert_eq!(second_handle.usage().runs, 1);
+        assert_eq!(counters(&runtime).close_calls, 1);
+        assert!(second_handle.lock().await.unwrap().is_alive());
+        second_release.add_permits(1);
+        assert_eq!(second.await.unwrap().passed_hosts().len(), 1);
+        until(|| counters(&runtime).close_calls == 2).await;
+        assert_eq!(counters(&runtime).create_calls, 2);
+        assert!(first_handle.lock().await.is_err());
+        assert!(second_handle.lock().await.is_err());
+    }
+}

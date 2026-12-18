@@ -12,6 +12,9 @@ phase 4.3 owned idle maintenance and immutable manager policy binding are
 implemented and validated, including maintainer-run Python tests.
 Phase 4.4 optional oldest-idle capacity eviction is implemented and validated,
 including maintainer-run Python tests.
+Phase 4.5 adds public-API workflow regressions for large inventories, ordered roots,
+filtered revisits, and concurrent runs. Its caller-loop bridge correction and
+regressions are validated, including maintainer-run Python tests.
 Automatic run finalization, shutdown APIs, and invocation
 cleanup reports remain implementation targets, not current runtime behavior.
 
@@ -386,6 +389,9 @@ Document device-side session timeouts as a separate operational safeguard.
      Implemented and validated, including maintainer-run Python tests.
    - 4.5: integration regressions for concurrent usage, expiry/capacity races,
      large inventories, and disabled defaults.
+     Implemented and validated, including maintainer-run Python tests.
+     Public-API Rust tests live under
+     `genja/tests/`; Python workflow tests live under `python/tests/`.
 5. Integrate normal finalization, graceful interruption, explicit shutdown, and
    Python context exit.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
@@ -572,3 +578,39 @@ entries as behavior lands; do not publish proposed settings as working features.
   the no-default-features build, formatting, clippy, Python lint/type/stub checks,
   and the documentation build passed. Broad integration regressions remain phase
   4.5; automatic run finalization and graceful shutdown remain later work.
+
+### Phase-4.5 validation evidence
+
+- `genja/tests/connection_retention.rs` registers a minimal connection plugin
+  through public APIs. Its controlled-clock workload runs 50 hosts with 10 workers,
+  two-minute task bodies in five batches, and ten subsequent short roots. All roots
+  retain their ordering and reuse one generation per host despite long idle gaps
+  between batches.
+- An 80-host inventory uses serial and threaded runners, visits disjoint filtered
+  subsets, waits through two five-minute virtual gaps, and revisits the first
+  subset through another runner view. All generations remain reusable under the
+  unlimited defaults, with one opening per host and no automatic closure.
+- Concurrent invocations through filtered views share a generation while keeping
+  separate leases and run ownership. Expiry-only, capacity-only, and combined
+  policies retire an unrelated idle host while protecting both active users;
+  finishing one invocation does not permit closure beneath the remaining user.
+- Python workflow tests cover the 80-host filtered revisit and equivalent
+  concurrent-view scenarios for each retention policy. They use session identity
+  commands and explicit completion signals rather than timing assumptions.
+  The large-inventory test exposed a threaded bridge deadlock without deadlines:
+  spawned workers lose PyO3 task-local loop state, and a fallback `asyncio.run()`
+  can occupy the same Rust workers required by awaited managed commands. Task
+  bodies and async checks use their explicitly captured caller loop regardless
+  of deadline state; existing deadline completion signals are preserved. Workflow
+  tests assert loop identity and bound invocations to fail instead of hanging.
+  A focused regression covers both `check_async()` and `start_async()` with serial
+  and threaded runners and no configured deadline. Maintainer reruns passed after
+  correcting the bridge scheduling path.
+- Existing core regressions exercise stale epoch/generation selection, acquisition
+  races, zero/positive/unlimited capacity, combined expiry/capacity selection, and
+  failed or unconfirmed cleanup. The workspace suite passes alongside the new
+  workflow tests. Base build, formatting, clippy, Python lint/type checks, and the
+  documentation build pass. Maintainer-run `pdm run test` and `pdm run test-rust`
+  passed against the final workflow regressions and caller-loop bridge correction.
+- Automatic run-finalization assertions belong to phase 5; these tests verify
+  current retention behavior without claiming end-of-run cleanup is implemented.
