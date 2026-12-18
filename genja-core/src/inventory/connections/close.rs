@@ -222,10 +222,10 @@ impl ConnectionCloseHandle {
         observation.metadata.deferred_active_use = false;
         observation.metadata.error = error;
         let warning = matches!(state, ConnectionCloseState::Failed | ConnectionCloseState::Unconfirmed)
-            .then(|| format!("connection cleanup: host={} plugin={} generation={:?} reason={:?} state={:?} error={}",
+            .then(|| format!("connection cleanup: host={:?} plugin={:?} generation={:?} reason={:?} state={:?} diagnostic={}",
                 observation.metadata.hostname, observation.metadata.plugin_name,
                 observation.metadata.generation, observation.metadata.reason, state,
-                observation.metadata.error.as_ref().expect("failed close diagnostic")));
+                if state == ConnectionCloseState::Failed { "backend_close_failed" } else { "local_cleanup_unconfirmed" }));
         drop(observation);
         self.record.changed.notify_waiters();
         if let Some(warning) = warning {

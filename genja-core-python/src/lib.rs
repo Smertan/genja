@@ -189,7 +189,11 @@ mod task;
 /// * `Err(PyErr)` if any submodule registration fails
 #[pymodule]
 fn genja(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let _ = pyo3_log::try_init();
+    // Applications configure logging after import and may change levels later.
+    // Cache logger objects, but consult their current effective levels per record.
+    if let Ok(logger) = pyo3_log::Logger::new(module.py(), pyo3_log::Caching::Loggers) {
+        let _ = logger.install();
+    }
 
     plugin_manager::register(module)?;
     runtime::register(module)?;

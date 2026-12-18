@@ -18,7 +18,7 @@ mod attempts;
 mod cleanup;
 mod close;
 pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
-pub use cleanup::{RunCleanupDisposition, RunCleanupEntry, RunCleanupReport};
+pub use cleanup::{RunCleanupDisposition, RunCleanupEntry, RunCleanupReport, RunCleanupSummary};
 pub use close::{
     ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseOperation,
     ConnectionCloseReason, ConnectionCloseState,

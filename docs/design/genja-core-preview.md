@@ -123,6 +123,24 @@ Failed initial-opening evidence has no managed generation and is copied from
 collected host metadata without receiving a new observation interval. Opening
 workers retain their existing independent ownership and cleanup responsibility.
 
+`RunCleanupReport::summary()` derives a typed `RunCleanupSummary` solely from
+the report's entries. Each entry contributes to exactly one of six disposition
+counts, whose sum is `total`; run identity and elapsed seconds come from the same
+snapshot. Counts describe instances rather than unique hosts. `RunResults` exposes
+`cleanup_summary()` and a borrowed `cleanup_details()` slice. Python serializes
+independent dictionaries/lists from these same observations. Convenience access
+does not add fields to the run JSON or consult live backend state.
+
+The high-level finalizer logs once after attaching collected opening evidence,
+before returning success or a run error. Its INFO counts match the structured
+summary, including empty invocations. WARN details identify incomplete required
+cleanup; DEBUG details identify normal sharing/retention. Correlation uses the
+run ID. Cleanup logs contain fixed diagnostic labels, never resolved parameters
+or arbitrary backend error text; detailed errors remain in the report. Low-level
+close warnings and invocation observations describe distinct boundaries. Dropped
+invocations request cleanup without observing a complete report, so they emit no
+high-level completion summary.
+
 ```mermaid
 flowchart TD
     Finish["Execution completes, fails, or caller drops"] --> Ledger["Finish admission and release this run's ownership"]

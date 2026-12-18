@@ -1830,6 +1830,22 @@ impl PyRunResults {
         json_value_to_py(py, &value)
     }
 
+    /// Return run_id, total, disposition counts, and elapsed_seconds from the final snapshot.
+    /// Counts describe connection instances, not hosts; shared and retained are normal outcomes.
+    fn cleanup_summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let value = serde_json::to_value(self.inner.cleanup_summary())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Return independent dictionaries for the final instance observations and close evidence.
+    /// These are the entries in cleanup; modifying the returned list does not change the report.
+    fn cleanup_details(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let value = serde_json::to_value(self.inner.cleanup_details())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
     /// Export task_results and cleanup; `raw=True` retains native Rust task variants.
     #[pyo3(signature = (*, raw=false))]
     fn to_dict(&self, py: Python<'_>, raw: bool) -> PyResult<Py<PyAny>> {

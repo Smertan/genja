@@ -50,6 +50,8 @@ def test_fatal_processor_error_preserves_collected_roots_and_original_cause(runn
         root.passed_hosts == ["router1"] for root in error.run_results.task_results
     )
     assert error.run_results.cleanup["entries"] == []
+    assert error.run_results.cleanup_summary()["total"] == 0
+    assert error.run_results.cleanup_details() == []
 
 
 def test_plugin_manager_register_plugin_executes_python_processor():

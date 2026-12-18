@@ -560,6 +560,11 @@ disposition, and available close evidence. Dispositions are `closed`, `failed`,
 sharing or retention. Reports are snapshots; later completion does not rewrite
 them. Successful local closure does not prove that remote work stopped.
 
+Use `cleanup_summary()` for instance counts and elapsed observation seconds, or
+`cleanup_details()` for each instance's evidence. The runtime emits one INFO
+summary for the observed invocation, correlated by the report's run ID; see
+[Run Cleanup Logs](logging-troubleshooting.md#run-cleanup-logs).
+
 An execution error or unsuccessful required cleanup exposes the same results
 through a run error. Individual host outcomes retain their execution meaning.
 See [Inspect Results](tasks.md#inspect-results) for access in each API.

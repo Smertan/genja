@@ -776,6 +776,21 @@ class RunResults:
         """Cleanup snapshot with run_id, entries, and elapsed_seconds."""
         ...
 
+    def cleanup_summary(self) -> dict[str, Any]:
+        """Return run_id, total, all six disposition counts, and elapsed_seconds.
+
+        Counts describe connection instances, not hosts. Shared and retained are
+        normal outcomes. The returned dictionary is independent of the report.
+        """
+        ...
+
+    def cleanup_details(self) -> list[dict[str, Any]]:
+        """Return final instance observations, including available close evidence.
+
+        These are the cleanup entries; changing this list does not change the report.
+        """
+        ...
+
     def to_dict(self, *, raw: bool = False) -> dict[str, Any]:
         """Export task_results and cleanup; raw retains native task variants."""
         ...

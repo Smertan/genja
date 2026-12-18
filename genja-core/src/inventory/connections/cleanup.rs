@@ -1,4 +1,4 @@
-//! Immutable invocation cleanup observations, separate from host task outcomes.
+//! Immutable invocation cleanup observations and summaries, separate from host outcomes.
 
 use super::ConnectionCloseMetadata;
 use serde::Serialize;
@@ -49,7 +49,59 @@ pub struct RunCleanupReport {
     pub elapsed_seconds: f64,
 }
 
+/// Counts of connection instances at one invocation's cleanup observation boundary.
+///
+/// Every entry contributes to exactly one disposition. These are instance counts,
+/// not host counts; shared and intentionally retained instances are normal outcomes.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunCleanupSummary {
+    /// Invocation identity, matching the detailed report and correlated logs.
+    pub run_id: u64,
+    /// Number of tracked instances, equal to the sum of all disposition counts.
+    pub total: usize,
+    /// Instances whose local closure was confirmed.
+    pub closed: usize,
+    /// Instances whose closure returned an error.
+    pub failed: usize,
+    /// Instances whose local cleanup could not be confirmed.
+    pub unconfirmed: usize,
+    /// Instances waiting for admitted usage to end before closure.
+    pub deferred: usize,
+    /// Instances still owned by another active invocation.
+    pub shared: usize,
+    /// Instances retained by explicit cross-run policy.
+    pub retained: usize,
+    /// Total cleanup observation time in seconds, copied from the report.
+    pub elapsed_seconds: f64,
+}
+
 impl RunCleanupReport {
+    /// Summarize this immutable report without consulting live connection state.
+    pub fn summary(&self) -> RunCleanupSummary {
+        let mut summary = RunCleanupSummary {
+            run_id: self.run_id,
+            total: self.entries.len(),
+            closed: 0,
+            failed: 0,
+            unconfirmed: 0,
+            deferred: 0,
+            shared: 0,
+            retained: 0,
+            elapsed_seconds: self.elapsed_seconds,
+        };
+        for entry in &self.entries {
+            match entry.disposition {
+                RunCleanupDisposition::Closed => summary.closed += 1,
+                RunCleanupDisposition::Failed => summary.failed += 1,
+                RunCleanupDisposition::Unconfirmed => summary.unconfirmed += 1,
+                RunCleanupDisposition::Deferred => summary.deferred += 1,
+                RunCleanupDisposition::Shared => summary.shared += 1,
+                RunCleanupDisposition::Retained => summary.retained += 1,
+            }
+        }
+        summary
+    }
+
     /// Whether required cleanup succeeded; sharing and explicit retention are normal.
     pub fn is_successful(&self) -> bool {
         self.entries.iter().all(|entry| {

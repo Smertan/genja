@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- Rust and Python `RunResults` expose `cleanup_summary()` and `cleanup_details()` for instance counts and detailed final observations, including error results. Each observed high-level invocation emits one correlated INFO cleanup summary, including empty runs; incomplete cleanup emits WARN details and normal sharing/retention uses DEBUG. Cleanup logs use fixed diagnostic labels while structured close evidence retains backend error messages. The Python bridge honors logging level changes after import and earlier records. Refs: #178
+
 - High-level invocations finalize managed connections after successful work, failed host results, and execution errors. Cleanup releases only the invocation's ownership, protects other active runs, and observes independently owned closure for one total `runner.cleanup_timeout` interval. Default runs close eligible sessions before returning; explicit cross-run reuse retains eligible sessions subject to idle and capacity policies. Dropping an invocation requests cleanup without blocking. Refs: #178
 
 - Managed maintenance enforces optional `core.max_idle_connections` independently of time-based expiry and runner worker count. The default `null`/`None` is unlimited; zero requests closure after final usage release. Eviction selects the oldest idle instances, protects active/opening work, and rechecks the shared idle count to avoid extra eviction during concurrent reacquisition. Retiring instances leave idle capacity immediately, while failed closure keeps their generations unavailable. Refs: #178

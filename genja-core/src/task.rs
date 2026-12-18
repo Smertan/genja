@@ -21,6 +21,8 @@
 //!   High-level invocations return [`RunResults`] with ordered root trees and one
 //!   separate cleanup report. [`RunError`] retains this wrapper and the original
 //!   execution error when execution or required cleanup fails.
+//!   [`RunResults::cleanup_summary`] counts instance dispositions and
+//!   [`RunResults::cleanup_details`] borrows their final evidence.
 //! - **Rich Metadata**: Tasks can attach detailed metadata including per-host execution
 //!   timing, retry state, warnings, messages, diffs, and custom data to their results.
 //!   Optional `execution_metadata.connection` summaries retain initial connection

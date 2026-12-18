@@ -20,6 +20,8 @@ directly. The top-level package re-exports these names for compatibility, but
 High-level invocations return ``RunResults`` with ordered ``task_results`` and a
 separate ``cleanup`` report. ``RunError`` preserves these as ``run_results`` and
 the original execution failure as ``execution_error`` when available.
+``RunResults.cleanup_summary()`` counts connection instances and
+``cleanup_details()`` returns their final observations.
 
 The canonical authoring shape is:
 

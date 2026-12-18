@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from typing import Any
 
 from genja import (
     Genja,
@@ -49,3 +50,9 @@ def check_runtime_async_types() -> None:
     _ = many
     _ = controlled
     _ = recovery_root
+
+
+def check_run_cleanup_types(run: RunResults) -> None:
+    summary: dict[str, Any] = run.cleanup_summary()
+    details: list[dict[str, Any]] = run.cleanup_details()
+    _ = summary, details

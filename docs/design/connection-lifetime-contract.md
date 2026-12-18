@@ -16,8 +16,10 @@ Phase 4.5 adds public-API workflow regressions for large inventories, ordered ro
 filtered revisits, and concurrent runs. Its caller-loop bridge correction and
 regressions are validated, including maintainer-run Python tests.
 Phase 5.1 automatic run finalization and uniform invocation results are implemented
-and validated, including maintainer-run Python tests. Shutdown APIs, cleanup summaries/logging, and Python
-context exit remain implementation targets.
+and validated, including maintainer-run Python tests. Phase 5.2 cleanup accessors
+and correlated logging are implemented and validated, including maintainer-run
+Python tests. Shutdown APIs
+and Python context exit remain implementation targets.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -276,8 +278,12 @@ Execution or unsuccessful required cleanup produces `GenjaError::Run` in Rust
 and `RunError` in Python, preserving collected roots and the original error.
 Preflight errors retain their existing error path. Custom Rust runners can attach
 partial roots through `GenjaError::with_partial_task_results`.
-Structured summary/detail convenience methods analogous to `host_summary()`
-remain phase 5.2, with proposed names `cleanup_summary()` and `cleanup_details()`.
+`RunResults::cleanup_summary()` returns a typed `RunCleanupSummary`; Python
+`cleanup_summary()` returns a dictionary. Both contain `run_id`, `total`, `closed`,
+`failed`, `unconfirmed`, `deferred`, `shared`, `retained`, and `elapsed_seconds`.
+Rust `cleanup_details()` borrows the existing entry slice; Python returns
+independent entry dictionaries. Both derive solely from the final snapshot.
+These accessors do not change the serialized invocation/report shape.
 Do not duplicate the same cleanup report on every root or store it in a shared
 mutable "last report" slot that concurrent runs could overwrite.
 
@@ -296,17 +302,28 @@ after the task summaries, including a run identifier for concurrent-run correlat
 Emit a summary even when there were no connections to close. Illustrative message:
 
 ```text
-finished run cleanup: run_id=... closed=98 failed=1 unconfirmed=0 deferred=1 retained=0 duration=450ms
+finished run cleanup: run_id=42 total=100 closed=98 failed=1 unconfirmed=0 deferred=1 shared=0 retained=0 elapsed_seconds=0.450000
 ```
 
-Log failed or unconfirmed cleanup at WARN with host/plugin identity, run identity,
-and sanitized diagnostics. Normal deferral to another active run and explicit
+Log failed, unconfirmed, or deferred required cleanup at WARN with host/plugin
+identity, run identity, and fixed diagnostic labels. Backend error text stays in
+the structured close evidence rather than being copied into cleanup logs.
+Normal sharing with another active run and explicit
 cross-run retention are separate from failures; their counts belong in the summary
 and their routine details may use DEBUG. Logging must not expose credentials.
 The summary is emitted once for the whole task-list invocation, not per root or
 host outcome, and agrees with the structured report at that observation boundary.
 Current-behavior guides and API docs must show both log output and programmatic
 access once the API is implemented.
+
+Phase 5.2 emits correlated logs at the high-level observation boundary after
+initial-opening evidence has been attached, for both success and run errors.
+Drop-triggered cleanup does not observe a complete high-level report and emits
+no invocation completion summary. Instance-owned close warnings remain separate
+from correlated invocation warnings; they also use fixed labels. Summary elapsed
+seconds are rounded to six decimal places in logs only.
+The Python bridge caches logger objects without effective levels, so logging
+configuration changes apply to later records without resetting an internal cache.
 
 Provide Rust `shutdown`/`shutdown_async` and Python `close`/`aclose` plus synchronous
 and asynchronous context managers. Shutdown is manager-wide, idempotent, rejects
@@ -402,6 +419,7 @@ Document device-side session timeouts as a separate operational safeguard.
      bounded close workers, and drop-triggered cleanup. Implemented and validated,
      including maintainer-run Python tests.
    - 5.2: structured cleanup summaries/details and correlated summary logging.
+     Implemented and validated, including maintainer-run Python tests.
    - 5.3: explicit shutdown and active-work draining.
    - 5.4: Python synchronous/asynchronous context management.
    - 5.5: graceful interruption and process-termination documentation.
@@ -648,3 +666,23 @@ entries as behavior lands; do not publish proposed settings as working features.
   migration guidance in `CHANGELOG.md`. Cleanup summary methods and correlated
   logging remain phase 5.2; explicit shutdown, contexts, and interruption remain
   later phases.
+
+### Phase-5.2 validation evidence
+
+- Typed Rust summaries and Python dictionaries count all six dispositions per
+  tracked instance, with run identity, total count, and elapsed seconds. Detail
+  accessors expose the same frozen entries without changing exported run JSON.
+  Tests cover empty reports, multiple instances on one host, error results,
+  retained/shared outcomes, and independent Python copies.
+- Runtime logging regressions cover one summary per ordered-list invocation,
+  empty and concurrent runs, execution failure, and cleanup failure. Counts and
+  elapsed seconds agree with the structured report. Correlated warnings retain
+  host/plugin identity while backend error text stays in detailed evidence.
+  Low-level warnings still emit once per shared close operation.
+- Python bridge regressions verify INFO capture after earlier records and
+  effective-level changes from WARNING to INFO and back. The bridge caches
+  logger objects without stale effective levels.
+- Workspace Rust tests, base-crate check, formatting, clippy, Python lint/type
+  checks, stub/docstring checks, and documentation build pass. The maintainer
+  confirmed `pdm run test` and `pdm run test-rust` passed against the corrected
+  logging bridge. Explicit shutdown remains phase 5.3.

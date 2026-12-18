@@ -206,11 +206,47 @@ impl RunFinalizer {
         for root in &task_results {
             append_initial_cleanup(root, &mut cleanup);
         }
+        log_run_cleanup(&cleanup);
         let results = RunResults::new(task_results, cleanup);
         if error.is_some() || !results.cleanup().is_successful() {
             Err(GenjaError::Run(Box::new(RunError::new(results, error))))
         } else {
             Ok(results)
+        }
+    }
+}
+
+/// Log one observed invocation snapshot, without resolved parameters or backend text.
+fn log_run_cleanup(report: &genja_core::inventory::RunCleanupReport) {
+    use genja_core::inventory::RunCleanupDisposition;
+    let summary = report.summary();
+    info!(target: "genja::cleanup",
+        "finished run cleanup: run_id={} total={} closed={} failed={} unconfirmed={} deferred={} shared={} retained={} elapsed_seconds={:.6}",
+        summary.run_id, summary.total, summary.closed, summary.failed,
+        summary.unconfirmed, summary.deferred, summary.shared, summary.retained,
+        summary.elapsed_seconds);
+    for entry in &report.entries {
+        let diagnostic = match entry.disposition {
+            RunCleanupDisposition::Failed => "backend_close_failed",
+            RunCleanupDisposition::Unconfirmed => "local_cleanup_unconfirmed",
+            RunCleanupDisposition::Deferred => "active_usage_pending",
+            RunCleanupDisposition::Shared => "another_run_owns_connection",
+            RunCleanupDisposition::Retained => "cross_run_retention",
+            RunCleanupDisposition::Closed => continue,
+        };
+        let reason = entry.close.as_ref().map(|close| close.reason);
+        let state = entry.close.as_ref().map(|close| close.state);
+        if matches!(
+            entry.disposition,
+            RunCleanupDisposition::Shared | RunCleanupDisposition::Retained
+        ) {
+            log::debug!(target: "genja::cleanup",
+                "run cleanup detail: run_id={} host={:?} plugin={:?} generation={:?} disposition={:?} diagnostic={diagnostic}",
+                report.run_id, entry.hostname, entry.plugin_name, entry.generation, entry.disposition);
+        } else {
+            log::warn!(target: "genja::cleanup",
+                "run cleanup incomplete: run_id={} host={:?} plugin={:?} generation={:?} disposition={:?} reason={reason:?} state={state:?} diagnostic={diagnostic}",
+                report.run_id, entry.hostname, entry.plugin_name, entry.generation, entry.disposition);
         }
     }
 }

@@ -138,7 +138,7 @@ impl log::Log for CleanupWarnings {
 
     fn log(&self, record: &log::Record<'_>) {
         let message = record.args().to_string();
-        if record.level() == log::Level::Warn && message.contains("host=warning-once-host ") {
+        if record.level() == log::Level::Warn && message.contains("host=\"warning-once-host\" ") {
             CLEANUP_WARNINGS.lock().unwrap().push(message);
         }
     }
@@ -169,12 +169,13 @@ async fn failed_operation_logs_once_for_all_observers_and_completion_attempts() 
     let warnings = CLEANUP_WARNINGS.lock().unwrap();
     assert_eq!(warnings.len(), 1);
     for expected in [
-        "plugin=ssh",
+        "plugin=\"ssh\"",
         "generation=Some(9)",
         "reason=TaskTimeout",
         "state=Failed",
-        "error=controlled diagnostic",
+        "diagnostic=backend_close_failed",
     ] {
         assert!(warnings[0].contains(expected), "{}", warnings[0]);
     }
+    assert!(!warnings[0].contains("controlled diagnostic"));
 }

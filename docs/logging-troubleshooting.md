@@ -110,6 +110,71 @@ temporary logger before calling `Settings::from_file(...)`.
     print(f"configured log level: {settings.logging.level}")
     ```
 
+## Run Cleanup Logs
+
+After a high-level invocation observes finalization, Genja emits one INFO summary
+for the whole run. An ordered task list produces one cleanup summary after its
+task summaries, including when execution or cleanup fails. Empty lists and runs
+without connections also emit a summary with zero counts.
+
+```text
+finished run cleanup: run_id=42 total=100 closed=98 failed=1 unconfirmed=0 deferred=1 shared=0 retained=0 elapsed_seconds=0.450000
+```
+
+`run_id` matches the structured cleanup report and distinguishes concurrent runs.
+Counts describe connection instances, not hosts or tasks. `shared` means another
+active run owns the connection; `retained` means explicit cross-run policy keeps
+it available. Neither is a failure. Elapsed seconds describe cleanup observation,
+not total task execution time, and logs round the value to six decimal places.
+
+Failed, unconfirmed, and deferred cleanup produce WARN records with run, host,
+plugin, generation, disposition, and available reason/state. Their diagnostic
+labels are `backend_close_failed`, `local_cleanup_unconfirmed`, or
+`active_usage_pending`. Routine shared and retained details use DEBUG. Backend
+error text is available in the structured close evidence; cleanup logs use fixed
+labels rather than copying that text or resolved connection parameters.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    Invocation cleanup records use the `genja::cleanup` target. The existing
+    logger must enable INFO to display summaries.
+
+    ```rust
+    let summary = run.cleanup_summary();
+    println!("run={} failed={}", summary.run_id, summary.failed);
+    for entry in run.cleanup_details() {
+        if let Some(close) = &entry.close {
+            println!("host={} state={:?}", entry.hostname, close.state);
+        }
+    }
+    ```
+
+    For `GenjaError::Run(error)`, inspect `error.results()` with the same methods.
+
+=== ":fontawesome-brands-python: Python"
+
+    Invocation cleanup records are forwarded to the `genja.cleanup` logger.
+    Enable INFO through the application's Python logging configuration.
+    Changes to effective Python logger levels apply to subsequent Rust records,
+    including after the first invocation.
+
+    ```python
+    summary = run.cleanup_summary()
+    print(summary["run_id"], summary["failed"])
+    for entry in run.cleanup_details():
+        close = entry.get("close")
+        if close is not None:
+            print(entry["hostname"], close["state"])
+    ```
+
+    For `genja.RunError`, inspect `error.run_results` with the same methods.
+
+Low-level close operations can also emit their own WARN records. They describe
+one shared close operation; the invocation warning describes that run's snapshot.
+Late backend completion does not rewrite the returned summary. Dropping a pending
+invocation requests closure without observing a run report or emitting this
+completion summary.
+
 ## Settings Load Failures
 
 `Settings::from_file(...)` accepts only `.json`, `.yaml`, and `.yml` files.

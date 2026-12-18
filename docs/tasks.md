@@ -1593,6 +1593,8 @@ centralized result decoration. Tasks opt into them by plugin name:
 
 ## Result Formats
 
+### Run Results
+
 High-level invocations return `RunResults`. Its exports contain two top-level
 fields: `task_results`, an ordered list of root task trees, and `cleanup`, one
 report for the entire invocation. Single-task calls contain one root; an empty
@@ -1632,6 +1634,8 @@ This normalized run excerpt omits task timing and detailed close evidence:
 }
 ```
 
+### Cleanup Summary And Details
+
 Each cleanup entry describes a tracked connection instance, so cleanup counts
 can differ from host counts. `generation` is absent for initial-opening cleanup.
 The optional `close` object contains the close evidence described below; shared
@@ -1651,6 +1655,78 @@ Cleanup snapshots do not change after return and do not rewrite host outcomes.
 On execution or required cleanup failure, access the same wrapper through the
 [run error](#inspect-results).
 
+`cleanup_summary()` reports the run ID, total instance count, all six disposition
+counts, and elapsed observation seconds. Its counts add up to `total`; an empty
+report has zero counts. `cleanup_details()` exposes the same instance entries as
+the full cleanup report. Both read the final snapshot, including when accessed
+through a run error, and do not consult live backend state. These helpers do not
+add fields to the exported run JSON.
+
+Here, `run` is a local variable holding the `RunResults` returned by a high-level
+task invocation. The examples assume a configured runtime and a `CollectFacts`
+task:
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    let run = genja.run_task(CollectFacts, 1)?;
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    run = runtime.run_task(CollectFacts)
+    ```
+
+For a successful run with one connection, `run.cleanup_summary()` produces this summary:
+
+```json
+{
+  "run_id": 42,
+  "total": 1,
+  "closed": 1,
+  "failed": 0,
+  "unconfirmed": 0,
+  "deferred": 0,
+  "shared": 0,
+  "retained": 0,
+  "elapsed_seconds": 0.002
+}
+```
+
+For that same run, `run.cleanup_details()` provides the connection's close evidence:
+
+```json
+[
+  {
+    "hostname": "router1",
+    "plugin_name": "ssh",
+    "generation": 7,
+    "disposition": "closed",
+    "close": {
+      "hostname": "router1",
+      "plugin_name": "ssh",
+      "generation": 7,
+      "reason": "run_finalization",
+      "state": "closed",
+      "close_requested": true,
+      "close_returned": true,
+      "close_success": true,
+      "deferred_active_use": false,
+      "lifecycle_pending": false,
+      "elapsed_seconds": 0.001
+    }
+  }
+]
+```
+
+`disposition` describes the invocation's final observation; `close` records the
+instance's closure. A failed close includes `close.error` with a `message` and
+sets `close_success` to false. Successful closure omits `error`. Shared and
+intentionally retained entries omit `close`, and no tracked connections produces
+an empty detail list. The close elapsed time describes that instance's operation;
+the summary elapsed time describes the whole run's cleanup observation.
+
 === ":fontawesome-brands-rust: Rust"
 
     ```rust
@@ -1661,7 +1737,16 @@ On execution or required cleanup failure, access the same wrapper through the
     let results = &run.task_results()[0];
     println!("{}", results.to_pretty_json_string()?); // one task tree
     println!("cleanup: {:?}", run.cleanup());
+    println!("summary: {:?}", run.cleanup_summary());
+    println!("{}", serde_json::to_string_pretty(run.cleanup_details())?);
+    for entry in run.cleanup_details() {
+        println!("{} {} {:?}", entry.hostname, entry.plugin_name, entry.disposition);
+    }
     ```
+
+    The summary is a typed `RunCleanupSummary`; details borrow a slice of
+    `RunCleanupEntry` values. On a run error, use
+    `error.results().cleanup_summary()` and `error.results().cleanup_details()`.
 
 === ":fontawesome-brands-python: Python"
 
@@ -1674,7 +1759,24 @@ On execution or required cleanup failure, access the same wrapper through the
     results = run.task_results[0]
     print(results.to_json(pretty=True))  # one task tree
     print(run.cleanup)
+    print(run.cleanup_summary())
+    import json
+    print(json.dumps(run.cleanup_details(), indent=2))
+    for entry in run.cleanup_details():
+        print(entry["hostname"], entry["plugin_name"], entry["disposition"])
     ```
+
+    The summary is a dictionary and details are a list of dictionaries. Each call
+    returns an independent copy. On a run error, use
+    `error.run_results.cleanup_summary()` and `error.run_results.cleanup_details()`.
+
+The runtime logs one summary for the observed invocation, using the same run ID
+and counts. See [Run Cleanup Logs](logging-troubleshooting.md#run-cleanup-logs).
+
+### Host Results
+
+Each root in `task_results` contains per-host outcomes and execution metadata.
+The examples below use `results` for one root selected from `run`, as shown above.
 
 Both run and task-result exporters expose normalized and raw output:
 

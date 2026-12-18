@@ -1,7 +1,10 @@
 //! Invocation results and failures, with task outcomes separate from cleanup.
 
 use super::TaskResults;
-use crate::{GenjaError, inventory::RunCleanupReport};
+use crate::{
+    GenjaError,
+    inventory::{RunCleanupEntry, RunCleanupReport, RunCleanupSummary},
+};
 use serde::Serialize;
 
 /// Uniform result for a single task tree or an ordered list of root task trees.
@@ -37,6 +40,18 @@ impl RunResults {
     /// Immutable invocation cleanup report.
     pub fn cleanup(&self) -> &RunCleanupReport {
         &self.cleanup
+    }
+
+    /// Instance counts and elapsed observation time from this run's final snapshot.
+    /// Includes normal shared/retained outcomes; never rechecks live backend state.
+    pub fn cleanup_summary(&self) -> RunCleanupSummary {
+        self.cleanup.summary()
+    }
+
+    /// Borrow the final instance observations, including available close evidence.
+    /// These details are the same entries exposed by `cleanup().entries`.
+    pub fn cleanup_details(&self) -> &[RunCleanupEntry] {
+        &self.cleanup.entries
     }
 
     /// Serialize normalized task results and cleanup into an invocation object.
