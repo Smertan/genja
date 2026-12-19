@@ -29,7 +29,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   Phase 5.1 automatic finalization and uniform `RunResults` passed validation,
   including maintainer-run Python tests. Phase 5.2 summary/detail accessors and
   correlated logging passed validation, including maintainer-run Python tests.
-  Shutdown and context management are later work.
+  Phase 5.3.1 shared admission state and atomic run/lease registration are
+  implemented with validation in progress. Draining, public shutdown methods,
+  and context management are later work.
 
 Crate-specific records remain beside their code:
 

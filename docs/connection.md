@@ -574,6 +574,42 @@ admitted work stay unavailable to new work while closure waits for that usage to
 end. Process termination cannot guarantee cleanup; explicit shutdown and signal
 handling are not exposed by these APIs.
 
+### Low-Level Admission Control
+
+Admission state belongs to the shared managed pool. Stopping admission through
+one runtime view also affects other views of that manager. New invocations are
+rejected even if their tasks require no connection or their task list is empty.
+Independent managers have independent admission state.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    `ManagedConnectionPool::stop_admission()` requests a one-way admission stop.
+    It returns `true` for the first request and `false` for repeated requests.
+    `is_shutting_down()` reports whether that stop was requested.
+
+    ```rust
+    let pool = genja.inventory()?.managed_connections();
+    let first_request = pool.stop_admission();
+    assert!(pool.is_shutting_down());
+    assert!(!pool.stop_admission());
+    ```
+
+    This low-level step does not drain work, stop idle maintenance, or close
+    existing sessions. Already admitted task-host leases remain usable. A new
+    managed lease is refused, including when an opening or replacement finishes
+    after the stop. Late fresh sessions follow owned retirement rather than
+    becoming available to the caller.
+
+    Low-level callers can use `pool.begin_run()` to register a scope before
+    execution, including work without a connection. High-level invocation methods
+    perform this registration and return `GenjaError::ConnectionSetup` when
+    manager admission is closed. Finalizing a run does not reopen admission.
+
+=== ":fontawesome-brands-python: Python"
+
+    High-level invocations use the same Rust manager admission checks. The Python
+    runtime does not expose a separate low-level admission-control method.
+
 ## Runtime Context
 
 When a task declares a connection plugin, the runtime passes a

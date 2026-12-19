@@ -91,6 +91,26 @@ closures. Python coroutine wrappers retain completion tokens through `finally`;
 dropping a Rust waiter cannot release their usage before Python exits. These
 tokens do not extend authorization for new commands after the task lease ends.
 
+### Shutdown Admission
+
+`ManagedConnectionPool::begin_run()` binds a new scope before high-level runner
+execution, including connection-free tasks and empty lists. Clones and filtered
+views share one irreversible admission state; independent pools do not. The
+low-level `stop_admission()` transition returns true once and rejects later
+scope registration and managed lease admission. It does not drain active task
+execution, stop maintenance, or close retained sessions. Those require the
+shutdown coordinator in the next stage.
+
+Lock order is run ledger, manager admission, entry usage, then idle count. Scope
+binding and lease publication hold the admission mutex through their metadata
+transition. Stopping admission takes only that mutex and never runs backend code
+or waits for usage. No admission lock crosses an await. An opening or replacement
+already admitted can finish, but cannot publish a late lease: its fresh instance
+follows existing owned retirement. Existing leases retain authorization and
+operation tracking; finalization remains valid after admission closes and does
+not reopen it. Low-level `ConnectionRun::new()` scopes bind on first acquisition;
+high-level runtimes bind before executing any tasks.
+
 ### Run Finalization
 
 A run ledger holds strong references to generations it used, including retired

@@ -313,12 +313,16 @@ impl RuntimeTaskConnectionResolver {
     fn new(
         inventory: Arc<Inventory>,
         unavailable_hosts: Arc<StdMutex<HashMap<String, usize>>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, GenjaError> {
+        let run = inventory
+            .managed_connections()
+            .begin_run()
+            .map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))?;
+        Ok(Self {
             inventory,
             unavailable_hosts,
-            run: ConnectionRun::new(),
-        }
+            run,
+        })
     }
 
     /// Resolve the task's connection key and current inventory parameters.
@@ -1539,7 +1543,7 @@ impl Genja {
         let resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(inventory),
             Arc::clone(&self.unavailable_hosts),
-        );
+        )?;
         let finalizer = RunFinalizer::new(
             inventory,
             resolver.run.clone(),
@@ -1738,7 +1742,7 @@ impl Genja {
         let runtime_connection_resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(inventory),
             Arc::clone(&self.unavailable_hosts),
-        );
+        )?;
         let finalizer = RunFinalizer::new(
             inventory,
             runtime_connection_resolver.run.clone(),
@@ -4520,7 +4524,8 @@ mod tests {
         let resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(&inventory),
             Arc::new(Mutex::new(HashMap::new())),
-        );
+        )
+        .unwrap();
         let task = ConnectionAwareTask {
             saw_connection: Arc::new(AtomicBool::new(false)),
         };
@@ -4580,7 +4585,8 @@ mod tests {
         let resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(&inventory),
             Arc::new(Mutex::new(HashMap::new())),
-        );
+        )
+        .unwrap();
         let task = ConnectionAwareTask {
             saw_connection: Arc::new(AtomicBool::new(false)),
         };
@@ -5732,7 +5738,8 @@ mod tests {
             let resolver = RuntimeTaskConnectionResolver::new(
                 Arc::clone(genja.inventory.as_ref().unwrap()),
                 Arc::clone(&genja.unavailable_hosts),
-            );
+            )
+            .unwrap();
             resolver.mark_host_unavailable_after_timeout("router1");
 
             let calls = Arc::new(AtomicUsize::new(0));

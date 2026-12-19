@@ -18,8 +18,9 @@ regressions are validated, including maintainer-run Python tests.
 Phase 5.1 automatic run finalization and uniform invocation results are implemented
 and validated, including maintainer-run Python tests. Phase 5.2 cleanup accessors
 and correlated logging are implemented and validated, including maintainer-run
-Python tests. Shutdown APIs
-and Python context exit remain implementation targets.
+Python tests. Phase 5.3.1 shared shutdown admission is implemented with validation
+in progress. Bounded draining, public shutdown APIs, and Python context exit
+remain implementation targets.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -421,6 +422,12 @@ Document device-side session timeouts as a separate operational safeguard.
    - 5.2: structured cleanup summaries/details and correlated summary logging.
      Implemented and validated, including maintainer-run Python tests.
    - 5.3: explicit shutdown and active-work draining.
+     - 5.3.1: shared admission stop and atomic run/lease registration. Implemented;
+       validation in progress. Low-level admission control does not close sessions
+       or stop already admitted task execution.
+     - 5.3.2: bounded drain and close observation, maintenance stop, in-flight
+       opening accounting, and execution-coordinator admission boundaries.
+     - 5.3.3: public Rust/Python shutdown integration, regressions, and guides.
    - 5.4: Python synchronous/asynchronous context management.
    - 5.5: graceful interruption and process-termination documentation.
    - 5.6: end-to-end lifecycle regressions and documentation review.

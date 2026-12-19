@@ -5,6 +5,8 @@
 //! invocation runtimes. With expiry and capacity disabled, no idle service starts.
 //! High-level invocation guards request finalization independently of maintenance;
 //! one pool-owned executor keeps closure alive after caller runtime teardown.
+//! Manager admission can be stopped independently; run registration and lease
+//! publication share that transition without revoking existing execution leases.
 
 use super::{
     Connection, ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseReason,
@@ -20,6 +22,7 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
 
+mod admission;
 mod finalization;
 mod maintenance;
 mod retirement;
@@ -67,17 +70,25 @@ impl ConnectionRun {
     }
 
     fn ensure_active(&self) -> Result<(), ConnectionOpenError> {
-        if self
-            .0
-            .ledger
-            .lock()
-            .expect("run ownership poisoned")
-            .finished
-        {
+        let ledger = self.0.ledger.lock().expect("run ownership poisoned");
+        if ledger.finished {
             return Err(ConnectionOpenError::new(
                 super::ConnectionFailureKind::Permanent,
                 "connection invocation has finished",
             ));
+        }
+        if ledger
+            .pool
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|pool| {
+                pool.admission
+                    .lock()
+                    .expect("connection admission poisoned")
+                    .stopped
+            })
+        {
+            return Err(admission::stopped_error());
         }
         Ok(())
     }
@@ -94,6 +105,16 @@ impl ConnectionRun {
                 super::ConnectionFailureKind::Permanent,
                 "a connection run scope belongs to one shared connection manager",
             ));
+        }
+        // Lock order: run ledger -> manager admission -> entry usage -> idle count.
+        // Admission and the state transition are linearized by this same mutex.
+        let state = pool
+            .0
+            .admission
+            .lock()
+            .expect("connection admission poisoned");
+        if state.stopped {
+            return Err(admission::stopped_error());
         }
         ledger.pool.get_or_insert(owner);
         Ok(())
@@ -427,6 +448,18 @@ impl ConnectionLease {
         if ledger.as_ref().is_some_and(|ledger| ledger.finished) {
             return None;
         }
+        let pool = ledger
+            .as_ref()
+            .and_then(|ledger| ledger.pool.as_ref())
+            .and_then(Weak::upgrade);
+        let admission = pool.as_ref().map(|pool| {
+            pool.admission
+                .lock()
+                .expect("connection admission poisoned")
+        });
+        if admission.as_ref().is_some_and(|state| state.stopped) {
+            return None;
+        }
         {
             let mut usage = entry.usage.lock().expect("connection usage poisoned");
             if usage.retiring {
@@ -447,6 +480,7 @@ impl ConnectionLease {
                 }
             }
         }
+        drop(admission);
         drop(ledger);
         entry.notify_changed();
         Some(Self {
@@ -487,6 +521,7 @@ struct PoolState {
     backend: ConnectionManager,
     entries: dashmap::DashMap<ConnectionKey, Arc<Entry>>,
     gates: dashmap::DashMap<ConnectionKey, Arc<AsyncMutex<()>>>,
+    admission: Mutex<admission::AdmissionState>,
     maintenance: Mutex<Maintenance>,
     signal: Arc<MaintenanceSignal>,
     idle_count: Arc<Mutex<usize>>,
@@ -498,8 +533,9 @@ struct PoolState {
 /// Uses the same factory and counters as its source manager. Leases track
 /// execution, operations, run identity, and idle intervals after final usage
 /// release. Configured idle expiry runs independently of invocation runtimes;
-/// an optional count limit evicts the oldest idle instances. Automatic run cleanup
-/// is not enabled yet.
+/// an optional count limit evicts the oldest idle instances. High-level run
+/// finalization closes eligible sessions by default. Shared admission can be
+/// stopped independently of draining and cleanup.
 #[derive(Clone, Debug)]
 pub struct ManagedConnectionPool(Arc<PoolState>);
 
@@ -509,6 +545,7 @@ impl ManagedConnectionPool {
             backend,
             entries: dashmap::DashMap::new(),
             gates: dashmap::DashMap::new(),
+            admission: Mutex::default(),
             maintenance: Mutex::default(),
             signal: Arc::default(),
             idle_count: Arc::default(),
@@ -638,12 +675,9 @@ impl ManagedConnectionPool {
                 lease.handle.cleanup = Some(options.cleanup.clone());
                 return Ok(Some(lease));
             }
-            if run.ensure_active().is_err() {
+            if let Err(error) = run.ensure_active() {
                 self.start_retirement(&entry, ConnectionCloseReason::RunFinalization);
-                return Err(ConnectionOpenError::new(
-                    super::ConnectionFailureKind::Permanent,
-                    "connection invocation has finished",
-                ));
+                return Err(error);
             }
             self.observe_retirement(&entry, options).await?;
         }
@@ -819,9 +853,10 @@ impl ManagedConnectionPool {
                     else {
                         pool.0.entries.insert(key, entry.clone());
                         pool.start_retirement(&entry, ConnectionCloseReason::RunFinalization);
-                        let _ = tx.send(Err(ConnectionOpenError::from(
-                            "connection invocation has finished",
-                        )));
+                        let error = run.ensure_active().err().unwrap_or_else(|| {
+                            ConnectionOpenError::from("connection invocation has finished")
+                        });
+                        let _ = tx.send(Err(error));
                         return;
                     };
                     lease.handle.cleanup = cleanup;
