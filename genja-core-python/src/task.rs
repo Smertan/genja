@@ -734,6 +734,7 @@ fn python_task_connection(handle: ConnectionHandle) -> Result<Py<PyAny>, TaskErr
 #[pyclass]
 struct PythonTaskUsage {
     usage: std::sync::Mutex<Option<ConnectionUsageGuard>>,
+    task_usage: std::sync::Mutex<Option<::genja_core::inventory::ConnectionTaskGuard>>,
 }
 
 #[pymethods]
@@ -744,6 +745,10 @@ impl PythonTaskUsage {
             .lock()
             .expect("Python task usage poisoned")
             .take();
+        self.task_usage
+            .lock()
+            .expect("Python task admission poisoned")
+            .take();
     }
 }
 
@@ -751,17 +756,20 @@ fn wrap_python_task_usage(
     py: Python<'_>,
     value: Py<PyAny>,
     handle: Option<&ConnectionHandle>,
+    task_usage: Option<::genja_core::inventory::ConnectionTaskGuard>,
 ) -> PyResult<Py<PyAny>> {
-    let Some(handle) = handle else {
+    if handle.is_none() && task_usage.is_none() {
         return Ok(value);
-    };
+    }
     let usage = handle
-        .retain_usage()
+        .map(|handle| handle.retain_usage())
+        .transpose()
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let token = Py::new(
         py,
         PythonTaskUsage {
-            usage: std::sync::Mutex::new(Some(usage)),
+            usage: std::sync::Mutex::new(usage),
+            task_usage: std::sync::Mutex::new(task_usage),
         },
     )?;
     PyModule::import(py, "genja._cancellable")?
@@ -777,6 +785,7 @@ struct PythonTaskRunContext {
     connection: Option<Py<PyAny>>,
     connection_handle: Option<ConnectionHandle>,
     async_work_state: Option<Arc<::genja_core::task::AsyncWorkState>>,
+    task_usage: Option<::genja_core::inventory::ConnectionTaskGuard>,
 }
 
 impl PythonTaskRunContext {
@@ -792,6 +801,7 @@ impl PythonTaskRunContext {
             connection,
             connection_handle: context.connection().map(|connection| connection.handle()),
             async_work_state: None,
+            task_usage: None,
         }
     }
 
@@ -804,6 +814,7 @@ impl PythonTaskRunContext {
             connection,
             connection_handle: context.connection().cloned(),
             async_work_state: context.async_work_state().cloned(),
+            task_usage: context.retain_task_usage(),
         }
     }
 }
@@ -1066,8 +1077,13 @@ impl PythonBackedTask {
                 .call_method1(method_name, (task_payload, host_payload, context_payload))
                 .map(Bound::unbind)
                 .map_err(python_task_error)?;
-            wrap_python_task_usage(py, value, context.connection_handle.as_ref())
-                .map_err(python_task_error)
+            wrap_python_task_usage(
+                py,
+                value,
+                context.connection_handle.as_ref(),
+                context.task_usage.clone(),
+            )
+            .map_err(python_task_error)
         })?;
         // Threaded runner workers do not inherit PyO3 task-local loop state.
         // Always use the captured caller loop, even without a task deadline;
@@ -1171,8 +1187,13 @@ impl PythonBackedTask {
                 .call_method1(method_name, (task_payload, host_payload, context_payload))
                 .map(Bound::unbind)
                 .map_err(python_task_error)?;
-            wrap_python_task_usage(py, value, context.connection_handle.as_ref())
-                .map_err(python_task_error)
+            wrap_python_task_usage(
+                py,
+                value,
+                context.connection_handle.as_ref(),
+                context.task_usage.clone(),
+            )
+            .map_err(python_task_error)
         })?;
         // Async checks use the caller's loop independently of deadline tracking,
         // just like task execution, so their command awaits do not block workers.

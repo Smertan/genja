@@ -92,6 +92,7 @@ impl ManagedConnectionPool {
                     "connection retirement worker panicked; local cleanup is unconfirmed",
                 ),
             }
+            pool.0.shutdown_changed.notify_waiters();
         });
     }
 }

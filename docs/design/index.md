@@ -30,8 +30,10 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   including maintainer-run Python tests. Phase 5.2 summary/detail accessors and
   correlated logging passed validation, including maintainer-run Python tests.
   Phase 5.3.1 shared admission state and atomic run/lease registration are
-  implemented with validation in progress. Draining, public shutdown methods,
-  and context management are later work.
+  implemented and validated. Phase 5.3.2 manager-owned bounded draining, actual
+  task/setup accounting, and execution admission boundaries passed validation,
+  including maintainer-run Python tests. High-level shutdown methods and context management
+  are later work.
 
 Crate-specific records remain beside their code:
 

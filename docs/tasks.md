@@ -690,6 +690,10 @@ The first execution has attempt `1`, the first retry has attempt `2`, and so on.
 
     - `current_attempt()`: the 1-based attempt currently running
     - `connection()`: returns a revocable managed connection handle, if any
+    - `retain_task_usage()`: returns an optional lifetime guard for actual work
+      scheduled outside the task future; move the guard into that worker so
+      shutdown can observe it after caller cancellation. Keeping a context clone
+      alone does not extend task-work lifetime.
     - `has_connection()`: reports whether a connection was resolved
 
     ```rust
@@ -1875,7 +1879,7 @@ execution failure and describe local connection cleanup:
 | --- | --- |
 | `hostname`, `plugin_name` | Inventory identity; resolved credentials are excluded. |
 | `generation` | Managed instance identity, omitted for unmanaged and initial-opening instances. |
-| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, `idle_expiry`, `idle_capacity` (the configured idle connection count was exceeded), or `run_finalization` (end-of-run cleanup). |
+| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, `idle_expiry`, `idle_capacity` (the configured idle connection count was exceeded), `run_finalization` (end-of-run cleanup), or `shutdown` (manager-wide shutdown). |
 | `state` | `pending`, `closed`, `failed`, `unconfirmed`, or `not_required`. A failed close returned an error; unconfirmed completion includes worker failure without a returned close. |
 | `close_requested`, `close_returned`, `close_success` | Separate facts: requesting closure, observing its return, and observing success. |
 | `deferred_active_use` | Closure currently waits for another lease or admitted operation. |

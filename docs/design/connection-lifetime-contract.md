@@ -18,9 +18,10 @@ regressions are validated, including maintainer-run Python tests.
 Phase 5.1 automatic run finalization and uniform invocation results are implemented
 and validated, including maintainer-run Python tests. Phase 5.2 cleanup accessors
 and correlated logging are implemented and validated, including maintainer-run
-Python tests. Phase 5.3.1 shared shutdown admission is implemented with validation
-in progress. Bounded draining, public shutdown APIs, and Python context exit
-remain implementation targets.
+Python tests. Phase 5.3.1 shared shutdown admission and phase 5.3.2 manager-owned
+bounded draining are implemented and validated, including maintainer-run Python
+tests. High-level shutdown
+APIs and Python context exit remain implementation targets.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -334,6 +335,25 @@ work stays protected and schedules closure on final usage release. Repeated call
 observe shared close records rather than issuing another close. A filtered view's
 shutdown affects its shared manager and must be documented accordingly.
 
+Phase 5.3.2 implements the low-level `ManagedConnectionPool::request_shutdown`
+operation. One manager-owned observer stops admission and maintenance, retires
+current generations, tracks already-admitted opening workers through actual
+cleanup, and observes local work within one absolute deadline. Repeated requests
+share the first operation and snapshot. `ConnectionShutdownReport` has
+`shutdown_id`, connection `entries`, `pending_tasks`, `pending_openings`, and
+`elapsed_seconds`; it is separate from invocation `RunResults` and does not add
+fields to host outcomes. Existing close reasons and cleanup budgets are preserved.
+Its identifier describes the shutdown operation, rather than an individual run.
+
+Task-host admission guards span the core execution path even without connections.
+Actual blocking workers and Python coroutine completion tokens retain guards
+after waiter cancellation; ordinary context clones retain only weak access.
+Queued task trees receive `manager_shutdown` skips. Retry and verification waits
+observe the admission stop, and required verification cannot report a fresh
+session after shutdown prevents it. This coordinator drains admitted work
+naturally; forced task cancellation and application-owned interruption handling
+remain separate from low-level draining.
+
 Python context exit always attempts cleanup. With an active body exception,
 preserve that exception and attach cleanup diagnostics; do not suppress it or
 replace it. Without a body exception, failed cleanup raises a cleanup error.
@@ -422,11 +442,12 @@ Document device-side session timeouts as a separate operational safeguard.
    - 5.2: structured cleanup summaries/details and correlated summary logging.
      Implemented and validated, including maintainer-run Python tests.
    - 5.3: explicit shutdown and active-work draining.
-     - 5.3.1: shared admission stop and atomic run/lease registration. Implemented;
-       validation in progress. Low-level admission control does not close sessions
+     - 5.3.1: shared admission stop and atomic run/lease registration. Implemented
+       and validated. Low-level admission control does not close sessions
        or stop already admitted task execution.
      - 5.3.2: bounded drain and close observation, maintenance stop, in-flight
        opening accounting, and execution-coordinator admission boundaries.
+       Implemented and validated, including maintainer-run Python tests.
      - 5.3.3: public Rust/Python shutdown integration, regressions, and guides.
    - 5.4: Python synchronous/asynchronous context management.
    - 5.5: graceful interruption and process-termination documentation.
@@ -693,3 +714,24 @@ entries as behavior lands; do not publish proposed settings as working features.
   checks, stub/docstring checks, and documentation build pass. The maintainer
   confirmed `pdm run test` and `pdm run test-rust` passed against the corrected
   logging bridge. Explicit shutdown remains phase 5.3.
+
+### Phase-5.3.2 validation evidence
+
+- Manager-level regressions cover retained sessions, idempotent repeated requests,
+  one total observation interval across eight active hosts, immutable late-completion
+  reports, failed close fencing, empty shutdown, and existing timeout budgets.
+  Interrupted opening ownership remains visible after its caller returns; late
+  closure proceeds without changing the earlier report. Shutdown observation and
+  final usage release also survive teardown of the invoking runtime for supported
+  synchronous backends.
+- Runtime regressions cover serial/threaded queued hosts, descendants and later
+  roots, retry-wait interruption without another attempt, connection-free blocking
+  work after caller cancellation, and weak context handles that do not prolong
+  completed work. Existing admission and run-finalization regressions also pass.
+- Workspace Rust tests, base-crate check, formatting, full workspace clippy,
+  Python binding build/type checks, lint, stub/docstring checks, and documentation
+  build pass. The maintainer confirmed `pdm run test` and `pdm run test-rust` passed
+  against the shared draining and Python completion-token changes.
+- The low-level Rust observer and shutdown report are documented as current
+  behavior. High-level Rust `shutdown`/`shutdown_async` and Python `close`/`aclose`
+  integration remain phase 5.3.3; context management remains phase 5.4.

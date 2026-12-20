@@ -99,7 +99,7 @@ views share one irreversible admission state; independent pools do not. The
 low-level `stop_admission()` transition returns true once and rejects later
 scope registration and managed lease admission. It does not drain active task
 execution, stop maintenance, or close retained sessions. Those require the
-shutdown coordinator in the next stage.
+manager-owned shutdown request described below.
 
 Lock order is run ledger, manager admission, entry usage, then idle count. Scope
 binding and lease publication hold the admission mutex through their metadata
@@ -110,6 +110,54 @@ follows existing owned retirement. Existing leases retain authorization and
 operation tracking; finalization remains valid after admission closes and does
 not reopen it. Low-level `ConnectionRun::new()` scopes bind on first acquisition;
 high-level runtimes bind before executing any tasks.
+
+### Bounded Manager Shutdown
+
+`request_shutdown(timeout)` initializes one shared `ConnectionShutdown` observer
+under the admission mutex, alongside the irreversible stop. It snapshots current
+generations and already-admitted setup records, stops the maintenance signal, and
+runs on the pool-owned retirement executor. The first request supplies the single
+absolute observation deadline; later requests reuse the same operation. No caller
+waiter owns backend closure, and no mutex guard crosses an observation await.
+
+Setup scope ownership spans both the caller and the actual raw opening worker,
+including acceptance and close. The registry stores metadata records, not owning
+scope tokens; each token retains the pool while work remains. Normal resolved
+records are removed, while failed/unconfirmed setup stays visible for shutdown.
+Late generations are attached to their existing setup record and join shutdown
+retirement without publishing a new lease. Caller cancellation cannot make an
+opening disappear from the shutdown report. Raw unmanaged callers use the
+original opening path without managed admission hooks.
+
+Task admission registers work independently of connection leases. The last actual
+work guard removes its task-host record. Blocking closures and Python coroutine
+completion tokens hold guard clones; runtime contexts retain weak handles only.
+Default resolver hooks remain unmanaged, while the high-level resolver supplies
+shared admission and stop notification. Queued hosts, roots, and descendants skip
+without starting task hooks; retry waits wake and preserve the last failure.
+Replacement verification cannot start a later attempt after the stop.
+
+The observer joins instance-owned close operations and respects existing task and
+opening cleanup budgets. A budget expiry freezes that close observation, rather
+than granting a new interval. Pending task/setup ownership can remain after the
+global deadline. The separate `ConnectionShutdownReport` freezes connection
+entries, pending task identities, pending setup keys, shutdown identity, and total
+elapsed seconds. Subsequent backend completion and repeated observers do not
+rewrite it. Report success requires confirmed local closure and no pending work.
+
+```mermaid
+flowchart TD
+    Request["Request manager shutdown"] --> Existing{"Existing shutdown operation?"}
+    Existing -->|Yes| Join["Return the same observer and deadline"]
+    Existing -->|No| Stop["Stop run/task/lease admission and idle maintenance"]
+    Stop --> Capture["Track current generations and owned setup workers"]
+    Capture --> Fence["Start or join shared retirement; preserve active usage"]
+    Fence --> Drain["Observe actual task work, setup completion, and closes"]
+    Drain --> Boundary{"Complete or total deadline reached?"}
+    Boundary -->|No| Drain
+    Boundary -->|Yes| Report["Publish one immutable shutdown report"]
+    Report --> Late["Owned unfinished cleanup continues; late completion leaves report unchanged"]
+```
 
 ### Run Finalization
 

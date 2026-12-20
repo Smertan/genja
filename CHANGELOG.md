@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- Managed pools provide a manager-owned `request_shutdown(timeout)` operation that stops admission and idle maintenance, retires retained sessions, and observes actual task/setup work within one total interval. Repeated requests share the first deadline and immutable `ConnectionShutdownReport`; unfinished work and opening cleanup remain tracked after caller cancellation. Queued hosts, subtasks, later roots, retries, and fresh-session attempts stop at shared admission boundaries, including connection-free work. Refs: #178
+
 - Managed pools expose `begin_run()`, `stop_admission()`, and `is_shutting_down()` for shared, irreversible admission control. New high-level invocations, including tasks without connections and empty lists, reject a stopped manager. Lease admission is atomic with the stop; late openings and replacements cannot publish new access, while existing leases retain their usage protection. Stopping admission alone does not drain work or close existing connections. Refs: #178
 
 - Rust and Python `RunResults` expose `cleanup_summary()` and `cleanup_details()` for instance counts and detailed final observations, including error results. Each observed high-level invocation emits one correlated INFO cleanup summary, including empty runs; incomplete cleanup emits WARN details and normal sharing/retention uses DEBUG. Cleanup logs use fixed diagnostic labels while structured close evidence retains backend error messages. The Python bridge honors logging level changes after import and earlier records. Refs: #178
@@ -56,7 +58,7 @@ Changed packages:
 
 - Python async task bodies and async idempotency checks use the caller's event loop through both built-in runners even without a configured task timeout. This prevents threaded managed-command awaits from blocking on Rust workers occupied by fallback event loops. Refs: #178
 
-- **Breaking:** `ConnectionCloseReason` includes `IdleExpiry`, `IdleCapacity`, and `RunFinalization` (serialized as `idle_expiry`, `idle_capacity`, and `run_finalization`). Update exhaustive Rust matches and strict serialized reason schemas to accept them. Refs: #178
+- **Breaking:** `ConnectionCloseReason` includes `IdleExpiry`, `IdleCapacity`, `RunFinalization`, and `Shutdown` (serialized as `idle_expiry`, `idle_capacity`, `run_finalization`, and `shutdown`). Update exhaustive Rust matches and strict serialized reason schemas to accept them, and rebuild dynamic plugins. Refs: #178
 
 - **Breaking:** Default Rust and Python `TaskResults` JSON uses snake_case outcome keys: `passed`, `passed_with_warnings`, `failed`, and `skipped`, including subtasks. Update normalized result access from `outcome.Failed` to `outcome.failed` and the corresponding keys for other outcomes. Raw exporters (`to_raw_json_string`/`raw=True`) retain Rust variant names; Python result readers accept both normalized and raw forms. Refs: #178
 

@@ -3,6 +3,8 @@
 //! Managed pools track task leases separately from invocation ownership. High-level
 //! finalization releases one run's ownership and returns a snapshot in
 //! [`RunCleanupReport`]; idle maintenance and finalization share close observations.
+//! Manager-wide [`ConnectionShutdown`] observes actual task/setup work and closure
+//! within one total interval, returning a separate [`ConnectionShutdownReport`].
 //! Raw manager helpers retain their separate unmanaged ownership contract.
 
 use super::ResolvedConnectionParams;
@@ -28,7 +30,9 @@ pub use metadata::*;
 mod leases;
 pub use leases::{
     ConnectionAccessError, ConnectionGuard, ConnectionHandle, ConnectionLease, ConnectionRun,
-    ConnectionRunFinalization, ConnectionUsage, ConnectionUsageGuard, ManagedConnectionPool,
+    ConnectionRunFinalization, ConnectionShutdown, ConnectionShutdownReport, ConnectionTaskGuard,
+    ConnectionTaskHandle, ConnectionUsage, ConnectionUsageGuard, ManagedConnectionPool,
+    ShutdownTask,
 };
 
 /// Backend-established eligibility for retrying an initial connection failure.
@@ -312,7 +316,7 @@ where
 ///     println!("Found existing connection");
 /// }
 /// ```
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, serde::Serialize)]
 pub struct ConnectionKey {
     pub hostname: String,
     pub plugin_name: String,

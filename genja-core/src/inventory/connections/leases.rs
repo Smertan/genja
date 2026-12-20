@@ -26,8 +26,16 @@ mod admission;
 mod finalization;
 mod maintenance;
 mod retirement;
+mod shutdown;
+pub use admission::{ConnectionTaskGuard, ConnectionTaskHandle};
 pub use finalization::ConnectionRunFinalization;
 use maintenance::{Maintenance, MaintenanceSignal, RetentionPolicy};
+pub(super) use shutdown::OpeningScope;
+pub use shutdown::{ConnectionShutdown, ConnectionShutdownReport, ShutdownTask};
+
+pub(super) fn admission_error() -> ConnectionOpenError {
+    admission::stopped_error()
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -522,6 +530,7 @@ struct PoolState {
     entries: dashmap::DashMap<ConnectionKey, Arc<Entry>>,
     gates: dashmap::DashMap<ConnectionKey, Arc<AsyncMutex<()>>>,
     admission: Mutex<admission::AdmissionState>,
+    shutdown_changed: Notify,
     maintenance: Mutex<Maintenance>,
     signal: Arc<MaintenanceSignal>,
     idle_count: Arc<Mutex<usize>>,
@@ -546,6 +555,7 @@ impl ManagedConnectionPool {
             entries: dashmap::DashMap::new(),
             gates: dashmap::DashMap::new(),
             admission: Mutex::default(),
+            shutdown_changed: Notify::new(),
             maintenance: Mutex::default(),
             signal: Arc::default(),
             idle_count: Arc::default(),
@@ -591,18 +601,22 @@ impl ManagedConnectionPool {
         self.ensure_policy()?;
         run.ensure_active()?;
         run.bind_pool(self)?;
+        let opening = self.opening_scope(key)?;
         self.retirement_handle().map_err(|error| {
             ConnectionOpenError::from(format!(
                 "could not prepare connection cleanup executor: {error}"
             ))
         })?;
         let gate = self.gate(key);
-        let _gate = match options.deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline.into(), gate.lock_owned())
-                .await
-                .map_err(|_| managed_deadline_error())?,
-            None => gate.lock_owned().await,
+        let gate_wait = async {
+            match options.deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.into(), gate.lock_owned())
+                    .await
+                    .map_err(|_| managed_deadline_error()),
+                None => Ok(gate.lock_owned().await),
+            }
         };
+        let _gate = tokio::select! { result = gate_wait => result?, _ = opening.stopped() => return Err(admission::stopped_error()) };
         loop {
             run.ensure_active()?;
             let old = self.0.entries.get(key).map(|entry| entry.value().clone());
@@ -641,7 +655,7 @@ impl ManagedConnectionPool {
             let connection = self
                 .0
                 .backend
-                .open_connection_with_options(key, params, options)
+                .open_connection_with_admission(key, params, options, &opening)
                 .await?;
             let Some(connection) = connection else {
                 return Ok(None);
@@ -671,12 +685,13 @@ impl ManagedConnectionPool {
                 self.0.entries.insert(key.clone(), fresh.clone());
                 entry = fresh;
             }
+            opening.track_entry(entry.clone());
             if let Some(mut lease) = ConnectionLease::try_new(entry.clone(), Some(run)) {
                 lease.handle.cleanup = Some(options.cleanup.clone());
                 return Ok(Some(lease));
             }
             if let Err(error) = run.ensure_active() {
-                self.start_retirement(&entry, ConnectionCloseReason::RunFinalization);
+                self.start_retirement(&entry, self.rejected_access_reason());
                 return Err(error);
             }
             self.observe_retirement(&entry, options).await?;
@@ -779,6 +794,7 @@ impl ManagedConnectionPool {
         self.ensure_policy()?;
         run.ensure_active()?;
         run.bind_pool(self)?;
+        let opening = self.opening_scope(key)?;
         self.retirement_handle().map_err(|error| {
             ConnectionOpenError::from(format!(
                 "could not prepare connection cleanup executor: {error}"
@@ -790,7 +806,8 @@ impl ManagedConnectionPool {
         }
         // A contender holding the gate may itself be waiting for our old lease.
         // Release authorization first; admitted operations remain independently tracked.
-        let gate = self.gate(key).lock_owned().await;
+        let gate = tokio::select! { gate = self.gate(key).lock_owned() => gate,
+        _ = opening.stopped() => return Err(admission::stopped_error()) };
         let entry = self.0.entries.get(key).map(|entry| entry.value().clone());
         if let Some(entry) = entry {
             self.check_runtime(&entry)?;
@@ -827,7 +844,7 @@ impl ManagedConnectionPool {
                     let connection = match runtime.block_on(
                         pool.0
                             .backend
-                            .open_connection_with_options(&key, &params, &options),
+                            .open_connection_with_admission(&key, &params, &options, &opening),
                     ) {
                         Ok(Some(connection)) => connection,
                         Ok(None) => {
@@ -849,10 +866,11 @@ impl ManagedConnectionPool {
                         Arc::downgrade(&pool.0.signal),
                         pool.0.idle_count.clone(),
                     );
+                    opening.track_entry(entry.clone());
                     let Some(mut lease) = ConnectionLease::try_new(entry.clone(), Some(&run))
                     else {
                         pool.0.entries.insert(key, entry.clone());
-                        pool.start_retirement(&entry, ConnectionCloseReason::RunFinalization);
+                        pool.start_retirement(&entry, pool.rejected_access_reason());
                         let error = run.ensure_active().err().unwrap_or_else(|| {
                             ConnectionOpenError::from("connection invocation has finished")
                         });

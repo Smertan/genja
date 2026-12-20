@@ -1,5 +1,6 @@
 //! Initial opening policy and exclusive ownership of interrupted attempts.
 
+use super::leases::OpeningScope;
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -193,6 +194,20 @@ async fn until<F: std::future::Future>(
 
 type Opened = Result<Arc<Mutex<dyn Connection>>, ConnectionOpenError>;
 
+async fn until_admission<F: std::future::Future>(
+    scope: Option<&OpeningScope>,
+    deadline: Option<Instant>,
+    future: F,
+) -> Result<F::Output, ConnectionOpenError> {
+    if let Some(scope) = scope {
+        scope.check()?;
+        tokio::select! { result = until(deadline, future) => result,
+        _ = scope.stopped() => Err(super::leases::admission_error()) }
+    } else {
+        until(deadline, future).await
+    }
+}
+
 /// The worker owns the lifecycle guard until it receives acceptance or finishes
 /// closure. Dropping the caller's acceptance sender requests cleanup; the worker
 /// never mutates a cache slot, so late completion cannot evict a newer instance.
@@ -209,15 +224,21 @@ fn spawn_opening(
     lifecycle: OwnedMutexGuard<()>,
     existing: Option<tokio::sync::OwnedMutexGuard<dyn Connection>>,
     counters: Arc<DashMap<String, ConnectionCounters>>,
+    shutdown: Option<(OpeningScope, Arc<ConnectionCleanupBudget>)>,
 ) -> Result<OpeningWorker, ConnectionOpenError> {
     let (opened_tx, opened) = oneshot::channel();
     let (accept, accepted) = std::sync::mpsc::channel();
     let close = ConnectionCloseHandle::new(&key, None, ConnectionCloseReason::OpeningCleanup);
     let worker_close = close.clone();
+    if let Some((scope, budget)) = &shutdown {
+        scope.check()?;
+        scope.track_close(close.clone(), budget.clone());
+    }
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("genja-connection-open".into())
         .spawn(move || {
+            let _shutdown_owner = shutdown;
             let _runtime_context = runtime.enter();
             // Catch panics only to keep cleanup ownership. A panic is never evidence
             // of successful termination/closure: no completion acknowledgement is sent.
@@ -288,7 +309,10 @@ fn spawn_opening(
                 std::mem::forget(lifecycle);
             }
         })
-        .map_err(|error| ConnectionOpenError::from(error.to_string()))?;
+        .map_err(|error| {
+            close.not_required();
+            ConnectionOpenError::from(error.to_string())
+        })?;
     Ok(OpeningWorker {
         opened,
         accept,
@@ -311,11 +335,35 @@ impl ConnectionManager {
         params: &ResolvedConnectionParams,
         options: &ConnectionOpenOptions,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
+        self.open_connection_tracked(key, params, options, None)
+            .await
+    }
+
+    pub(super) async fn open_connection_with_admission(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        options: &ConnectionOpenOptions,
+        scope: &OpeningScope,
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
+        self.open_connection_tracked(key, params, options, Some(scope))
+            .await
+    }
+
+    async fn open_connection_tracked(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        options: &ConnectionOpenOptions,
+        scope: Option<&OpeningScope>,
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
         *options
             .metadata
             .lock()
             .expect("connection metadata lock poisoned") = Some(options.initial_metadata());
-        let mut result = self.open_initial_connection(key, params, options).await;
+        let mut result = self
+            .open_initial_connection(key, params, options, scope)
+            .await;
         if let Err(error) = &mut result {
             error.attempts = options
                 .execution_metadata()
@@ -333,6 +381,7 @@ impl ConnectionManager {
         key: &ConnectionKey,
         params: &ResolvedConnectionParams,
         options: &ConnectionOpenOptions,
+        scope: Option<&OpeningScope>,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
         if options.max_attempts == 0
             || options
@@ -348,11 +397,14 @@ impl ConnectionManager {
             ConnectionOpenError::new(ConnectionFailureKind::Permanent, message)
         })?;
         for attempt in 1..=options.max_attempts {
-            let lifecycle = until(options.deadline, self.lock_connection_lifecycle(key)).await?;
+            let lifecycle =
+                until_admission(scope, options.deadline, self.lock_connection_lifecycle(key))
+                    .await?;
             let cached = self.get(key);
             let existing = match cached {
                 Some(connection) => {
-                    let guard = until(options.deadline, connection.lock_owned()).await?;
+                    let guard =
+                        until_admission(scope, options.deadline, connection.lock_owned()).await?;
                     if guard.is_alive() {
                         let mut slot = options
                             .metadata
@@ -400,8 +452,9 @@ impl ConnectionManager {
                 lifecycle,
                 existing,
                 self.counters.clone(),
+                scope.map(|scope| (scope.clone(), options.cleanup.clone())),
             )?;
-            let outcome = until(cutoff, &mut opened).await;
+            let outcome = until_admission(scope, cutoff, &mut opened).await;
             let mut error = match outcome {
                 Ok(Ok(Ok(connection)))
                     if options
@@ -426,6 +479,7 @@ impl ConnectionManager {
                     return Ok(Some(connection));
                 }
                 Ok(Ok(Err(error))) => error,
+                Err(error) if scope.is_some_and(|scope| scope.check().is_err()) => error,
                 Ok(Err(_)) => ConnectionOpenError::from("connection opening worker failed"),
                 _ => {
                     if options

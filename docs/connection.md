@@ -571,8 +571,8 @@ See [Inspect Results](tasks.md#inspect-results) for access in each API.
 
 Dropping a running invocation requests cleanup without waiting. Connections with
 admitted work stay unavailable to new work while closure waits for that usage to
-end. Process termination cannot guarantee cleanup; explicit shutdown and signal
-handling are not exposed by these APIs.
+end. Process termination cannot guarantee cleanup. Manager-wide shutdown requests
+use the low-level pool API below; applications own process signal handling.
 
 ### Low-Level Admission Control
 
@@ -580,6 +580,8 @@ Admission state belongs to the shared managed pool. Stopping admission through
 one runtime view also affects other views of that manager. New invocations are
 rejected even if their tasks require no connection or their task list is empty.
 Independent managers have independent admission state.
+The stop also prevents queued task-host executions and later attempts from
+starting at their shared admission boundaries.
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -609,6 +611,130 @@ Independent managers have independent admission state.
 
     High-level invocations use the same Rust manager admission checks. The Python
     runtime does not expose a separate low-level admission-control method.
+
+### Bounded Manager Shutdown
+
+A manager-wide shutdown request stops admission and idle maintenance, retires
+retained connections, and observes cleanup within one total interval. Active
+leases remain usable while their work drains. Closing waits for the final lease
+and admitted operation; active work is not forcibly terminated. Other runtime
+views of the same manager share the shutdown state.
+
+The shutdown interval covers waiting for pending tasks, connection setup, and
+connection closure together. It is one total observation budget, not a separate
+wait per task, host, or cleanup stage. Shutdown returns earlier when all tracked
+work and required cleanup finish. If the interval expires while a task is still
+running, that task appears in `pending_tasks` and the report is unsuccessful.
+
+For example, if shutdown starts 30 seconds into a two-minute task and observes
+for five seconds, the still-running task remains pending when the report returns.
+The observation deadline does not forcibly terminate the task.
+
+Queued hosts, subtasks, and later roots receive skipped results with reason
+`manager_shutdown`. Retry waits wake without starting another attempt, preserving
+the last failure. Fresh-session verification stops before another replacement
+attempt. Task work is tracked even when it has no connection, including blocking
+bodies or Python coroutine work that outlives a cancelled caller.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    The low-level API returns an independently owned observer.
+    `request_shutdown(timeout)` requires an explicit duration and has no default
+    shutdown timeout. It does not read `runner.cleanup_timeout`.
+
+    This example launches a two-minute task on one host, then requests shutdown
+    30 seconds later. The task invocation and shutdown share the same managed
+    pool. The task uses local asynchronous work and requires no connection plugin.
+
+    ```rust
+    use genja::{Genja, genja_task};
+    use genja::genja_core::inventory::{BaseBuilderHost, Host, Hosts, Inventory};
+    use genja::genja_core::task::{HostTaskResult, TaskError, TaskRuntimeContext, TaskSuccess};
+    use std::{error::Error, time::Duration};
+
+    struct SlowTask;
+
+    #[genja_task(name = "slow_task")]
+    impl SlowTask {
+        async fn start_async(
+            &self,
+            _: &Host,
+            _: &TaskRuntimeContext,
+        ) -> Result<HostTaskResult, TaskError> {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            Ok(HostTaskResult::passed(TaskSuccess::new()))
+        }
+    }
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn Error>> {
+        let mut hosts = Hosts::new();
+        hosts.add_host("router1", Host::builder().hostname("192.0.2.1").build());
+        let genja = Genja::from_inventory(Inventory::builder().hosts(hosts).build());
+        let pool = genja.inventory()?.managed_connections().clone();
+
+        let task_runtime = genja.clone();
+        let invocation = tokio::spawn(async move {
+            task_runtime.run_task_async(SlowTask, 0).await
+        });
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let shutdown = pool.request_shutdown(Duration::from_secs(5))?;
+        let report = shutdown.wait().await;
+        println!("shutdown={} complete={}", report.shutdown_id, report.is_successful());
+        println!("pending tasks: {:?}", report.pending_tasks);
+
+        // A separate wait, outside the five-second shutdown interval.
+        let run = invocation.await??;
+        println!("passed hosts: {}", run.task_results()[0].passed_hosts().len());
+        Ok(())
+    }
+    ```
+
+    The 30-second wait starts when the invocation is launched. If `slow_task` is
+    still running when shutdown observation ends at roughly 35 seconds, it appears
+    in `pending_tasks` and `is_successful()` is false. The final `invocation.await`
+    deliberately keeps the runtime alive until the admitted task completes at
+    roughly two minutes; that separate wait is not bounded by the shutdown
+    observation interval. The earlier shutdown report remains unchanged.
+
+    The runnable example is `genja/examples/shutdown_observation.rs`.
+
+    Choose a longer duration when shutdown should wait longer for active tasks
+    and subsequent connection closure. An application can explicitly pass
+    `genja.settings().runner().cleanup_timeout()` if it wants to reuse that
+    configured value; this is an application choice, not an automatic setting
+    of `request_shutdown`.
+
+    `snapshot()` returns `None` until observation finishes, then the same report
+    as `wait()`. A second `request_shutdown(...)` joins the first operation;
+    it does not extend its deadline or repeat backend closes. Dropping a waiter
+    leaves owned cleanup running. Request creation can return `ConnectionOpenError`
+    if the cleanup executor cannot be prepared; unsuccessful cleanup is represented
+    by `report.is_successful() == false` and its detailed evidence.
+
+=== ":fontawesome-brands-python: Python"
+
+    Task execution uses the same manager state and actual-work tracking as the
+    Rust runtime. The low-level shutdown request is exposed on the Rust managed
+    pool; there is no separate Python pool observer API.
+
+The shutdown report has a separate shape from invocation results:
+
+| Field | Meaning |
+| --- | --- |
+| `shutdown_id` | Process-local identity shared by repeated requests. |
+| `entries` | Final connection observations, using the same entry fields as invocation cleanup. |
+| `pending_tasks` | Admitted task-host work that has not completed; each item contains `hostname` and `task_name`. |
+| `pending_openings` | Setup operations still owning opening, acceptance, or cleanup work; each item contains `hostname` and `plugin_name`. |
+| `elapsed_seconds` | Total shutdown observation time. |
+
+The report is successful only when required local cleanup is confirmed and both
+pending-work lists are empty. Its entries can include failed initial openings
+without a managed generation. Existing task-timeout and opening cleanup budgets
+receive no fresh close-observation interval. After the deadline, deferred or
+unconfirmed work remains owned, and closure follows actual usage release. Late
+completion does not rewrite the report returned to earlier observers.
 
 ## Runtime Context
 

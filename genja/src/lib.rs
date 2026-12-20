@@ -355,6 +355,31 @@ impl RuntimeTaskConnectionResolver {
 
 #[async_trait]
 impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
+    fn admit_task_execution(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+    ) -> Result<
+        Option<genja_core::inventory::ConnectionTaskGuard>,
+        genja_core::inventory::ConnectionOpenError,
+    > {
+        self.inventory
+            .managed_connections()
+            .admit_task(task.name(), hostname)
+            .map(Some)
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        self.inventory.managed_connections().is_shutting_down()
+    }
+
+    async fn wait_for_shutdown(&self) {
+        self.inventory
+            .managed_connections()
+            .wait_for_admission_stop()
+            .await;
+    }
+
     async fn resolve_task_connection_lease(
         &self,
         task: &dyn Task,

@@ -303,16 +303,21 @@ impl PluginRunner for ThreadedRunnerPlugin {
         runner_config: &RunnerConfig,
         run_options: TaskRunOptions,
     ) -> Result<TaskResults, GenjaError> {
+        let admitted = !connection_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.shutdown_requested());
         if hosts.is_empty() {
             let started_at = SystemTime::now();
             let mut results = TaskResults::new(task.name())
                 .with_started_at(started_at)
                 .with_finished_at(started_at)
                 .with_duration_ns(0);
-            if let Err(error) = task
-                .process_task_start(&mut results)
-                .and_then(|()| task.process_task_finish(&mut results))
-            {
+            if let Err(error) = if admitted {
+                task.process_task_start(&mut results)
+                    .and_then(|()| task.process_task_finish(&mut results))
+            } else {
+                Ok(())
+            } {
                 return Err(GenjaError::with_partial_task_results(vec![results], error));
             }
             return Ok(results);
@@ -324,7 +329,11 @@ impl PluginRunner for ThreadedRunnerPlugin {
         let mut join_set = JoinSet::new();
         let mut jobs_iter = jobs.into_iter();
         let mut results = TaskResults::new(task.name()).with_started_at(started_at);
-        if let Err(error) = task.process_task_start(&mut results) {
+        if let Err(error) = if admitted {
+            task.process_task_start(&mut results)
+        } else {
+            Ok(())
+        } {
             return Err(GenjaError::with_partial_task_results(vec![results], error));
         }
 
@@ -403,7 +412,11 @@ impl PluginRunner for ThreadedRunnerPlugin {
         results = results
             .with_finished_at(finished_at)
             .with_duration_ns(duration_ns);
-        if let Err(error) = task.process_task_finish(&mut results) {
+        if let Err(error) = if admitted {
+            task.process_task_finish(&mut results)
+        } else {
+            Ok(())
+        } {
             return Err(GenjaError::with_partial_task_results(vec![results], error));
         }
         Ok(results)

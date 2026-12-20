@@ -32,6 +32,8 @@
 //!   Task-host leases span checks and retries; command guards serialize operations
 //!   and retain admitted usage independently of task authorization. Blocking and
 //!   Python work remain tracked when they outlive a dropped Rust waiter.
+//!   Managed resolver admission guards also track connection-free task work;
+//!   queued task trees skip after shutdown and retry waits observe the shared stop.
 //!   Shared [`ConnectionCloseHandle`] observations distinguish pending cleanup,
 //!   backend errors, and successful closure without replacing execution failures.
 //! - **Retry Policies**: [`TaskRetryPolicy`] receives a read-only
@@ -3677,6 +3679,16 @@ fn should_attempt_session_verification(
             .unwrap_or(false)
 }
 
+/// Preserve required-verification failure when shutdown stops further setup.
+fn shutdown_verification_failure(attempts: usize) -> HostTaskResult {
+    let error =
+        crate::GenjaError::Message("manager shutdown prevented session verification".into());
+    with_session_verification_metadata(
+        session_verification_setup_failure(attempts, Some(&error)),
+        session_verification_metadata(attempts, false),
+    )
+}
+
 /// Replace the task connection until a fresh session is established or attempts are exhausted.
 async fn verify_replacement_session(
     task: &dyn Task,
@@ -3691,6 +3703,9 @@ async fn verify_replacement_session(
     let mut last_error = None;
 
     for attempt in 1..=max_attempts {
+        if connection_resolver.shutdown_requested() {
+            return Err(shutdown_verification_failure(attempt - 1));
+        }
         if let Some(timeout_result) =
             deadline_failure_if_expired(deadline, "fresh_session_verification", task_attempt, true)
         {
@@ -3755,12 +3770,15 @@ async fn verify_replacement_session(
             ));
         }
 
-        if attempt < max_attempts
-            && config.delay_ms() > 0
-            && within_deadline(deadline, sleep(Duration::from_millis(config.delay_ms())))
-                .await
-                .is_err()
-        {
+        let wait_expired = if attempt < max_attempts && config.delay_ms() > 0 {
+            tokio::select! {
+                result = within_deadline(deadline, sleep(Duration::from_millis(config.delay_ms()))) => result.is_err(),
+                _ = connection_resolver.wait_for_shutdown() => return Err(shutdown_verification_failure(attempt)),
+            }
+        } else {
+            false
+        };
+        if wait_expired {
             return Err(with_session_verification_metadata(
                 task_deadline_failure(
                     deadline.expect("expired verification wait requires a deadline"),
@@ -3812,6 +3830,7 @@ async fn run_replacement_idempotency_post_check(
     let AsyncTaskControl {
         deadline,
         work_state: async_work_state,
+        task_admission,
     } = control;
     if let Some(timeout_result) =
         deadline_failure_if_expired(deadline, "verification_post_check", attempt, true)
@@ -3828,7 +3847,8 @@ async fn run_replacement_idempotency_post_check(
         TaskExecutionMode::Async => {
             let mut runtime_context =
                 TaskRuntimeContext::from_handle(execution_context, replacement_connection)
-                    .with_current_attempt(attempt);
+                    .with_current_attempt(attempt)
+                    .with_task_usage(task_admission.as_ref());
             if let Some(state) = async_work_state {
                 runtime_context = runtime_context.with_async_work_state(state);
             }
@@ -3862,6 +3882,7 @@ async fn run_replacement_idempotency_post_check(
             let host = host.clone();
             match task::spawn_blocking(move || {
                 let _execution_usage = execution_usage;
+                let _task_admission = task_admission;
                 task.check(&host, &blocking_context)
             })
             .await
@@ -3903,6 +3924,7 @@ struct VerificationContext<'a> {
     attempts: usize,
     deadline: Option<TaskDeadline>,
     async_work_state: Option<Arc<AsyncWorkState>>,
+    task_admission: Option<crate::inventory::ConnectionTaskGuard>,
 }
 
 /// Verify a changed task on a fresh connection after task retries finish.
@@ -3925,6 +3947,7 @@ async fn verify_after_retries(
         attempts,
         deadline,
         async_work_state,
+        task_admission,
     } = context;
     if is_deadline_timeout_result(&host_result) {
         return host_result;
@@ -3973,6 +3996,7 @@ async fn verify_after_retries(
                     AsyncTaskControl {
                         deadline,
                         work_state: async_work_state,
+                        task_admission,
                     },
                 )
                 .await;
@@ -4150,6 +4174,7 @@ async fn run_task_attempt(
     let AsyncTaskControl {
         deadline,
         work_state: async_work_state,
+        task_admission,
     } = control;
     if let Some(deadline) = deadline {
         trace!(
@@ -4164,7 +4189,8 @@ async fn run_task_attempt(
                 let mut runtime_context =
                     TaskRuntimeContext::from_handle(execution_context, connection)
                         .with_current_attempt(attempt)
-                        .with_dry_run(dry_run);
+                        .with_dry_run(dry_run)
+                        .with_task_usage(task_admission.as_ref());
                 if let Some(state) = async_work_state {
                     runtime_context = runtime_context.with_async_work_state(state);
                 }
@@ -4180,6 +4206,14 @@ async fn run_task_attempt(
                                     Ok(converged_check_to_host_result(summary, details, attempt))
                                 }
                                 Ok(IdempotencyCheck::ChangeRequired { .. }) => {
+                                    if runtime_context
+                                        .retain_task_usage()
+                                        .is_some_and(|guard| guard.is_shutting_down())
+                                    {
+                                        return Ok(HostTaskResult::skipped_with_reason(
+                                            "manager_shutdown",
+                                        ));
+                                    }
                                     phase.store(0, std::sync::atomic::Ordering::Relaxed);
                                     match task.start_async(host, &runtime_context).await {
                                         Ok(host_result) => {
@@ -4266,6 +4300,7 @@ async fn run_task_attempt(
             let host = host.clone();
             match task::spawn_blocking(move || {
                 let _execution_usage = execution_usage;
+                let _task_admission = task_admission;
                 if dry_run {
                     task.dry_run(&host, &blocking_context)
                 } else {
@@ -4278,6 +4313,14 @@ async fn run_task_attempt(
                                     Ok(converged_check_to_host_result(summary, details, attempt))
                                 }
                                 Ok(IdempotencyCheck::ChangeRequired { .. }) => {
+                                    if _task_admission
+                                        .as_ref()
+                                        .is_some_and(|guard| guard.is_shutting_down())
+                                    {
+                                        return Ok(HostTaskResult::skipped_with_reason(
+                                            "manager_shutdown",
+                                        ));
+                                    }
                                     if let Some(deadline) = deadline.filter(|d| d.expired()) {
                                         return Ok(task_deadline_failure(
                                             deadline,
@@ -4372,12 +4415,23 @@ struct TaskRetryLoop<'a> {
     policy: ResolvedRetryPolicy,
     deadline: Option<TaskDeadline>,
     async_work_state: Option<Arc<AsyncWorkState>>,
+    task_admission: Option<crate::inventory::ConnectionTaskGuard>,
 }
 
 impl TaskRetryLoop<'_> {
     async fn run(self) -> Result<(HostTaskResult, usize), crate::GenjaError> {
         let mut attempts = 0;
+        let mut previous_result = None;
         let host_result = loop {
+            if self
+                .task_admission
+                .as_ref()
+                .is_some_and(|guard| guard.is_shutting_down())
+            {
+                break previous_result
+                    .take()
+                    .unwrap_or_else(|| HostTaskResult::skipped_with_reason("manager_shutdown"));
+            }
             let next_attempt = attempts + 1;
             if let Some(timeout_result) = deadline_failure_if_expired(
                 self.deadline,
@@ -4411,6 +4465,7 @@ impl TaskRetryLoop<'_> {
                 AsyncTaskControl {
                     deadline: self.deadline,
                     work_state: self.async_work_state.clone(),
+                    task_admission: self.task_admission.clone(),
                 },
             )
             .await;
@@ -4423,6 +4478,13 @@ impl TaskRetryLoop<'_> {
                 break timeout_result;
             }
 
+            if self
+                .task_admission
+                .as_ref()
+                .is_some_and(|guard| guard.is_shutting_down())
+            {
+                break host_result;
+            }
             if let TaskRetryDecision::RetryAfter(delay) = self.settings.decide(
                 self.policy.as_policy(),
                 &host_result,
@@ -4446,7 +4508,13 @@ impl TaskRetryLoop<'_> {
                             deadline.remaining().as_millis()
                         );
                     }
-                    if within_deadline(self.deadline, sleep(delay)).await.is_err() {
+                    let waited = if let Some(guard) = &self.task_admission {
+                        tokio::select! { result = within_deadline(self.deadline, sleep(delay)) => result,
+                        _ = guard.wait_stopped() => break host_result }
+                    } else {
+                        within_deadline(self.deadline, sleep(delay)).await
+                    };
+                    if waited.is_err() {
                         break task_deadline_failure(
                             self.deadline
                                 .expect("expired retry wait requires a deadline"),
@@ -4456,6 +4524,7 @@ impl TaskRetryLoop<'_> {
                         );
                     }
                 }
+                previous_result = Some(host_result);
                 continue;
             }
 
@@ -4687,6 +4756,7 @@ struct TaskDeadline {
 struct AsyncTaskControl {
     deadline: Option<TaskDeadline>,
     work_state: Option<Arc<AsyncWorkState>>,
+    task_admission: Option<crate::inventory::ConnectionTaskGuard>,
 }
 
 /// Completion signal for async work scheduled outside the Rust task future.
@@ -5044,6 +5114,7 @@ fn preflight_task_timeout(
     Ok(AsyncTaskControl {
         deadline,
         work_state,
+        task_admission: None,
     })
 }
 
@@ -5462,6 +5533,7 @@ pub struct TaskRuntimeContext {
     connection: Option<ConnectionHandle>,
     owned_lease: Option<Arc<ConnectionLease>>,
     async_work_state: Option<Arc<AsyncWorkState>>,
+    task_usage: Option<crate::inventory::ConnectionTaskHandle>,
     current_attempt: usize,
     dry_run: bool,
 }
@@ -5496,6 +5568,7 @@ impl TaskRuntimeContext {
             connection,
             owned_lease: None,
             async_work_state: None,
+            task_usage: None,
             current_attempt: 1,
             dry_run: false,
         }
@@ -5544,6 +5617,17 @@ impl TaskRuntimeContext {
     /// Return the completion signal for externally scheduled async work.
     pub fn async_work_state(&self) -> Option<&Arc<AsyncWorkState>> {
         self.async_work_state.as_ref()
+    }
+
+    /// Retain actual external task work independently of its waiting future.
+    /// Context clones keep only non-owning access and do not extend work lifetime.
+    pub fn retain_task_usage(&self) -> Option<crate::inventory::ConnectionTaskGuard> {
+        self.task_usage.as_ref().and_then(|handle| handle.retain())
+    }
+
+    fn with_task_usage(mut self, guard: Option<&crate::inventory::ConnectionTaskGuard>) -> Self {
+        self.task_usage = guard.map(|guard| guard.handle());
+        self
     }
 
     /// Attach the completion signal used by an async language bridge.
@@ -5859,6 +5943,30 @@ pub trait TaskProcessorResolver: Send + Sync {
 /// connection before returning it.
 #[async_trait]
 pub trait TaskConnectionResolver: Send + Sync {
+    /// Admit one task-host execution before setup, including connection-free work.
+    /// Managed runtimes reject queued work after their shared admission stop.
+    fn admit_task_execution(
+        &self,
+        _task: &dyn Task,
+        _hostname: &str,
+    ) -> Result<Option<crate::inventory::ConnectionTaskGuard>, crate::inventory::ConnectionOpenError>
+    {
+        Ok(None)
+    }
+
+    /// Whether this runtime's shared manager has stopped admitting work.
+    fn shutdown_requested(&self) -> bool {
+        false
+    }
+
+    /// Observe the shared admission stop for interruptible retry/setup waits.
+    /// Custom unmanaged resolvers may retain the default pending implementation.
+    async fn wait_for_shutdown(&self) {
+        if !self.shutdown_requested() {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Open or retrieve the connection required by `task` for `hostname`.
     ///
     /// Implementations should return `Ok(None)` when the task does not declare a
@@ -6567,9 +6675,30 @@ impl TaskDefinition {
             return Ok(());
         }
 
+        let task_admission = if let Some(resolver) = connection_resolver {
+            match resolver.admit_task_execution(task.as_ref(), hostname) {
+                Ok(guard) => guard,
+                Err(_) if resolver.shutdown_requested() => {
+                    Self::record_skipped_subtree(
+                        task.as_ref(),
+                        results,
+                        hostname,
+                        "manager_shutdown",
+                        depth,
+                        max_depth,
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(crate::GenjaError::ConnectionSetup(Box::new(error))),
+            }
+        } else {
+            None
+        };
+
         let AsyncTaskControl {
             deadline,
             work_state: async_work_state,
+            task_admission: _,
         } = preflight_task_timeout(task.as_ref(), run_options, runner_task_timeout)?;
         connection_options.deadline =
             deadline.map(|deadline| (deadline.started_at + deadline.limit).into_std());
@@ -6766,6 +6895,7 @@ impl TaskDefinition {
             policy: retry_policy.clone(),
             deadline,
             async_work_state: async_work_state.clone(),
+            task_admission: task_admission.clone(),
         }
         .run()
         .await?;
@@ -6784,6 +6914,7 @@ impl TaskDefinition {
                     attempts,
                     deadline,
                     async_work_state: async_work_state.clone(),
+                    task_admission: task_admission.clone(),
                 },
                 recording,
                 settings: retry_settings,
@@ -6883,6 +7014,20 @@ impl TaskDefinition {
             let sub_results = results
                 .sub_task_mut(&sub_task_name)
                 .expect("sub task results should exist after insertion");
+            if host_execution
+                .connection_resolver
+                .is_some_and(|resolver| resolver.shutdown_requested())
+            {
+                Self::record_skipped_subtree(
+                    sub.as_ref(),
+                    sub_results,
+                    host_execution.hostname,
+                    "manager_shutdown",
+                    child_depth,
+                    run_options.max_depth(),
+                );
+                continue;
+            }
             if deadline_expired {
                 Self::record_skipped_subtree(
                     sub.as_ref(),

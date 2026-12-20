@@ -28,6 +28,8 @@ pub enum ConnectionCloseReason {
     IdleCapacity,
     /// The final invocation owner finished and cross-run retention is disabled.
     RunFinalization,
+    /// Manager-wide shutdown requested closure after admitted usage ends.
+    Shutdown,
 }
 
 /// State observed for one close operation; no state proves remote termination.

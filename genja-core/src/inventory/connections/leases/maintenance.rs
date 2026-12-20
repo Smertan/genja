@@ -48,7 +48,7 @@ impl MaintenanceSignal {
     }
 
     /// Stop scheduling expiry without waiting for backend close operations.
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         let mut state = self.state.lock().expect("maintenance wake poisoned");
         state.stopped = true;
         self.changed.notify_all();
@@ -87,6 +87,16 @@ impl Drop for PoolState {
 
 impl ManagedConnectionPool {
     pub(super) fn reuse_across_runs(&self) -> bool {
+        if self
+            .0
+            .admission
+            .lock()
+            .expect("connection admission poisoned")
+            .shutdown
+            .is_some()
+        {
+            return false;
+        }
         self.0
             .maintenance
             .lock()
@@ -100,6 +110,14 @@ impl ManagedConnectionPool {
         &self,
         policy: RetentionPolicy,
     ) -> Result<(), ConnectionOpenError> {
+        let admission = self
+            .0
+            .admission
+            .lock()
+            .expect("connection admission poisoned");
+        if admission.stopped {
+            return Err(super::admission::stopped_error());
+        }
         let mut maintenance = self.0.maintenance.lock().expect("maintenance poisoned");
         if let Some(current) = &maintenance.policy {
             return if current == &policy {

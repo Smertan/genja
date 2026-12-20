@@ -87,7 +87,15 @@ impl<'a> TaskExecutor<'a> {
     ) -> Result<TaskResults, GenjaError> {
         let started_at = SystemTime::now();
         let mut results = TaskResults::new(task_definition.name()).with_started_at(started_at);
-        if let Err(error) = task_definition.process_task_start(&mut results) {
+        let admitted = !self
+            .connection_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.shutdown_requested());
+        if let Err(error) = if admitted {
+            task_definition.process_task_start(&mut results)
+        } else {
+            Ok(())
+        } {
             return Err(GenjaError::with_partial_task_results(vec![results], error));
         }
 
@@ -122,7 +130,11 @@ impl<'a> TaskExecutor<'a> {
         results = results
             .with_finished_at(finished_at)
             .with_duration_ns(duration_ns);
-        if let Err(error) = task_definition.process_task_finish(&mut results) {
+        if let Err(error) = if admitted {
+            task_definition.process_task_finish(&mut results)
+        } else {
+            Ok(())
+        } {
             return Err(GenjaError::with_partial_task_results(vec![results], error));
         }
         Ok(results)
