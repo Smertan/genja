@@ -111,6 +111,16 @@ high-level runtimes bind before executing any tasks.
 
 ### Bounded Manager Shutdown
 
+The high-level runtimes expose `shutdown`/`shutdown_async` using the separate
+`core.shutdown_timeout` default (30 seconds), with explicit per-call overrides.
+They pass one positive duration to the pool, whose first request fixes the
+manager-wide deadline regardless of later callers' settings or overrides.
+Rust returns the typed report and Python returns independent dictionaries;
+unfinished work and unsuccessful closure are report evidence, not API errors.
+Synchronous entry points reject an active async runtime/loop; Python releases the
+GIL while waiting. Python async cancellation does not own the manager observer.
+Context management and application-owned interrupt handling are separate work.
+
 `request_shutdown(timeout)` initializes one shared `ConnectionShutdown` observer
 under the admission mutex, alongside the irreversible stop. It snapshots current
 generations and already-admitted setup records, stops the maintenance signal, and

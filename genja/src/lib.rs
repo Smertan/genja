@@ -5,6 +5,8 @@
 //! This crate provides the [`Genja`] type, which orchestrates inventory management,
 //! plugin loading, and task execution. It serves as the primary entry point for
 //! building and running network automation workflows.
+//! [`Genja::shutdown`] and [`Genja::shutdown_async`] stop admission across shared
+//! views and return a bounded observation of manager cleanup and pending work.
 //!
 //! ## Quick Start
 //!
@@ -104,6 +106,7 @@ pub use ::async_trait::async_trait;
 pub use genja_cli as cli;
 pub use genja_core;
 pub use genja_core::GenjaError;
+pub use genja_core::inventory::ConnectionShutdownReport;
 use genja_core::inventory::{
     Connection, ConnectionHandle, ConnectionKey, ConnectionLease, ConnectionRun, Host, Hosts,
     Inventory, ResolvedConnectionParams,
@@ -910,6 +913,70 @@ impl Genja {
     /// Returns the current settings.
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// Stop new work and observe manager-wide shutdown using `core.shutdown_timeout`.
+    ///
+    /// Filtered views and clones share this operation. The returned report includes
+    /// unfinished work and unsuccessful closure without converting them into an error.
+    /// Repeated calls return the first operation's immutable report.
+    /// Use [`Self::shutdown_async`] inside a Tokio runtime.
+    pub fn shutdown(&self) -> Result<ConnectionShutdownReport, GenjaError> {
+        self.shutdown_with_timeout(self.settings.core().shutdown_timeout())
+    }
+
+    /// Observe shutdown with a positive total interval overriding the configured default.
+    /// The first shutdown request fixes the deadline; later overrides do not extend it.
+    /// Returns an error for invalid intervals, missing inventory, or observer setup failure.
+    /// Calling this from an active Tokio runtime returns an error; use the async variant.
+    pub fn shutdown_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<ConnectionShutdownReport, GenjaError> {
+        ensure_sync_execution_outside_tokio(
+            "shutdown_with_timeout()",
+            "shutdown_with_timeout_async()",
+        )?;
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                GenjaError::Message(format!("failed to build async runtime: {error}"))
+            })?;
+        let report = runtime.block_on(self.shutdown_with_timeout_async(timeout));
+        runtime.shutdown_timeout(Duration::ZERO);
+        report
+    }
+
+    /// Asynchronously observe manager-wide shutdown using `core.shutdown_timeout`.
+    /// Dropping this waiter does not cancel an already-started shutdown operation.
+    /// Inspect [`ConnectionShutdownReport::is_successful`] for local completion.
+    pub async fn shutdown_async(&self) -> Result<ConnectionShutdownReport, GenjaError> {
+        self.shutdown_with_timeout_async(self.settings.core().shutdown_timeout())
+            .await
+    }
+
+    /// Asynchronously observe shutdown with a positive total interval override.
+    ///
+    /// The first request stops admission and fixes one deadline for draining admitted
+    /// work and observing closure. Pending work remains protected after the interval.
+    /// Repeated calls observe the same frozen report, even after late completion.
+    /// Invalid intervals and failures to initialize the observer return an error.
+    pub async fn shutdown_with_timeout_async(
+        &self,
+        timeout: Duration,
+    ) -> Result<ConnectionShutdownReport, GenjaError> {
+        if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+            return Err(GenjaError::Message(
+                "shutdown timeout must be positive and representable by the runtime clock".into(),
+            ));
+        }
+        let shutdown = self
+            .inventory()?
+            .managed_connections()
+            .request_shutdown(timeout)
+            .map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))?;
+        Ok(shutdown.wait().await)
     }
 
     /// Returns a reference to the loaded inventory, if available.

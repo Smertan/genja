@@ -68,6 +68,7 @@ class CoreConfig:
         connection_idle_timeout: float | None = None,
         max_idle_connections: int | None = None,
         reuse_connections_across_runs: bool = False,
+        shutdown_timeout: float | None = None,
     ) -> None:
         """Create core runtime settings.
 
@@ -81,12 +82,19 @@ class CoreConfig:
                 Active usage is excluded. This limit works with idle expiry disabled.
             reuse_connections_across_runs: Requested post-run retention, requiring
                 a positive idle timeout. Retains eligible unused sessions at run completion.
+            shutdown_timeout: Positive finite total explicit shutdown seconds;
+                None uses the 30-second default. Separate from runner cleanup_timeout.
         """
         ...
 
     @property
     def raise_on_error(self) -> bool:
         """Whether task execution should raise when errors occur."""
+        ...
+
+    @property
+    def shutdown_timeout(self) -> float:
+        """Total explicit shutdown observation seconds; defaults to 30."""
         ...
 
     @property

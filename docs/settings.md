@@ -250,6 +250,8 @@ core:
   # Parsed and exposed, but task failures are currently recorded in results
   # regardless of this value.
   raise_on_error: false
+  # Total observation interval for explicit manager-wide shutdown, in seconds.
+  shutdown_timeout: 30
   # Managed idle expiry after final usage release; disabled by default.
   connection_idle_timeout: null
   max_idle_connections: null
@@ -324,6 +326,7 @@ are rejected.
 ```yaml
 core:
   raise_on_error: false
+  shutdown_timeout: 30
   connection_idle_timeout: null
   max_idle_connections: null
   reuse_connections_across_runs: false
@@ -332,6 +335,7 @@ core:
 | Field | Type | Default | Env fallback |
 | --- | --- | --- | --- |
 | `raise_on_error` | bool | `false` | `GENJA_CORE_RAISE_ON_ERROR` |
+| `shutdown_timeout` | positive seconds | `30` | — |
 | `connection_idle_timeout` | positive seconds or null | `null` | — |
 | `max_idle_connections` | nonnegative integer or null | `null` | — |
 | `reuse_connections_across_runs` | bool | `false` | — |
@@ -342,6 +346,50 @@ entrypoint errors are recorded as failed host results, so inspect host results
 even when a task-running call succeeds. Outer runtime errors such as invalid
 plugins, processor hook errors, runner errors, and config loading errors still
 surface regardless of this field.
+
+### Shutdown Configuration
+
+`core.shutdown_timeout` bounds explicit manager-wide shutdown: draining admitted
+task work, connection setup, and observing connection closure share one total
+interval. It defaults to 30 seconds and accepts positive finite seconds, including
+fractions. Zero, negative values, and `null` in a settings file are invalid.
+This setting is separate from `runner.cleanup_timeout`, which controls ordinary
+run finalization and task-host cleanup observation.
+
+A per-call override takes precedence over the configured value. The first shutdown
+request fixes the manager's deadline; subsequent requests cannot extend it or
+refresh the frozen report. See [Bounded Manager Shutdown](connection.md#bounded-manager-shutdown)
+for pending-work definitions and report examples.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    use genja::genja_core::settings::CoreConfig;
+    use std::time::Duration;
+
+    let core = CoreConfig::builder()
+        .shutdown_timeout(Duration::from_secs(180))
+        .build();
+    ```
+
+    `Genja::shutdown()` and `shutdown_async()` use these core settings.
+    `shutdown_with_timeout(duration)` and `shutdown_with_timeout_async(duration)`
+    provide explicit overrides. Synchronous methods return an error inside an
+    active Tokio runtime; use the asynchronous methods there.
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    from genja import CoreConfig, Genja, Settings
+
+    runtime = Genja.from_hosts({}, settings=Settings(core=CoreConfig(shutdown_timeout=180)))
+    report = runtime.shutdown(timeout=60)
+    ```
+
+    `runtime.shutdown()` and `await runtime.shutdown_async()` use the configured
+    timeout. `timeout=60` overrides it for the first request. `timeout=None` uses
+    the configured value; it does not request an unlimited wait.
+    `CoreConfig(shutdown_timeout=None)` uses the 30-second built-in default.
 
 ### Connection Retention Configuration
 

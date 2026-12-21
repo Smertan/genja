@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- Rust and Python runtimes expose `shutdown()` and `shutdown_async()` to stop shared manager admission and return a bounded shutdown report, including unfinished work and failed closure. `core.shutdown_timeout` defaults to 30 seconds independently of `runner.cleanup_timeout`; override it with Rust `shutdown_with_timeout`/`shutdown_with_timeout_async` or Python `timeout=`. The first request fixes the shared deadline and immutable report, including through filtered views; cancelling a waiter does not cancel manager-owned cleanup. The connection guide demonstrates Python Ctrl-C handling with an application-owned event loop and bounded shutdown observation. Refs: #178
+
 - Managed pools provide a manager-owned `request_shutdown(timeout)` operation that stops admission and idle maintenance, retires retained sessions, and observes actual task/setup work within one total interval. Repeated requests share the first deadline and immutable `ConnectionShutdownReport`; unfinished work and opening cleanup remain tracked after caller cancellation. Queued hosts, subtasks, later roots, retries, and fresh-session attempts stop at shared admission boundaries, including connection-free work. Refs: #178
 
 - Managed pools expose `begin_run()`, `stop_admission()`, and `is_shutting_down()` for shared, irreversible admission control. New high-level invocations, including tasks without connections and empty lists, reject a stopped manager. Lease admission is atomic with the stop; late openings and replacements cannot publish new access, while existing leases retain their usage protection. Stopping admission alone does not drain work or close existing connections. Refs: #178

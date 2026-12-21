@@ -84,6 +84,7 @@ class CoreConfig:
         connection_idle_timeout: float | None = None,
         max_idle_connections: int | None = None,
         reuse_connections_across_runs: bool = False,
+        shutdown_timeout: float | None = None,
     ) -> None:
         """Configure core settings, including optional managed idle expiry.
 
@@ -92,11 +93,16 @@ class CoreConfig:
         Cross-run retention requires a positive idle timeout.
         Idle capacity evicts oldest idle instances independently of time-based expiry.
         Active usage is excluded. Cross-run reuse retains eligible unused sessions at run completion.
+        Shutdown seconds must be positive and finite; None uses the 30-second default.
         """
         ...
     @property
     def raise_on_error(self) -> bool:
         """Whether task execution should raise when errors occur."""
+        ...
+    @property
+    def shutdown_timeout(self) -> float:
+        """Total explicit shutdown observation seconds; defaults to 30."""
         ...
     @property
     def connection_idle_timeout(self) -> float | None:
@@ -1125,6 +1131,24 @@ class Genja:
         ...
     def settings(self) -> Settings:
         """Return a copy of the runtime settings."""
+        ...
+    def shutdown(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """Stop shared admission and observe cleanup using a positive seconds override.
+
+        None uses core.shutdown_timeout. Returns shutdown_id, entries, pending_tasks,
+        pending_openings, and elapsed_seconds, including incomplete cleanup without raising.
+        Repeated calls observe the first deadline and frozen report. Filtered views
+        share shutdown. Use shutdown_async from a running asyncio loop.
+        """
+        ...
+    def shutdown_async(
+        self, *, timeout: float | None = None
+    ) -> Awaitable[dict[str, Any]]:
+        """Return a coroutine observing the same shutdown report as shutdown().
+
+        None uses core.shutdown_timeout; cancelling a waiter does not cancel an
+        already-started manager shutdown. Later overrides never extend its deadline.
+        """
         ...
     def host_count(self) -> int:
         """Return the number of hosts in the current selection."""

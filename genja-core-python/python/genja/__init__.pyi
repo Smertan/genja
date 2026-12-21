@@ -924,6 +924,24 @@ class Genja:
     def settings(self) -> Settings:
         """Return a copy of the runtime settings."""
         ...
+    def shutdown(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """Stop shared admission and observe cleanup using a positive seconds override.
+
+        None uses core.shutdown_timeout. Returns shutdown_id, entries, pending_tasks,
+        pending_openings, and elapsed_seconds, including incomplete cleanup without raising.
+        Repeated calls observe the first deadline and frozen report. Filtered views
+        share shutdown. Use shutdown_async from a running asyncio loop.
+        """
+        ...
+    def shutdown_async(
+        self, *, timeout: float | None = None
+    ) -> Awaitable[dict[str, Any]]:
+        """Return a coroutine observing the same shutdown report as shutdown().
+
+        None uses core.shutdown_timeout; cancelling a waiter does not cancel an
+        already-started manager shutdown. Later overrides never extend its deadline.
+        """
+        ...
 
     def host_count(self) -> int:
         """Return the number of hosts in the current selection."""

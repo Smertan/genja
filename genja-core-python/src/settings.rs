@@ -10,7 +10,7 @@ use pyo3::types::{PyAny, PyModule};
 use crate::task;
 
 /// Validate a positive seconds-based connection, idle, or cleanup observation limit.
-fn extract_connection_duration(
+pub(crate) fn extract_connection_duration(
     value: &Bound<'_, PyAny>,
     field: &str,
 ) -> PyResult<std::time::Duration> {
@@ -210,6 +210,7 @@ impl PyOptionsConfig {
 /// Core runtime behavior settings.
 /// Managed connections apply optional idle expiry and oldest-idle capacity eviction.
 /// High-level finalization closes eligible sessions unless cross-run reuse retains them.
+/// Explicit shutdown has a separate positive observation interval, defaulting to 30 seconds.
 #[pyclass(name = "CoreConfig", skip_from_py_object)]
 #[derive(Clone)]
 pub struct PyCoreConfig {
@@ -228,18 +229,24 @@ impl PyCoreConfig {
     ///   Zero is invalid; fractional seconds are supported.
     /// * `max_idle_connections` - Nonnegative integer, or `None` for no idle count limit.
     /// * `reuse_connections_across_runs` - Requested post-run retention; requires a positive idle timeout.
+    /// * `shutdown_timeout` - Positive finite seconds for explicit shutdown; `None` uses 30.
     ///
     /// Idle expiry and capacity eviction protect active usage. Zero idle capacity
     /// requests closure after final usage release. Cross-run reuse retains eligible
     /// unused sessions at high-level run completion.
     #[new]
-    #[pyo3(signature = (raise_on_error=None, *, connection_idle_timeout=None, max_idle_connections=None, reuse_connections_across_runs=false))]
+    #[pyo3(signature = (raise_on_error=None, *, connection_idle_timeout=None, max_idle_connections=None, reuse_connections_across_runs=false, shutdown_timeout=None))]
     fn new(
         raise_on_error: Option<bool>,
         connection_idle_timeout: Option<&Bound<'_, PyAny>>,
         max_idle_connections: Option<&Bound<'_, PyAny>>,
         reuse_connections_across_runs: bool,
+        shutdown_timeout: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let shutdown_timeout = shutdown_timeout
+            .map(|value| extract_connection_duration(value, "shutdown_timeout"))
+            .transpose()?
+            .unwrap_or(std::time::Duration::from_secs(30));
         let idle_timeout = connection_idle_timeout
             .map(|value| extract_connection_duration(value, "connection_idle_timeout"))
             .transpose()?;
@@ -268,6 +275,7 @@ impl PyCoreConfig {
             builder = builder.raise_on_error(raise_on_error);
         }
         builder = builder
+            .shutdown_timeout(shutdown_timeout)
             .connection_idle_timeout(idle_timeout)
             .max_idle_connections(maximum)
             .reuse_connections_across_runs(reuse_connections_across_runs);
@@ -280,6 +288,12 @@ impl PyCoreConfig {
     #[getter]
     pub(crate) fn raise_on_error(&self) -> bool {
         self.inner.raise_on_error()
+    }
+
+    /// Total explicit shutdown observation seconds; independent of runner cleanup.
+    #[getter]
+    pub(crate) fn shutdown_timeout(&self) -> f64 {
+        self.inner.shutdown_timeout().as_secs_f64()
     }
 
     /// Managed idle expiry seconds after final usage release; `None` disables expiry.
@@ -304,11 +318,12 @@ impl PyCoreConfig {
 
     fn __repr__(&self) -> String {
         format!(
-            "CoreConfig(raise_on_error={}, connection_idle_timeout={:?}, max_idle_connections={:?}, reuse_connections_across_runs={})",
+            "CoreConfig(raise_on_error={}, connection_idle_timeout={:?}, max_idle_connections={:?}, reuse_connections_across_runs={}, shutdown_timeout={})",
             self.raise_on_error(),
             self.connection_idle_timeout(),
             self.max_idle_connections(),
-            self.reuse_connections_across_runs()
+            self.reuse_connections_across_runs(),
+            self.shutdown_timeout()
         )
     }
 }

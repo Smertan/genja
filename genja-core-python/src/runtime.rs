@@ -463,6 +463,66 @@ pub struct PyGenja {
 
 #[pymethods]
 impl PyGenja {
+    /// Stop admission and observe manager-wide shutdown, returning a report dictionary.
+    /// `timeout=None` uses `core.shutdown_timeout` (30 seconds by default); an override
+    /// must be positive finite seconds. Pending work is reported without raising.
+    /// Filtered views share shutdown. Repeated calls return the first frozen report.
+    /// Use `shutdown_async` from a running asyncio loop. Waiting releases the GIL.
+    #[pyo3(signature = (*, timeout=None))]
+    fn shutdown(&self, py: Python<'_>, timeout: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        if PyModule::import(py, "asyncio")?
+            .call_method0("get_running_loop")
+            .is_ok()
+        {
+            return Err(PyValueError::new_err(
+                "shutdown() cannot run in an active asyncio loop; use await shutdown_async()",
+            ));
+        }
+        let timeout = timeout
+            .map(|value| crate::settings::extract_connection_duration(value, "timeout"))
+            .transpose()?
+            .unwrap_or_else(|| self.inner.settings().core().shutdown_timeout());
+        let report = py
+            .detach(|| self.inner.shutdown_with_timeout(timeout))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        shutdown_report_to_python(py, &report)
+    }
+
+    /// Enter the native bridge when the public shutdown coroutine is awaited.
+    #[pyo3(signature = (*, timeout=None))]
+    fn _shutdown_async_native(
+        &self,
+        py: Python<'_>,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let timeout = timeout
+            .map(|value| crate::settings::extract_connection_duration(value, "timeout"))
+            .transpose()?
+            .unwrap_or_else(|| self.inner.settings().core().shutdown_timeout());
+        let runtime = self.inner.clone();
+        future_into_py(py, async move {
+            let report = runtime
+                .shutdown_with_timeout_async(timeout)
+                .await
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            Python::attach(|py| shutdown_report_to_python(py, &report))
+        })
+        .map(Bound::unbind)
+    }
+
+    /// Return a coroutine observing manager-wide shutdown with an optional seconds override.
+    /// It returns the same report dictionary as `shutdown`, including pending work.
+    /// Cancelling the waiter leaves an already-started manager shutdown running.
+    #[pyo3(signature = (*, timeout=None))]
+    fn shutdown_async(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        timeout: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja._async")?.getattr("shutdown_async")?;
+        Ok(helper.call1((slf.into_pyobject(py)?, timeout))?.unbind())
+    }
+
     /// Creates a new builder for constructing a Genja runtime instance.
     ///
     /// This method initializes a [`PyGenjaBuilder`] with the provided inventory and optional
@@ -668,6 +728,7 @@ impl PyGenja {
         .map(Bound::unbind)
     }
 
+    /// Return a coroutine constructing a runtime with asynchronous inventory loading.
     #[staticmethod]
     #[pyo3(signature = (settings, plugin_manager=None))]
     fn from_settings_async(
@@ -1285,6 +1346,7 @@ impl PyGenja {
         task::run_task(py, &self.inner, task_class, run_options)
     }
 
+    /// Enter the native single-task bridge when the public coroutine is awaited.
     #[pyo3(signature = (task_class, run_options=None))]
     fn _run_task_async_native(
         &self,
@@ -1295,6 +1357,7 @@ impl PyGenja {
         task::run_task_async(py, &self.inner, task_class, run_options)
     }
 
+    /// Return a coroutine executing one root and observing its invocation cleanup.
     #[pyo3(signature = (task_class, run_options=None))]
     fn run_task_async(
         slf: PyRef<'_, Self>,
@@ -1324,6 +1387,7 @@ impl PyGenja {
         task::run_tasks(py, &self.inner, tasks, run_options)
     }
 
+    /// Enter the native task-list bridge when the public coroutine is awaited.
     #[pyo3(signature = (tasks, run_options=None))]
     fn _run_tasks_async_native(
         &self,
@@ -1334,6 +1398,7 @@ impl PyGenja {
         task::run_tasks_async(py, &self.inner, tasks, run_options)
     }
 
+    /// Return a coroutine executing ordered roots with one invocation cleanup report.
     #[pyo3(signature = (tasks, run_options=None))]
     fn run_tasks_async(
         slf: PyRef<'_, Self>,
@@ -1368,6 +1433,15 @@ impl PyGenja {
             self.inner.inventory_loaded()
         )
     }
+}
+
+fn shutdown_report_to_python(
+    py: Python<'_>,
+    report: &genja::ConnectionShutdownReport,
+) -> PyResult<Py<PyAny>> {
+    let value =
+        serde_json::to_value(report).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    task::json_value_to_py(py, &value)
 }
 
 /// Internal state for the Genja runtime builder.

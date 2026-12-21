@@ -52,6 +52,14 @@ async def run_task_async(
     )
 
 
+async def shutdown_async(
+    runtime: "Genja", timeout: float | None = None
+) -> dict[str, Any]:
+    """Observe shared shutdown; None uses the configured total observation interval."""
+    runtime_any = cast(Any, runtime)
+    return await runtime_any._shutdown_async_native(timeout=timeout)
+
+
 async def run_tasks_async(
     runtime: "Genja",
     tasks: "Tasks",

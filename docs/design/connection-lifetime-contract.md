@@ -20,8 +20,9 @@ and validated, including maintainer-run Python tests. Phase 5.2 cleanup accessor
 and correlated logging are implemented and validated, including maintainer-run
 Python tests. Phase 5.3.1 shared shutdown admission and phase 5.3.2 manager-owned
 bounded draining are implemented and validated, including maintainer-run Python
-tests. High-level shutdown
-APIs and Python context exit remain implementation targets.
+tests. Phase 5.3.3 high-level shutdown APIs and the separate shutdown timeout are
+implemented and validated, including maintainer-run Python tests.
+Python context exit remains phase 5.4.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -327,13 +328,34 @@ seconds are rounded to six decimal places in logs only.
 The Python bridge caches logger objects without effective levels, so logging
 configuration changes apply to later records without resetting an internal cache.
 
-Provide Rust `shutdown`/`shutdown_async` and Python `close`/`aclose` plus synchronous
-and asynchronous context managers. Shutdown is manager-wide, idempotent, rejects
+Provide `shutdown`/`shutdown_async` in both Rust and Python, plus synchronous
+and asynchronous Python context managers. Shutdown is manager-wide, idempotent, rejects
 new runs/acquisitions, stops idle maintenance, and closes retained idle instances.
-It waits for existing usage only within one cleanup observation interval; remaining
+It waits for existing usage only within one shutdown observation interval; remaining
 work stays protected and schedules closure on final usage release. Repeated calls
 observe shared close records rather than issuing another close. A filtered view's
 shutdown affects its shared manager and must be documented accordingly.
+
+Phase 5.3.3 exposes these methods on `Genja`, separately from invocation results.
+`core.shutdown_timeout` is a positive finite duration with a 30-second built-in
+default, serialized as numeric seconds. It is independent of
+`runner.cleanup_timeout`. Rust exposes `shutdown_with_timeout` and
+`shutdown_with_timeout_async`; Python accepts keyword-only `timeout=` on both
+methods. Per-call overrides take precedence over configured settings, but only
+the first request supplies the shared manager deadline. Later calls cannot
+extend it, refresh the frozen report, or repeat backend closure.
+
+Rust returns `Result<ConnectionShutdownReport, GenjaError>`; Python returns an
+independent dictionary with the same report fields. Unsuccessful observation
+returns the report, including pending work and failed-close evidence; invalid
+arguments and observer initialization failures use the ordinary API error path.
+Python `timeout=None` selects the configured interval, not an unlimited wait.
+`CoreConfig(shutdown_timeout=None)` selects the built-in default; settings-file
+`null` and zero are invalid. Both synchronous APIs reject their active async
+runtime/loop context so they cannot block its work; use async shutdown there.
+Python releases the GIL while synchronous observation waits. Its async wrapper
+is a Python coroutine, entering the native bridge only when awaited. Cancelling
+an observer does not cancel already-started manager-owned shutdown.
 
 Phase 5.3.2 implements the low-level `ManagedConnectionPool::request_shutdown`
 operation. One manager-owned observer stops admission and maintenance, retires
@@ -369,7 +391,7 @@ completion, failed runs, Ctrl-C, service termination, and async cancellation.
 The library must not install process-wide signal handlers on construction or
 import. Rust applications can await Ctrl-C (and SIGTERM on supported platforms)
 through their chosen signal framework, then invoke `shutdown_async`. Python
-applications use `try`/`finally`, context managers, and `close`/`aclose`; document
+applications use `try`/`finally`, context managers, and `shutdown`/`shutdown_async`; document
 `KeyboardInterrupt`, `asyncio.CancelledError`, and application-owned SIGTERM
 handling. Platform and event-loop limitations must be explicit.
 
@@ -449,6 +471,7 @@ Document device-side session timeouts as a separate operational safeguard.
        opening accounting, and execution-coordinator admission boundaries.
        Implemented and validated, including maintainer-run Python tests.
      - 5.3.3: public Rust/Python shutdown integration, regressions, and guides.
+       Implemented and validated, including maintainer-run Python tests.
    - 5.4: Python synchronous/asynchronous context management.
    - 5.5: graceful interruption and process-termination documentation.
    - 5.6: end-to-end lifecycle regressions and documentation review.
@@ -733,5 +756,21 @@ entries as behavior lands; do not publish proposed settings as working features.
   build pass. The maintainer confirmed `pdm run test` and `pdm run test-rust` passed
   against the shared draining and Python completion-token changes.
 - The low-level Rust observer and shutdown report are documented as current
-  behavior. High-level Rust `shutdown`/`shutdown_async` and Python `close`/`aclose`
+  behavior. High-level Rust and Python `shutdown`/`shutdown_async`
   integration remain phase 5.3.3; context management remains phase 5.4.
+
+### Phase 5.3.3 validation
+
+- High-level Rust synchronous/asynchronous APIs share the manager-owned observer;
+  regressions cover filtered views, configured intervals independent of runner
+  cleanup, explicit overrides, cancellation, frozen reports after late completion,
+  and invalid calls that leave admission open.
+- Core setting regressions cover numeric-seconds JSON/YAML round trips, the
+  30-second default, and rejection of invalid scalar types and intervals.
+- Python workflow regressions cover blocking work while the GIL is released,
+  coroutine completion, cancelled shutdown waiters, retained-session closure,
+  failed-close reports, repeated requests, and filtered views.
+- Workspace Rust tests, the base-crate check, formatting, full workspace clippy,
+  Python binding build/type checks, lint, stub/docstring checks, and documentation
+  build pass. The maintainer confirmed `pdm run test` and `pdm run test-rust` both
+  passed against the high-level shutdown integration.

@@ -50,9 +50,15 @@ def check_runtime_async_types() -> None:
     _ = many
     _ = controlled
     _ = recovery_root
+    shutdown: Awaitable[dict[str, Any]] = runtime.shutdown_async(timeout=180)
+    _ = shutdown
 
 
 def check_run_cleanup_types(run: RunResults) -> None:
     summary: dict[str, Any] = run.cleanup_summary()
     details: list[dict[str, Any]] = run.cleanup_details()
     _ = summary, details
+
+
+def check_sync_shutdown_types(runtime: Genja) -> dict[str, Any]:
+    return runtime.shutdown(timeout=180)

@@ -97,6 +97,35 @@ def _assert_cleanup_log(caplog, run):
     assert message.endswith(f"elapsed_seconds={summary['elapsed_seconds']:.6f}")
 
 
+@pytest.mark.parametrize("close_error", [False, True])
+def test_shutdown_closes_retained_sessions_once_and_returns_failed_evidence(
+    close_error,
+):
+    runtime, _, closed, _ = _runtime(
+        2,
+        genja.CoreConfig(
+            connection_idle_timeout=3600, reuse_connections_across_runs=True
+        ),
+        close_error=close_error,
+    )
+
+    @task(name="shutdown_retained", connection_plugin_name="ssh")
+    class Read:
+        def start(self, task, host, context):
+            return TaskSuccessResult()
+
+    run = runtime.run_task(Read)
+    assert run.cleanup_summary()["retained"] == 2
+    report = runtime.filter_hosts(lambda host: True).shutdown()
+    assert sorted(closed) == ["router0", "router1"]
+    assert report["pending_tasks"] == report["pending_openings"] == []
+    assert {entry["disposition"] for entry in report["entries"]} == {
+        "failed" if close_error else "closed"
+    }
+    assert runtime.shutdown(timeout=180) == report
+    assert len(closed) == 2
+
+
 def test_default_run_results_and_empty_list_include_one_cleanup_report(caplog):
     caplog.set_level(logging.INFO)
     runtime, created, closed, _ = _runtime(2)

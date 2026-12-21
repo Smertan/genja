@@ -10,10 +10,14 @@ use std::time::{Duration, Instant};
 /// An optional idle count limit evicts the oldest idle instances independently
 /// of time-based expiry. High-level finalization closes eligible sessions unless
 /// cross-run reuse explicitly retains them.
+/// Explicit runtime shutdown uses a separate positive `shutdown_timeout`,
+/// defaulting to 30 seconds for its total observation interval.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(try_from = "CoreConfigInput")]
 pub struct CoreConfig {
     raise_on_error: bool,
+    #[serde(serialize_with = "serialize_shutdown_timeout")]
+    shutdown_timeout: Duration,
     #[serde(serialize_with = "serialize_idle_timeout")]
     connection_idle_timeout: Option<Duration>,
     max_idle_connections: Option<usize>,
@@ -23,6 +27,8 @@ pub struct CoreConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CoreConfigInput {
+    #[serde(default = "default_shutdown_seconds")]
+    shutdown_timeout: serde_json::Value,
     #[serde(
         default = "raise_on_error",
         deserialize_with = "deserialize_bool_loose"
@@ -42,6 +48,17 @@ fn false_value() -> serde_json::Value {
     serde_json::Value::Bool(false)
 }
 
+fn default_shutdown_seconds() -> serde_json::Value {
+    serde_json::json!(30)
+}
+
+fn serialize_shutdown_timeout<S: Serializer>(
+    timeout: &Duration,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    timeout.as_secs_f64().serialize(serializer)
+}
+
 fn valid_idle_timeout(duration: Duration) -> bool {
     !duration.is_zero() && Instant::now().checked_add(duration).is_some()
 }
@@ -59,6 +76,13 @@ impl TryFrom<CoreConfigInput> for CoreConfig {
     type Error = &'static str;
 
     fn try_from(input: CoreConfigInput) -> Result<Self, Self::Error> {
+        let error =
+            "shutdown_timeout must be positive finite seconds representable by the runtime clock";
+        let seconds = input.shutdown_timeout.as_f64().ok_or(error)?;
+        let shutdown_timeout = Duration::try_from_secs_f64(seconds).map_err(|_| error)?;
+        if !valid_idle_timeout(shutdown_timeout) {
+            return Err(error);
+        }
         let connection_idle_timeout = input
             .connection_idle_timeout
             .map(|value| {
@@ -94,6 +118,7 @@ impl TryFrom<CoreConfigInput> for CoreConfig {
         }
         Ok(Self {
             raise_on_error: input.raise_on_error,
+            shutdown_timeout,
             connection_idle_timeout,
             max_idle_connections,
             reuse_connections_across_runs,
@@ -105,6 +130,7 @@ impl Default for CoreConfig {
     fn default() -> Self {
         CoreConfig {
             raise_on_error: raise_on_error(),
+            shutdown_timeout: Duration::from_secs(30),
             connection_idle_timeout: None,
             max_idle_connections: None,
             reuse_connections_across_runs: false,
@@ -113,6 +139,12 @@ impl Default for CoreConfig {
 }
 
 impl CoreConfig {
+    /// Total observation interval for explicit high-level shutdown; defaults to 30 seconds.
+    /// This is independent of the runner's ordinary end-of-run cleanup timeout.
+    pub fn shutdown_timeout(&self) -> Duration {
+        self.shutdown_timeout
+    }
+
     /// Create a builder with disabled idle expiry and no idle count limit.
     pub fn builder() -> CoreConfigBuilder {
         CoreConfigBuilder::default()
@@ -147,12 +179,26 @@ impl CoreConfig {
 #[derive(Default)]
 pub struct CoreConfigBuilder {
     raise_on_error: Option<bool>,
+    shutdown_timeout: Option<Duration>,
     connection_idle_timeout: Option<Duration>,
     max_idle_connections: Option<usize>,
     reuse_connections_across_runs: bool,
 }
 
 impl CoreConfigBuilder {
+    /// Set the total explicit shutdown observation interval.
+    ///
+    /// # Panics
+    /// Panics for zero or a duration unrepresentable by the runtime clock.
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        assert!(
+            valid_idle_timeout(timeout),
+            "shutdown_timeout must be positive and representable by the runtime clock"
+        );
+        self.shutdown_timeout = Some(timeout);
+        self
+    }
+
     /// Configure whether task execution should raise when errors occur.
     pub fn raise_on_error(mut self, raise_on_error: bool) -> Self {
         self.raise_on_error = Some(raise_on_error);
@@ -196,6 +242,7 @@ impl CoreConfigBuilder {
         );
         CoreConfig {
             raise_on_error: self.raise_on_error.unwrap_or_else(raise_on_error),
+            shutdown_timeout: self.shutdown_timeout.unwrap_or(Duration::from_secs(30)),
             connection_idle_timeout: self.connection_idle_timeout,
             max_idle_connections: self.max_idle_connections,
             reuse_connections_across_runs: self.reuse_connections_across_runs,

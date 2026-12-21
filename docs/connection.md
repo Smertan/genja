@@ -571,8 +571,8 @@ See [Inspect Results](tasks.md#inspect-results) for access in each API.
 
 Dropping a running invocation requests cleanup without waiting. Connections with
 admitted work stay unavailable to new work while closure waits for that usage to
-end. Process termination cannot guarantee cleanup. Manager-wide shutdown requests
-use the low-level pool API below; applications own process signal handling.
+end. Process termination cannot guarantee cleanup. Use explicit manager-wide
+shutdown to observe pending work; applications own process signal handling.
 
 ### Low-Level Admission Control
 
@@ -620,6 +620,19 @@ leases remain usable while their work drains. Closing waits for the final lease
 and admitted operation; active work is not forcibly terminated. Other runtime
 views of the same manager share the shutdown state.
 
+The runtime methods use `core.shutdown_timeout`, which defaults to 30 seconds.
+A per-call override takes precedence. The first request, including a low-level
+pool request, fixes one deadline for the shared manager; repeated calls do not
+extend it or repeat closure. This setting is independent of `runner.cleanup_timeout`.
+See [Shutdown Configuration](settings.md#shutdown-configuration).
+
+Shutdown returns its report even when work remains pending or closure fails.
+Invalid arguments or failure to initialize shutdown produce an API error.
+Reports are immutable observations: completion after the boundary does not
+rewrite an earlier report. Cancelling an observer leaves already-started
+manager-owned cleanup running. Shutdown is irreversible; create an independent
+runtime for new work after shutdown.
+
 The shutdown interval covers waiting for pending tasks, connection setup, and
 connection closure together. It is one total observation budget, not a separate
 wait per task, host, or cleanup stage. Shutdown returns earlier when all tracked
@@ -638,9 +651,11 @@ bodies or Python coroutine work that outlives a cancelled caller.
 
 === ":fontawesome-brands-rust: Rust"
 
-    The low-level API returns an independently owned observer.
-    `request_shutdown(timeout)` requires an explicit duration and has no default
-    shutdown timeout. It does not read `runner.cleanup_timeout`.
+    `genja.shutdown()?` and `genja.shutdown_async().await?` use the configured
+    timeout. Use `shutdown_with_timeout(duration)` or
+    `shutdown_with_timeout_async(duration).await` for an override. The return type
+    is `ConnectionShutdownReport`; check `is_successful()` for confirmed local
+    cleanup and empty pending-work lists. Use async methods inside Tokio.
 
     This example launches a two-minute task on one host, then requests shutdown
     30 seconds later. The task invocation and shutdown share the same managed
@@ -671,16 +686,13 @@ bodies or Python coroutine work that outlives a cancelled caller.
         let mut hosts = Hosts::new();
         hosts.add_host("router1", Host::builder().hostname("192.0.2.1").build());
         let genja = Genja::from_inventory(Inventory::builder().hosts(hosts).build());
-        let pool = genja.inventory()?.managed_connections().clone();
-
         let task_runtime = genja.clone();
         let invocation = tokio::spawn(async move {
             task_runtime.run_task_async(SlowTask, 0).await
         });
 
         tokio::time::sleep(Duration::from_secs(30)).await;
-        let shutdown = pool.request_shutdown(Duration::from_secs(5))?;
-        let report = shutdown.wait().await;
+        let report = genja.shutdown_with_timeout_async(Duration::from_secs(5)).await?;
         println!("shutdown={} complete={}", report.shutdown_id, report.is_successful());
         println!("pending tasks: {:?}", report.pending_tasks);
 
@@ -701,12 +713,13 @@ bodies or Python coroutine work that outlives a cancelled caller.
     The runnable example is `genja/examples/shutdown_observation.rs`.
 
     Choose a longer duration when shutdown should wait longer for active tasks
-    and subsequent connection closure. An application can explicitly pass
-    `genja.settings().runner().cleanup_timeout()` if it wants to reuse that
-    configured value; this is an application choice, not an automatic setting
-    of `request_shutdown`.
+    and subsequent connection closure.
 
-    `snapshot()` returns `None` until observation finishes, then the same report
+    Low-level callers can use
+    `genja.inventory()?.managed_connections().request_shutdown(timeout)?` to get
+    an independently owned observer. This pool API requires an explicit duration
+    and does not read settings. Its `snapshot()` returns `None` until observation
+    finishes, then the same report
     as `wait()`. A second `request_shutdown(...)` joins the first operation;
     it does not extend its deadline or repeat backend closes. Dropping a waiter
     leaves owned cleanup running. Request creation can return `ConnectionOpenError`
@@ -715,9 +728,73 @@ bodies or Python coroutine work that outlives a cancelled caller.
 
 === ":fontawesome-brands-python: Python"
 
-    Task execution uses the same manager state and actual-work tracking as the
-    Rust runtime. The low-level shutdown request is exposed on the Rust managed
-    pool; there is no separate Python pool observer API.
+    `runtime.shutdown()` blocks while observing cleanup and releases the GIL.
+    `await runtime.shutdown_async()` observes it without blocking the asyncio
+    loop. Both accept a positive seconds override, such as `timeout=180`;
+    `None` uses the configured timeout. The synchronous method raises `ValueError`
+    inside a running asyncio loop; use the async method there.
+
+    Both methods return a dictionary with `shutdown_id`, `entries`,
+    `pending_tasks`, `pending_openings`, and `elapsed_seconds`. Local shutdown
+    succeeds when both pending lists are empty and every entry has disposition
+    `closed`. An empty manager has no entries and can complete successfully.
+
+    **Ctrl-C with an application-owned event loop (Python 3.10+)**
+
+    Run this standalone application on the main thread. It owns the event loop
+    and catches `KeyboardInterrupt` outside `run_until_complete()`. The `finally`
+    block resumes the same loop to observe shutdown after normal completion,
+    an execution error, or Ctrl-C.
+
+    ```python
+    import asyncio
+    from genja import Genja
+    from genja.task import Host, TaskSuccessResult, task
+
+    @task(name="slow_task")
+    class SlowTask:
+        async def start_async(self, task, host, context):
+            await asyncio.sleep(120)
+            return TaskSuccessResult()
+
+    runtime = Genja.from_hosts({"router1": Host(hostname="192.0.2.1")})
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    invocation = loop.create_task(runtime.run_task_async(SlowTask))
+
+    try:
+        run = loop.run_until_complete(invocation)
+        print(run.task_results[0].host_summary())
+    except KeyboardInterrupt:
+        print("Ctrl-C received. Shutting down...")
+    finally:
+        report = loop.run_until_complete(
+            runtime.shutdown_async(timeout=180)
+        )
+        print("pending tasks:", report["pending_tasks"])
+        print("pending openings:", report["pending_openings"])
+        print("connection cleanup:", report["entries"])
+
+        loop.close()
+        asyncio.set_event_loop(None)
+    ```
+
+    The first Ctrl-C interrupts `run_until_complete()` and enters the `except`
+    block. It does not automatically cancel the submitted invocation. The
+    `finally` block then runs the loop again, allowing admitted work to continue
+    while shutdown stops further admission and observes cleanup. The 180-second
+    interval starts when shutdown is requested, not when the task starts.
+
+    This application chooses to close its loop after the bounded observation.
+    If work is still pending, closing the loop prevents its Python coroutines
+    from finishing; complete cleanup is not guaranteed. A second Ctrl-C can
+    interrupt cleanup. Inspect the report before deciding whether an application
+    should exit or keep its loop alive longer. Repeating shutdown returns the
+    same report and does not extend its deadline.
+
+    This example owns the loop directly. An application already running inside
+    an asyncio loop awaits `shutdown_async()` on that loop instead. Genja does
+    not install process-wide signal handlers.
 
 The shutdown report has a separate shape from invocation results:
 
@@ -729,12 +806,36 @@ The shutdown report has a separate shape from invocation results:
 | `pending_openings` | Setup operations still owning opening, acceptance, or cleanup work; each item contains `hostname` and `plugin_name`. |
 | `elapsed_seconds` | Total shutdown observation time. |
 
+For a task still running after a five-second shutdown interval, a report can contain:
+
+```json
+{
+  "shutdown_id": 42,
+  "entries": [],
+  "pending_tasks": [{"hostname": "router1", "task_name": "slow_task"}],
+  "pending_openings": [],
+  "elapsed_seconds": 5.001
+}
+```
+
+The identifier and elapsed time are illustrative. `pending_tasks` covers admitted
+task-host execution, including setup, checks, attempts, verification, and actual
+worker or coroutine work that outlives its caller. `pending_openings` covers
+connection access waits, opening/authentication, acceptance, and interrupted
+opening cleanup. The same execution can appear in both lists while setup is
+unfinished. Queued tasks that were never admitted are skipped and do not appear
+in either list.
+
 The report is successful only when required local cleanup is confirmed and both
 pending-work lists are empty. Its entries can include failed initial openings
 without a managed generation. Existing task-timeout and opening cleanup budgets
 receive no fresh close-observation interval. After the deadline, deferred or
 unconfirmed work remains owned, and closure follows actual usage release. Late
 completion does not rewrite the report returned to earlier observers.
+Empty pending lists establish that tracked admitted work has finished; they do
+not establish that every scheduled task ran or passed. Connection closure is
+reported separately in `entries`, and an invocation may still be finalizing its
+results after task work has drained.
 
 ## Runtime Context
 

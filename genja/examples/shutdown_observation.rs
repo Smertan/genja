@@ -24,15 +24,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut hosts = Hosts::new();
     hosts.add_host("router1", Host::builder().hostname("192.0.2.1").build());
     let genja = Genja::from_inventory(Inventory::builder().hosts(hosts).build());
-    let pool = genja.inventory()?.managed_connections().clone();
 
     let task_runtime = genja.clone();
     let invocation = tokio::spawn(async move { task_runtime.run_task_async(SlowTask, 0).await });
 
     // Request shutdown thirty seconds after launching the invocation.
     tokio::time::sleep(Duration::from_secs(30)).await;
-    let shutdown = pool.request_shutdown(Duration::from_secs(5))?;
-    let report = shutdown.wait().await;
+    let report = genja
+        .shutdown_with_timeout_async(Duration::from_secs(5))
+        .await?;
     println!(
         "shutdown={} complete={}",
         report.shutdown_id,
