@@ -22,7 +22,8 @@ Python tests. Phase 5.3.1 shared shutdown admission and phase 5.3.2 manager-owne
 bounded draining are implemented and validated, including maintainer-run Python
 tests. Phase 5.3.3 high-level shutdown APIs and the separate shutdown timeout are
 implemented and validated, including maintainer-run Python tests.
-Python context exit remains phase 5.4.
+Phase 5.4 Python context exit and shared shutdown INFO summaries are implemented
+and validated, including maintainer-run Python tests.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -379,6 +380,44 @@ remain separate from low-level draining.
 Python context exit always attempts cleanup. With an active body exception,
 preserve that exception and attach cleanup diagnostics; do not suppress it or
 replace it. Without a body exception, failed cleanup raises a cleanup error.
+The single manager-owned shutdown observer emits one INFO summary through
+`genja::cleanup` before publishing its final report. It includes `shutdown_id`,
+`total`, `closed`, `failed`, `unconfirmed`, `deferred`, `pending_tasks`,
+`pending_openings`, and `elapsed_seconds` rounded to six places in the log.
+It logs empty and incomplete reports, independently of caller cancellation.
+Repeated explicit shutdown, context exit, filtered views, and low-level observers
+share that message without repeating it. Initialization failure has no final
+report or completion summary. Parameters and backend error text are excluded;
+existing close warnings retain their separate per-operation meaning.
+Phase 5.4 implements `Genja.__enter__`/`__exit__` and
+`__aenter__`/`__aexit__`. Entry returns the same Python object, rejects stopped
+managers, and rejects synchronous entry inside an asyncio loop. Entry reserves no
+task work or connection lease. Contexts are manager owners, not reference-counted
+nested scopes: an inner scope or filtered view shuts down the same manager.
+Exit uses `core.shutdown_timeout` and the existing first-request deadline; an
+earlier explicit shutdown override remains authoritative.
+
+`genja.CleanupError`, implemented in the typed pure-Python `genja.lifecycle`
+module, exposes `shutdown_report` and `cleanup_error`. Direct shutdown keeps its
+report-returning contract. Normal incomplete context exit raises this error;
+observer initialization failures preserve their API exception as its cause.
+With an active body exception, exit attaches `genja_shutdown_report` and
+`genja_cleanup_error`, returning false so the original object, cause, and partial
+run results remain primary. Diagnostic attributes work on Python 3.10; Python
+3.11+ also receives an exception note for incomplete cleanup. Rejected attribute
+or note attachment emits a fixed warning without replacing the original error.
+Exception identity is preserved at context exit. Python 3.10's task result
+retrieval can reconstruct `CancelledError`, linking the annotated original through
+`__context__`; guides and regressions distinguish that asyncio task boundary
+from Genja context exit rather than assuming cancellation messages or attributes
+are copied onto the replacement.
+
+Async exit owns one shielded Python observer task. Further owner cancellation
+does not cancel this observer or restart the manager deadline. It completes
+bounded observation before re-propagating the original body exception. If
+cancellation first arrives during normal exit, its first exception is preserved
+and re-raised with diagnostics after observation. Application-owned signals,
+event-loop teardown, and forced process termination remain separate concerns.
 Dropping an invocation releases ownership and schedules eligible cleanup; only an
 explicitly awaited finalization can report observed completion. `Drop` must not
 block, start a nested runtime, or promise cleanup after interpreter/runtime exit.
@@ -472,7 +511,8 @@ Document device-side session timeouts as a separate operational safeguard.
        Implemented and validated, including maintainer-run Python tests.
      - 5.3.3: public Rust/Python shutdown integration, regressions, and guides.
        Implemented and validated, including maintainer-run Python tests.
-   - 5.4: Python synchronous/asynchronous context management.
+   - 5.4: Python synchronous/asynchronous context management and shared shutdown
+     INFO summaries. Implemented and validated, including maintainer-run Python tests.
    - 5.5: graceful interruption and process-termination documentation.
    - 5.6: end-to-end lifecycle regressions and documentation review.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
@@ -774,3 +814,25 @@ entries as behavior lands; do not publish proposed settings as working features.
   Python binding build/type checks, lint, stub/docstring checks, and documentation
   build pass. The maintainer confirmed `pdm run test` and `pdm run test-rust` both
   passed against the high-level shutdown integration.
+
+### Phase 5.4 validation
+
+- Python synchronous and asynchronous contexts return the same runtime and
+  observe manager-wide shutdown on exit. Entry rejects stopped managers and
+  rejects synchronous use inside a running asyncio loop.
+- Workflow regressions cover retained sessions, filtered and nested views,
+  repeated exit, failed cleanup, existing `RunError` results, body exception
+  identity/cause, restricted diagnostic attributes, and cancelled bodies.
+- Cancellation-during-exit regressions retain the first cancellation or original
+  body error, observe one bounded report, and keep pending work protected.
+  Cleanup-initialization regressions preserve the underlying API error.
+  Python 3.10 cancellation regressions verify identity at context exit and
+  diagnostic access through the exception chain after task-result reconstruction.
+- Shared shutdown logging regressions cover empty, closed, failed, and deferred
+  observations, exact report correlation, repeated requests, and exclusion of
+  credential/backend text. Python context regressions also assert one INFO
+  summary through synchronous/asynchronous exit and cancellation.
+- Workspace Rust tests, base-crate check, formatting, full workspace clippy,
+  binding build/type checks, lifecycle implementation typing, Python lint,
+  stub/docstring checks, and documentation build pass. The maintainer confirmed
+  `pdm run test` and `pdm run test-rust` both passed against these changes.

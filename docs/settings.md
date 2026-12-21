@@ -391,6 +391,10 @@ for pending-work definitions and report examples.
     the configured value; it does not request an unlimited wait.
     `CoreConfig(shutdown_timeout=None)` uses the 30-second built-in default.
 
+    Synchronous and asynchronous runtime contexts also use this setting on exit.
+    See [Runtime Context Managers](connection.md#runtime-context-managers) for
+    cleanup errors, exception diagnostics, and cancellation behavior.
+
 ### Connection Retention Configuration
 
 `core.connection_idle_timeout` sets how long a managed connection can remain idle

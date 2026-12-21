@@ -11,6 +11,10 @@ Changed packages:
 
 ### Added
 
+- Manager shutdown emits one INFO summary correlated by `shutdown_id`, with connection dispositions, pending task/setup counts, and elapsed observation seconds. Explicit Rust/Python shutdown, low-level pool observers, and Python context exit share the same message, including incomplete cleanup and cancelled waiters; repeated calls do not duplicate it. Refs: #178
+
+- Python runtimes support `with` and `async with` to observe manager-wide shutdown on context exit using `core.shutdown_timeout`. Normal exit raises `CleanupError` with `shutdown_report` when cleanup is incomplete; active body exceptions remain primary and receive `genja_shutdown_report` and `genja_cleanup_error` diagnostics where permitted. Async exit protects shutdown observation from repeated cancellation without extending the manager deadline. Filtered views share shutdown, and stopped managers reject context entry. Refs: #178
+
 - Rust and Python runtimes expose `shutdown()` and `shutdown_async()` to stop shared manager admission and return a bounded shutdown report, including unfinished work and failed closure. `core.shutdown_timeout` defaults to 30 seconds independently of `runner.cleanup_timeout`; override it with Rust `shutdown_with_timeout`/`shutdown_with_timeout_async` or Python `timeout=`. The first request fixes the shared deadline and immutable report, including through filtered views; cancelling a waiter does not cancel manager-owned cleanup. The connection guide demonstrates Python Ctrl-C handling with an application-owned event loop and bounded shutdown observation. Refs: #178
 
 - Managed pools provide a manager-owned `request_shutdown(timeout)` operation that stops admission and idle maintenance, retires retained sessions, and observes actual task/setup work within one total interval. Repeated requests share the first deadline and immutable `ConnectionShutdownReport`; unfinished work and opening cleanup remain tracked after caller cancellation. Queued hosts, subtasks, later roots, retries, and fresh-session attempts stop at shared admission boundaries, including connection-free work. Refs: #178

@@ -628,6 +628,9 @@ See [Shutdown Configuration](settings.md#shutdown-configuration).
 
 Shutdown returns its report even when work remains pending or closure fails.
 Invalid arguments or failure to initialize shutdown produce an API error.
+The manager emits one INFO shutdown summary with the report's identifier,
+connection counts, pending-work counts, and elapsed observation time. Repeated
+observers do not duplicate it. See [Shutdown Logs](logging-troubleshooting.md#shutdown-logs).
 Reports are immutable observations: completion after the boundary does not
 rewrite an earlier report. Cancelling an observer leaves already-started
 manager-owned cleanup running. Shutdown is irreversible; create an independent
@@ -836,6 +839,134 @@ Empty pending lists establish that tracked admitted work has finished; they do
 not establish that every scheduled task ran or passed. Connection closure is
 reported separately in `entries`, and an invocation may still be finalizing its
 results after task work has drained.
+
+### Runtime Context Managers
+
+A runtime scope can own the whole workflow, including several task invocations.
+Ending that scope shuts down the shared manager. It stops further admission and
+observes retained connections and admitted work within the configured shutdown
+interval. Individual invocations still perform their ordinary run finalization.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    Rust applications explicitly call `shutdown()` or await `shutdown_async()`,
+    as shown above. Dropping a runtime does not observe completed cleanup.
+
+=== ":fontawesome-brands-python: Python"
+
+    `with runtime` and `async with runtime` return that same runtime instance.
+    Exit calls shutdown using `core.shutdown_timeout`, including when the body
+    raises an exception. Configure that setting before entering the context;
+    call explicit shutdown inside the scope if its first request needs a
+    per-call override.
+
+    **Synchronous workflow**
+
+    Use your application's task class in place of `ShowVersion`:
+
+    ```python
+    from genja import CleanupError, CoreConfig, Genja, Settings
+    from genja.task import Host
+    from my_tasks import ShowVersion
+
+    hosts = {"router1": Host(hostname="192.0.2.1")}
+    settings = Settings(core=CoreConfig(shutdown_timeout=180))
+
+    try:
+        with Genja.from_hosts(hosts, settings=settings) as runtime:
+            run = runtime.run_task(ShowVersion)
+            print(run.task_results[0].host_summary())
+    except CleanupError as error:
+        print("Context cleanup incomplete:", error.shutdown_report)
+    ```
+
+    **Asynchronous workflow**
+
+    Using the task, hosts, and settings above, construct a new runtime for this
+    independent workflow:
+
+    ```python
+    import asyncio
+
+    async def main():
+        try:
+            async with Genja.from_hosts(hosts, settings=settings) as runtime:
+                run = await runtime.run_task_async(ShowVersion)
+                print(run.task_results[0].host_summary())
+        except CleanupError as error:
+            print("Context cleanup incomplete:", error.shutdown_report)
+
+    asyncio.run(main())
+    ```
+
+    Inside a running asyncio loop, use `async with`; synchronous entry raises
+    `ValueError` before entering the body. A stopped manager rejects either
+    form of entry. Contexts do not reopen admission after exit.
+
+    Put the context around the outer workflow. Exiting any context, including
+    one on a filtered view or an inner nested scope, shuts down its shared
+    manager. Contexts do not count nested scopes to prolong the manager's lifetime.
+    Explicit shutdown followed by context exit observes the same frozen report
+    without repeating backend closure or granting another interval.
+
+    **Cleanup errors and body exceptions**
+
+    An incomplete shutdown on normal exit raises `genja.CleanupError`, also
+    available from `genja.lifecycle`. This is separate from `RunError`, which
+    preserves an invocation's results. Direct `shutdown()` and `shutdown_async()`
+    return incomplete reports without raising this context-cleanup error.
+    Context exit uses the same INFO shutdown summary as explicit shutdown; it
+    does not emit an additional completion message. The summary is available
+    before exit raises a cleanup error or re-propagates a body exception.
+
+    | Diagnostic | Meaning |
+    | --- | --- |
+    | `CleanupError.shutdown_report` | Frozen shutdown report; `None` if observation could not be initialized. |
+    | `CleanupError.cleanup_error` | Underlying shutdown API exception, if any; backend close failures stay in the report. |
+    | `body_error.genja_shutdown_report` | Shutdown report attached to the original body exception, including successful cleanup. |
+    | `body_error.genja_cleanup_error` | Attached `CleanupError` for incomplete cleanup, or `None` on success. |
+
+    If the body raises, its original exception object, cause, and execution
+    results remain primary. Exit does not replace it with `CleanupError` or
+    suppress it. For example:
+
+    ```python
+    try:
+        with Genja.from_hosts(hosts, settings=settings) as runtime:
+            raise ValueError("workflow failed")
+    except ValueError as error:
+        print("Original error:", error)
+        print("Shutdown:", getattr(error, "genja_shutdown_report", None))
+        print("Cleanup error:", getattr(error, "genja_cleanup_error", None))
+    ```
+
+    Exception attributes work on Python 3.10 as well. On Python 3.11+, incomplete
+    cleanup also adds an exception note. If a custom exception rejects diagnostic
+    attributes or notes, exit preserves it and logs that attachment failed.
+
+    Async exit also attempts cleanup when the body raises `CancelledError`.
+    Further cancellation requests during exit do not cancel its shutdown observer
+    or restart the deadline. The original body exception stays primary; if
+    cancellation first arrives during an otherwise normal exit, that cancellation
+    is re-raised after bounded observation with cleanup diagnostics attached.
+    Contexts do not install process-wide signal handlers. Closing the event loop
+    or forcing process termination can still abandon unfinished work.
+
+    Python 3.10 can create a new `CancelledError` when a caller retrieves a
+    cancelled task's result, including through `asyncio.wait_for()`. Genja
+    preserves and annotates the exception leaving the context; an outer task
+    observer may receive a replacement whose `__context__` chain contains that
+    original. Inspect diagnostics inside the context's coroutine, or follow the
+    exception chain when observing cancellation from another task:
+
+    ```python
+    def shutdown_report_from_exception(error):
+        while error is not None:
+            if hasattr(error, "genja_shutdown_report"):
+                return error.genja_shutdown_report
+            error = error.__context__
+        return None
+    ```
 
 ## Runtime Context
 

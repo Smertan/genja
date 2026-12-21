@@ -119,7 +119,10 @@ Rust returns the typed report and Python returns independent dictionaries;
 unfinished work and unsuccessful closure are report evidence, not API errors.
 Synchronous entry points reject an active async runtime/loop; Python releases the
 GIL while waiting. Python async cancellation does not own the manager observer.
-Context management and application-owned interrupt handling are separate work.
+Python context exit delegates to this same observer using configured shutdown
+settings. Its cancellation and exception-precedence contract lives in the
+cross-crate connection lifetime record. Application-owned interrupt handling
+remains separate work.
 
 `request_shutdown(timeout)` initializes one shared `ConnectionShutdown` observer
 under the admission mutex, alongside the irreversible stop. It snapshots current
@@ -152,6 +155,13 @@ global deadline. The separate `ConnectionShutdownReport` freezes connection
 entries, pending task identities, pending setup keys, shutdown identity, and total
 elapsed seconds. Subsequent backend completion and repeated observers do not
 rewrite it. Report success requires confirmed local closure and no pending work.
+
+The one owned observer logs a correlated INFO summary through `genja::cleanup`
+before publishing its frozen report, without holding admission or entry locks.
+Counts and elapsed observation time come from that snapshot. Repeated callers
+and cancelled waiters neither duplicate nor suppress the summary; this covers
+explicit high-level shutdown and Python context exit through the same operation.
+Backend error text and resolved parameters stay out of aggregate logs.
 
 ```mermaid
 flowchart TD

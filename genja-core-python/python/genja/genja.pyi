@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, ClassVar
+from typing import Any, Awaitable, Callable, ClassVar, Literal
+from types import TracebackType
 
 from .task import GenjaTaskProtocol
 from .connection import ConnectionKey
@@ -861,7 +862,41 @@ class Genja:
     selected runner, and the current host selection. Filtering and runner selection
     are immutable operations: they return a new runtime and leave the original
     runtime unchanged. Views share timeout cleanup guards and the connection cache.
+    Synchronous and asynchronous contexts shut down their shared manager on exit.
     """
+
+    def __enter__(self) -> Genja:
+        """Return this runtime; reject stopped managers and running asyncio loops."""
+        ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        """Observe shutdown using core.shutdown_timeout; never suppress body exceptions.
+
+        Normal incomplete exit raises CleanupError. Body exceptions retain their
+        identity and gain genja_shutdown_report and genja_cleanup_error diagnostics
+        where permitted. Exit affects all views of the shared manager.
+        """
+        ...
+    def __aenter__(self) -> Awaitable[Genja]:
+        """Return a coroutine entering this runtime; reject stopped managers."""
+        ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Awaitable[Literal[False]]:
+        """Return a coroutine observing bounded shutdown without suppressing body errors.
+
+        Cancellation does not reset the shared deadline or cancel cleanup observation.
+        Original exceptions remain primary with diagnostics. Without a body error,
+        incomplete exit raises CleanupError; cancellation during exit is preserved.
+        """
+        ...
 
     @staticmethod
     def builder(

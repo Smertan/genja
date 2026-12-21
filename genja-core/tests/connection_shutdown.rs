@@ -7,12 +7,31 @@ use genja_core::inventory::{
     ManagedConnectionPool, ResolvedConnectionParams, RunCleanupDisposition,
 };
 use genja_core::settings::CoreConfig;
+use log::{Level, Log, Metadata, Record};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, Once,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::{Semaphore, oneshot};
+
+struct ShutdownLogs(Mutex<Vec<(Level, String, String)>>);
+static LOGS: ShutdownLogs = ShutdownLogs(Mutex::new(Vec::new()));
+static INIT_LOGGER: Once = Once::new();
+
+impl Log for ShutdownLogs {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &Record<'_>) {
+        self.0.lock().unwrap().push((
+            record.level(),
+            record.target().into(),
+            record.args().to_string(),
+        ));
+    }
+    fn flush(&self) {}
+}
 
 #[derive(Debug)]
 struct Opening {
@@ -122,6 +141,91 @@ async fn until(mut ready: impl FnMut() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_logs_one_correlated_summary_for_empty_closed_failed_and_deferred_reports() {
+    INIT_LOGGER.call_once(|| {
+        log::set_logger(&LOGS).unwrap();
+        log::set_max_level(log::LevelFilter::Info);
+    });
+    for (open, fail, active) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let fixture = setup(CoreConfig::default(), false, fail);
+        let run = fixture.pool.begin_run().unwrap();
+        let mut parameters = params();
+        parameters.password = Some("secret-shutdown-credential".into());
+        let lease = if open {
+            fixture
+                .pool
+                .acquire(
+                    &ConnectionKey::new("router1", "ssh"),
+                    &parameters,
+                    &ConnectionOpenOptions::default(),
+                    &run,
+                )
+                .await
+                .unwrap()
+        } else {
+            None
+        };
+        let held = if active {
+            lease
+        } else {
+            drop(lease);
+            None
+        };
+        let task = active.then(|| fixture.pool.admit_task("held", "router1").unwrap());
+        let report = fixture
+            .pool
+            .request_shutdown(Duration::from_millis(40))
+            .unwrap()
+            .wait()
+            .await;
+        let repeated = fixture
+            .pool
+            .request_shutdown(Duration::from_secs(180))
+            .unwrap()
+            .wait()
+            .await;
+        assert_eq!(repeated.shutdown_id, report.shutdown_id);
+        let prefix = format!("finished shutdown: shutdown_id={} ", report.shutdown_id);
+        let records: Vec<_> = LOGS
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, message)| message.starts_with(&prefix))
+            .cloned()
+            .collect();
+        assert_eq!(records.len(), 1);
+        let (level, target, message) = &records[0];
+        assert_eq!(*level, Level::Info);
+        assert_eq!(target, "genja::cleanup");
+        for (name, count) in [
+            ("total", usize::from(open)),
+            ("closed", usize::from(open && !fail && !active)),
+            ("failed", usize::from(fail)),
+            ("unconfirmed", 0),
+            ("deferred", usize::from(active)),
+            ("pending_tasks", usize::from(active)),
+            ("pending_openings", 0),
+        ] {
+            assert!(message.contains(&format!("{name}={count} ")), "{message}");
+        }
+        assert!(message.ends_with(&format!("elapsed_seconds={:.6}", report.elapsed_seconds)));
+        assert!(!message.contains("secret-shutdown-credential"));
+        assert!(!message.contains("controlled shutdown close failure"));
+        drop(held);
+        drop(task);
+        if active {
+            until(|| fixture.closed.load(Ordering::SeqCst) == 1).await;
+        }
+    }
 }
 
 #[tokio::test]

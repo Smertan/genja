@@ -34,7 +34,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   task/setup accounting, and execution admission boundaries passed validation,
   including maintainer-run Python tests. Phase 5.3.3 high-level shutdown methods,
   the separate shutdown timeout, and API guides passed validation, including
-  maintainer-run Python tests. Python context management remains phase 5.4.
+  maintainer-run Python tests. Phase 5.4 Python context management, cleanup errors,
+  exception/cancellation diagnostics, and shared shutdown INFO summaries passed
+  validation, including maintainer-run Python tests.
 
 Crate-specific records remain beside their code:
 

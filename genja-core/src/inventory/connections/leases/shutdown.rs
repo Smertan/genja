@@ -1,4 +1,6 @@
 //! Manager-owned bounded draining, including setup workers outside their waiters.
+//! The single observer logs its frozen summary before publishing the report;
+//! repeated requests and cancelled waiters do not duplicate or suppress that log.
 
 use super::super::{
     ConnectionCleanupBudget, ConnectionCloseState, RunCleanupDisposition, RunCleanupEntry,
@@ -44,6 +46,24 @@ impl ConnectionShutdownReport {
                 .iter()
                 .all(|entry| entry.disposition == RunCleanupDisposition::Closed)
     }
+}
+
+/// Emit aggregate observation counts without parameters or backend diagnostics.
+fn log_shutdown_report(report: &ConnectionShutdownReport) {
+    let (mut closed, mut failed, mut unconfirmed, mut deferred) = (0, 0, 0, 0);
+    for entry in &report.entries {
+        match entry.disposition {
+            RunCleanupDisposition::Closed => closed += 1,
+            RunCleanupDisposition::Failed => failed += 1,
+            RunCleanupDisposition::Unconfirmed => unconfirmed += 1,
+            RunCleanupDisposition::Deferred => deferred += 1,
+            RunCleanupDisposition::Shared | RunCleanupDisposition::Retained => {}
+        }
+    }
+    log::info!(target: "genja::cleanup",
+        "finished shutdown: shutdown_id={} total={} closed={} failed={} unconfirmed={} deferred={} pending_tasks={} pending_openings={} elapsed_seconds={:.6}",
+        report.shutdown_id, report.entries.len(), closed, failed, unconfirmed, deferred,
+        report.pending_tasks.len(), report.pending_openings.len(), report.elapsed_seconds);
 }
 
 #[derive(Debug)]
@@ -318,13 +338,17 @@ impl ConnectionShutdown {
                 });
                 pending_tasks
                     .sort_by(|a, b| (&a.hostname, &a.task_name).cmp(&(&b.hostname, &b.task_name)));
-                let _ = self.0.report.set(ConnectionShutdownReport {
+                let report = ConnectionShutdownReport {
                     shutdown_id: self.0.id,
                     entries: observations,
                     pending_tasks,
                     pending_openings,
                     elapsed_seconds: self.0.started.elapsed().as_secs_f64(),
-                });
+                };
+                // This operation has one owned observer. Log before publication so
+                // waiters can inspect the summary as soon as they receive the report.
+                log_shutdown_report(&report);
+                let _ = self.0.report.set(report);
                 self.0.changed.notify_waiters();
                 return;
             }

@@ -1,5 +1,8 @@
 """Python bindings for Genja core.
 
+Runtime contexts observe shared-manager shutdown on exit. ``CleanupError``
+reports incomplete context cleanup when no body exception is active.
+
 Task authoring helpers live in ``genja.task``. They are re-exported here
 for compatibility, but new code should prefer:
 
@@ -12,6 +15,7 @@ for compatibility, but new code should prefer:
     )
 """
 
+from .lifecycle import CleanupError
 from .genja import (
     CoreConfig,
     Genja,
@@ -99,6 +103,7 @@ assert PluginManager is _CorePluginManager
 assert Settings is _CoreSettings
 
 __all__ = [
+    "CleanupError",
     "ConnectionFailureKind",
     "ConnectionOpenError",
     "HostTaskResult",

@@ -414,6 +414,9 @@ use crate::task::{self, PyRunResults};
 /// This class provides the main interface for executing tasks and managing inventory
 /// in Python applications. It wraps the core Rust `RuntimeGenja` implementation and
 /// exposes its functionality through Python-friendly methods.
+/// Synchronous and asynchronous contexts observe manager-wide shutdown on exit,
+/// using `core.shutdown_timeout`. Body exceptions remain primary with cleanup
+/// diagnostics; normal incomplete exit raises Python `CleanupError`.
 ///
 /// # Creation Methods
 ///
@@ -463,6 +466,73 @@ pub struct PyGenja {
 
 #[pymethods]
 impl PyGenja {
+    /// Validate context entry without reserving task work or a connection lease.
+    fn _context_enter_native(&self, py: Python<'_>, asynchronous: bool) -> PyResult<()> {
+        if !asynchronous
+            && PyModule::import(py, "asyncio")?
+                .call_method0("get_running_loop")
+                .is_ok()
+        {
+            return Err(PyValueError::new_err(
+                "use async with Genja inside a running asyncio loop",
+            ));
+        }
+        let inventory = self
+            .inner
+            .inventory()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if inventory.managed_connections().is_shutting_down() {
+            return Err(PyValueError::new_err(
+                "cannot enter a Genja context after manager admission has stopped",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enter a synchronous runtime context, returning this instance.
+    /// Exit shuts down the shared manager using `core.shutdown_timeout`.
+    /// Entry rejects stopped managers and running asyncio loops.
+    fn __enter__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_enter")?;
+        Ok(helper.call1((slf.into_pyobject(py)?,))?.unbind())
+    }
+
+    /// Observe shutdown on synchronous context exit without suppressing body errors.
+    /// Normal exit raises `CleanupError` if cleanup is incomplete. A body exception
+    /// gains `genja_shutdown_report` and `genja_cleanup_error` when permitted.
+    fn __exit__(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        _exc_type: Bound<'_, PyAny>,
+        exception: Option<Bound<'_, PyAny>>,
+        _traceback: Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_exit")?;
+        helper.call1((slf.into_pyobject(py)?, exception))?.extract()
+    }
+
+    /// Return a coroutine entering this runtime's asynchronous context.
+    /// The awaited result is this instance; stopped managers reject entry.
+    fn __aenter__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_enter_async")?;
+        Ok(helper.call1((slf.into_pyobject(py)?,))?.unbind())
+    }
+
+    /// Return a coroutine observing bounded shutdown on async context exit.
+    /// Owner cancellation does not cancel its shutdown observer or reset the deadline.
+    /// Body exceptions stay primary with diagnostics; normal incomplete exit
+    /// raises `CleanupError`. This method never suppresses body exceptions.
+    fn __aexit__(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        _exc_type: Bound<'_, PyAny>,
+        exception: Option<Bound<'_, PyAny>>,
+        _traceback: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_exit_async")?;
+        Ok(helper.call1((slf.into_pyobject(py)?, exception))?.unbind())
+    }
+
     /// Stop admission and observe manager-wide shutdown, returning a report dictionary.
     /// `timeout=None` uses `core.shutdown_timeout` (30 seconds by default); an override
     /// must be positive finite seconds. Pending work is reported without raising.
