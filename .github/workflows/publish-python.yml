@@ -246,9 +246,15 @@ jobs:
               "tests",
           )
           test_root = tempfile.mkdtemp(prefix="genja-wheel-tests-")
-          tests = os.path.join(test_root, "tests")
+          # Keep repository-relative example lookups valid without copying the
+          # genja package sources over the installed wheel.
+          tests = os.path.join(test_root, "genja-core-python", "python", "tests")
           shutil.copytree(source_tests, tests)
-          os.chdir(test_root)
+          example_path = os.path.join("genja", "examples", "python", "shutdown_observation.py")
+          example = os.path.join(test_root, example_path)
+          os.makedirs(os.path.dirname(example), exist_ok=True)
+          shutil.copy2(os.path.join(os.environ["GITHUB_WORKSPACE"], example_path), example)
+          os.chdir(os.path.dirname(tests))
           subprocess.run([sys.executable, "-m", "pytest", "-v", tests], check=True)
           PY
 
