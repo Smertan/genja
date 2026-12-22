@@ -25,7 +25,15 @@ class ApplicationProcess:
             source + os.pathsep + environment.get("PYTHONPATH", "")
         )
         self.process = subprocess.Popen(
-            [sys.executable, "-u", "-m", "tests.fixtures.shutdown_application", mode],
+            [
+                sys.executable,
+                "-X",
+                "faulthandler",
+                "-u",
+                "-m",
+                "tests.fixtures.shutdown_application",
+                mode,
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -68,6 +76,14 @@ class ApplicationProcess:
         assert not self.stderr_reader.is_alive()
         while not self.lines.empty():
             self.output.append(self.lines.get_nowait())
+        if status < 0 and status != -signal.SIGKILL:
+            output = "\n".join(self.output)
+            errors = "".join(self.errors)
+            pytest.fail(
+                f"application terminated by signal {-status}\n"
+                f"stdout:\n{output}\nstderr:\n{errors}",
+                pytrace=False,
+            )
         return status
 
     def report(self):
