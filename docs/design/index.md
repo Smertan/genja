@@ -42,6 +42,8 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   variants and maintainer-run Python tests.
   Phase 5.6 integrated lifecycle acceptance coverage and documentation review are
   implemented and validated, including maintainer-run Python tests.
+  Phase 6 final guide, migration, and binding review is complete, including local
+  release-readiness checks. All implementation phases are complete.
 
 Crate-specific records remain beside their code:
 

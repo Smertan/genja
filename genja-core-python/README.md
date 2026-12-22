@@ -70,23 +70,29 @@ class BackupTask:
         )
 
 
-genja = genja.Genja.from_hosts({
+runtime = genja.Genja.from_hosts({
     "router1": {"hostname": "10.0.0.1", "platform": "ios"},
     "router2": {"hostname": "10.0.0.2", "platform": "nxos"},
 }).with_runner("serial")
 
-results = (genja.run_task(BackupTask)).task_results[0]
+run = runtime.run_task(BackupTask)
+results = run.task_results[0]
 print(results.to_dict())
+print(run.cleanup_summary())
 
 tasks = genja.Tasks()
 tasks.add_task(BackupTask)
 
-all_results = (genja.run_tasks(tasks)).task_results
-print([result.task_name for result in all_results])
+run = runtime.run_tasks(tasks)
+print([result.task_name for result in run.task_results])
+print(run.cleanup_details())
 ```
 
 `results.to_dict()` returns per-host task results with an `outcome` payload and
 separate `execution_metadata` for host timing and retry attempt information.
+Each invocation returns `RunResults` with ordered `task_results` and one immutable
+`cleanup` report. Keep that wrapper to inspect `cleanup_summary()` and
+`cleanup_details()`, including when a `RunError` exposes it as `error.run_results`.
 
 `TaskRuntimeContext` exposes the 1-based retry attempt through
 `context.current_attempt` and the resolved connection through
@@ -112,7 +118,7 @@ class BackupTaskAsync:
         connection = context.connection()
         command_output = None
         if connection is not None:
-            command_output = await connection.execute_command("show running-config")
+            command_output = await connection.execute_command_async("show running-config")
 
         return TaskSuccessResult(
             summary=f"backed up {host.hostname}",
@@ -125,8 +131,10 @@ async def main() -> None:
         "router1": {"hostname": "10.0.0.1", "platform": "ios"},
     }).with_runner("serial")
 
-    results = (await runtime.run_task_async(BackupTaskAsync)).task_results[0]
+    run = await runtime.run_task_async(BackupTaskAsync)
+    results = run.task_results[0]
     print(results.to_dict())
+    print(run.cleanup_summary())
 
 
 asyncio.run(main())
@@ -136,6 +144,15 @@ Use `run_task_async(...)` and `run_tasks_async(...)` when composing Genja with
 `asyncio.gather(...)` or other async application code. The synchronous
 `run_task(...)` and `run_tasks(...)` entrypoints remain available for scripts
 and non-async callers.
+
+Managed connections are reused within an invocation and close at its end by
+default. Idle expiry and an idle count limit are disabled by default; optional
+cross-run retention requires a positive idle timeout and a persistent supported
+runtime. Keep backend-required event loops alive through cleanup. Use
+`shutdown()` or `await shutdown_async()` to stop shared admission and observe
+pending work, or use `with runtime` / `async with runtime` for shutdown on exit.
+See the [connection guide](../docs/connection.md#managed-connection-lifecycle)
+for retention settings, cleanup failures, context exit, and interrupt handling.
 
 Python task authoring rules:
 

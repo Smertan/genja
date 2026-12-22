@@ -213,7 +213,9 @@ hosts.add_host("router1", Host::builder().hostname("10.0.0.1").build());
 let inventory = Inventory::builder().hosts(hosts).build();
 let genja = Genja::builder(inventory).build()?;
 
-let results = genja.run_task(CheckConfig, 1)?.into_task_results().remove(0);
+let run = genja.run_task(CheckConfig, 1)?;
+let results = &run.task_results()[0];
+println!("cleanup: {:?}", run.cleanup_summary());
 
 let host_result = results.host_result("router1").unwrap();
 assert!(host_result.is_passed());
@@ -228,10 +230,11 @@ options:
 ```rust
 use genja::TaskRunOptions;
 
-let results = genja.run_task_with_options(
+let run = genja.run_task_with_options(
     CheckConfig,
     TaskRunOptions::new(1).with_dry_run(true),
-)?.into_task_results().remove(0);
+)?;
+let results = &run.task_results()[0];
 
 assert!(results.host_result("router1").unwrap().execution_metadata().dry_run());
 # Ok::<(), Box<dyn std::error::Error>>(())
@@ -274,11 +277,11 @@ use genja::Genja;
 #[tokio::main]
 async fn main() -> Result<(), genja::GenjaError> {
     let genja = Genja::from_settings_file("settings.yaml")?;
-    let results = genja
-        .run_task_async(CheckConfig, 1)
-        .await?.into_task_results().remove(0);
+    let run = genja.run_task_async(CheckConfig, 1).await?;
+    let results = &run.task_results()[0];
 
     assert!(results.host_result("router1").unwrap().is_passed());
+    println!("cleanup: {:?}", run.cleanup_summary());
     Ok(())
 }
 ```
@@ -286,6 +289,20 @@ async fn main() -> Result<(), genja::GenjaError> {
 The sync wrappers `run_task(...)` and `run_tasks(...)` return an error when
 called from an active Tokio runtime. Use `run_task_async(...)` and
 `run_tasks_async(...)` in async contexts.
+
+Each invocation returns `RunResults` with ordered task trees and one immutable
+cleanup report. Keep this wrapper to inspect `cleanup_summary()` and
+`cleanup_details()`; `into_task_results()` consumes it and discards the cleanup
+report. On `GenjaError::Run(error)`, inspect the same wrapper through
+`error.results()`.
+
+Managed connections are reused within an invocation and close at its end by
+default. Idle expiry and an idle count limit are disabled by default; optional
+cross-run retention requires a positive idle timeout and a persistent supported
+Tokio runtime. Use `shutdown()` or `shutdown_async().await` to stop shared
+admission and observe pending work. See the
+[connection guide](../docs/connection.md#managed-connection-lifecycle) for
+retention settings, cleanup failures, and application-owned interrupt handling.
 
 ## Related Crates
 

@@ -30,6 +30,9 @@ are implemented and validated, including maintainer-run Python tests.
 Phase 5.6 integrated lifecycle acceptance coverage and documentation review are
 implemented and validated, including maintainer-run Python tests.
 
+Phase 6 final guide, migration, and binding review is complete, including local
+release-readiness validation. All implementation phases are complete.
+
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
 and [#177 managed opening](execution-policy-baseline.md#initial-connection-attempt-contract-for-177).
@@ -342,7 +345,7 @@ work stays protected and schedules closure on final usage release. Repeated call
 observe shared close records rather than issuing another close. A filtered view's
 shutdown affects its shared manager and must be documented accordingly.
 
-Phase 5.3.3 exposes these methods on `Genja`, separately from invocation results.
+The public shutdown methods belong to `Genja`, separately from invocation results.
 `core.shutdown_timeout` is a positive finite duration with a 30-second built-in
 default, serialized as numeric seconds. It is independent of
 `runner.cleanup_timeout`. Rust exposes `shutdown_with_timeout` and
@@ -563,6 +566,8 @@ This example override does not change the built-in 30-second shutdown default.
      workflows and the API/documentation audit are implemented and validated,
      including maintainer-run Python suites.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
+   Complete, including local release-readiness checks and the maintainer-confirmed
+   phase 5.6 suites against the same implementation.
 
 Use controlled barriers and a controllable monotonic clock for lifecycle races.
 Cover short roots, nested subtasks, retained handles, long silent tasks, slow
@@ -931,3 +936,32 @@ Workspace Rust tests, the base-crate build, formatting, full workspace clippy,
 binding build/type checks, Python lint, stub/docstring checks, and the
 documentation build pass. The maintainer confirmed `pdm run test` and
 `pdm run test-rust` both passed against these phase 5.6 changes.
+
+### Phase 6 documentation and release-readiness audit
+
+| Surface | Review outcome |
+| --- | --- |
+| Settings and connection guides | Describe disabled idle expiry and unlimited idle capacity by default, invocation finalization, opt-in retention, runtime affinity, and distinct cleanup/shutdown budgets. |
+| Task and runner guides | Describe uniform invocation results, per-instance cleanup evidence, unchanged host outcomes, concurrent sharing, and ordered roots. |
+| Logging and shutdown examples | Describe one correlated summary, immutable observations, pending work, context exit, application-owned signals, and forced-exit limits. |
+| Package quick starts | Retain `RunResults` for cleanup inspection; Python async tasks use the managed async command accessor. |
+| Migration notes | Unreleased changelog entries cover managed access/raw-cache isolation, fallible closure, close observers/reasons, normalized casing, and result-wrapper/error migration, including consuming Rust access. |
+| Python API and Rust public documentation | Exports, stubs, docstrings, and type fixtures cover managed access, settings, result/error wrappers, shutdown, and context management. No additional API change is required. |
+
+This final phase changes documentation only. The maintainer-confirmed phase 5.6
+Python and Rust-backed suites validate the same implementation. Workspace Rust
+tests, formatting, clippy, the base-crate build, and Python lint/type checks from
+phase 5.6 also apply to the unchanged implementation.
+
+Final validation passes for the guide build, Python API/stub checks, all twelve
+Python README examples' syntax, release metadata, and documentation package
+versions against the current `0.5.0` manifests. Intentional retry migration
+comparisons retain their versions with documented checker exceptions. Rust
+library API documentation builds with
+`cargo doc --workspace --exclude genja-core-python --lib --all-features --no-deps`;
+the Python extension and CLI binary share the main crate's output name and cannot
+join one combined documentation build. Python public documentation is checked
+through `pdm run check-stubs` and the guides.
+
+Version bumps, tags, package publication, and remote issue closure belong to the
+release/merge workflow.

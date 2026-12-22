@@ -867,7 +867,11 @@ The equivalent programmatic runner defaults are:
 
     `RunnerTaskRetryConfig` sets runner defaults in Python.
 
+<!-- genja-version-check: allow-next 0.5.x reason="Historical source version for the retry API migration." -->
+
 ### Migrating task retry names from v0.5.x
+
+<!-- genja-version-check: allow-next 0.6.0 reason="Intentional comparison with the planned retry API release." -->
 
 The task retry names change in v0.6.0. Replace the old names directly; there
 are no compatibility aliases.
@@ -876,7 +880,9 @@ In YAML and JSON settings, rename `runner.retry` to `runner.task_retry`.
 
 === ":fontawesome-brands-rust: Rust"
 
-    | v0.5.x | v0.6.0 |
+    <!-- genja-version-check: allow-next 0.5.x reason="Historical names compared with the v0.6.0 API described above." -->
+
+    | v0.5.x | Replacement |
     | --- | --- |
     | `RetryConfig` | `TaskRetryConfig` |
     | `RetryConfigBuilder` | `TaskRetryConfigBuilder` |
@@ -888,7 +894,9 @@ In YAML and JSON settings, rename `runner.retry` to `runner.task_retry`.
 
 === ":fontawesome-brands-python: Python"
 
-    | v0.5.x | v0.6.0 |
+    <!-- genja-version-check: allow-next 0.5.x reason="Historical names compared with the v0.6.0 API described above." -->
+
+    | v0.5.x | Replacement |
     | --- | --- |
     | Task `RetryConfig` | `TaskRetryConfig` |
     | `RunnerRetryConfig` | `RunnerTaskRetryConfig` |
