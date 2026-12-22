@@ -229,6 +229,11 @@ async def test_unlimited_large_inventory_reuses_sessions_across_filtered_revisit
     assert sum(len(tokens) for tokens in seen.values()) == 120
     assert all(len(set(tokens)) == 1 for tokens in seen.values())
     assert closed == []
+    shutdown = await runtime.shutdown_async()
+    assert shutdown["pending_tasks"] == shutdown["pending_openings"] == []
+    assert len(shutdown["entries"]) == 80
+    assert {entry["disposition"] for entry in shutdown["entries"]} == {"closed"}
+    assert len(closed) == len(set(closed)) == 80
 
 
 @pytest.mark.asyncio

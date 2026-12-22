@@ -1129,8 +1129,9 @@ connection active, preventing idle expiry until all usage ends.
 Handles retained after execution lose authorization; operations already
 admitted remain tracked until they finish.
 
-Releasing a task lease leaves an eligible session cached; task completion
-does not close it.
+Releasing a task-host lease leaves an eligible session cached for subsequent
+work. Invocation finalization can retire it unless cross-run retention keeps it;
+idle expiry or capacity eviction can also select it once all usage ends.
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -1150,8 +1151,9 @@ does not close it.
     lease tracks only the task access Genja owns.
 
     Pool `request_close(handle)` retires a specific generation and returns a
-    receiver for observing local closure. Call it from a running Tokio runtime;
-    it waits for other leases and admitted operations.
+    read-only `ConnectionCloseHandle`. Use `snapshot()` or await `wait()` to
+    observe local closure. Call from a running Tokio runtime; closure waits for
+    other leases and admitted operations.
 
     ```rust
     use genja::genja_core::inventory::Host;

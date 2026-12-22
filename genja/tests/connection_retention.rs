@@ -28,7 +28,7 @@ struct Session {
 
 impl Plugin for Session {
     fn name(&self) -> String {
-        "test".into()
+        self.key.plugin_name.clone()
     }
 }
 
@@ -161,6 +161,10 @@ fn runtime(host_count: usize, runner: &str, workers: usize, core: CoreConfig) ->
     plugins.register_plugin(Plugins::Processor(Box::new(FailFinish)));
     plugins.register_plugin(Plugins::Connection(Box::new(Session {
         key: ConnectionKey::new("", "test"),
+        alive: false,
+    })));
+    plugins.register_plugin(Plugins::Connection(Box::new(Session {
+        key: ConnectionKey::new("", "other"),
         alive: false,
     })));
     Genja::builder(Inventory::builder().hosts(hosts).build())
@@ -333,44 +337,220 @@ async fn cancelled_invocation_requests_owned_cleanup_without_waiting() {
 
 #[tokio::test(start_paused = true)]
 async fn default_retention_spans_long_worker_batches_and_ten_short_roots() {
-    let runtime = runtime(50, "threaded", 10, CoreConfig::default());
+    for hosts in [50, 80] {
+        let runtime = runtime(hosts, "threaded", 10, CoreConfig::default());
+        let trace = Arc::new(Trace::default());
+        let mut tasks = Tasks::new();
+        let mut long = record("long", &trace);
+        long.delay = Duration::from_secs(120);
+        tasks.add_task(long);
+        let mut previous = "long";
+        for name in [
+            "show0", "show1", "show2", "show3", "show4", "show5", "show6", "show7", "show8",
+            "show9",
+        ] {
+            let mut short = record(name, &trace);
+            short.previous = Some((previous, hosts));
+            tasks.add_task(short);
+            previous = name;
+        }
+        let drive_batches = async {
+            for batch in 1..=hosts / 10 {
+                until(|| trace.started.load(Ordering::SeqCst) == batch * 10).await;
+                tokio::time::advance(Duration::from_secs(120)).await;
+            }
+        };
+        let (results, ()) = tokio::join!(runtime.run_tasks_async(tasks, 0), drive_batches);
+        let run = results.unwrap();
+        assert_eq!(run.cleanup().entries.len(), hosts);
+        assert!(run.cleanup().is_successful());
+        let results = run.into_task_results();
+        assert_eq!(results.len(), 11);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.passed_hosts().len() == hosts)
+        );
+        assert_one_generation_per_host(&trace, hosts);
+        assert_eq!(trace.handles.lock().unwrap().len(), hosts * 11);
+        let counters = counters(&runtime);
+        assert_eq!(counters.create_calls, hosts);
+        assert_eq!(counters.open_calls, hosts);
+        assert_eq!(counters.close_calls, hosts);
+    }
+}
+
+#[tokio::test]
+async fn retained_generations_survive_reuse_then_retire_reopen_and_shutdown() {
+    use genja_core::inventory::{ConnectionCloseReason, RunCleanupDisposition};
+    for runner in ["serial", "threaded"] {
+        for expiry in [false, true] {
+            let core = CoreConfig::builder()
+                .connection_idle_timeout(if expiry {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(60)
+                })
+                .max_idle_connections(if expiry { None } else { Some(1) })
+                .reuse_connections_across_runs(true)
+                .build();
+            let runtime = runtime(2, runner, 2, core);
+            let first = runtime
+                .filter_hosts(|host| host.hostname() == Some("router0"))
+                .unwrap();
+            let other = runtime
+                .filter_hosts(|host| host.hostname() == Some("router1"))
+                .unwrap();
+            let trace = Arc::new(Trace::default());
+            let warm = first
+                .run_task_async(record("warm", &trace), 0)
+                .await
+                .unwrap();
+            let original = trace.handles.lock().unwrap()[0].1.clone();
+            let frozen = serde_json::to_value(warm.cleanup()).unwrap();
+            assert_eq!(warm.cleanup_summary().retained, 1);
+            first
+                .run_task_async(record("reuse", &trace), 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                trace.handles.lock().unwrap()[1].1.generation(),
+                original.generation()
+            );
+            if !expiry {
+                other
+                    .run_task_async(record("other", &trace), 0)
+                    .await
+                    .unwrap();
+            }
+            until(|| original.usage().retiring).await;
+            // Join maintenance's existing close, checking its first reason rather
+            // than introducing a replacement close or another observation interval.
+            let closed = runtime
+                .inventory()
+                .unwrap()
+                .managed_connections()
+                .request_close(original.clone())
+                .wait()
+                .await;
+            assert!(closed.local_termination_confirmed());
+            assert_eq!(
+                closed.reason,
+                if expiry {
+                    ConnectionCloseReason::IdleExpiry
+                } else {
+                    ConnectionCloseReason::IdleCapacity
+                }
+            );
+            let revisit = first
+                .with_runner("threaded")
+                .unwrap()
+                .run_task_async(record("revisit", &trace), 0)
+                .await
+                .unwrap();
+            let latest = trace.handles.lock().unwrap().last().unwrap().1.clone();
+            assert_ne!(latest.generation(), original.generation());
+            assert_eq!(revisit.task_results()[0].passed_hosts().len(), 1);
+            let shutdown = other.shutdown_async().await.unwrap();
+            assert!(shutdown.is_successful());
+            assert!(
+                shutdown
+                    .entries
+                    .iter()
+                    .all(|entry| entry.disposition == RunCleanupDisposition::Closed)
+            );
+            assert!(
+                shutdown
+                    .entries
+                    .iter()
+                    .any(|entry| entry.generation == Some(latest.generation()))
+            );
+            assert_eq!(counters(&runtime).create_calls, if expiry { 2 } else { 3 });
+            assert_eq!(
+                counters(&runtime).open_calls,
+                counters(&runtime).close_calls
+            );
+            assert_eq!(serde_json::to_value(warm.cleanup()).unwrap(), frozen);
+            assert_eq!(warm.task_results()[0].passed_hosts().len(), 1);
+            assert_eq!(
+                runtime.shutdown_async().await.unwrap().shutdown_id,
+                shutdown.shutdown_id
+            );
+            assert!(
+                first
+                    .run_task_async(record("rejected", &trace), 0)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+struct OtherPlugin(Record);
+impl TaskInfo for OtherPlugin {
+    fn name(&self) -> &str {
+        self.0.name
+    }
+    fn connection_plugin_name(&self) -> Option<&str> {
+        Some("other")
+    }
+}
+#[async_trait]
+impl Task for OtherPlugin {
+    async fn start_async(
+        &self,
+        host: &Host,
+        context: &TaskRuntimeContext,
+    ) -> Result<HostTaskResult, TaskError> {
+        self.0.start_async(host, context).await
+    }
+    fn execution_mode(&self) -> TaskExecutionMode {
+        TaskExecutionMode::Async
+    }
+}
+
+#[tokio::test]
+async fn one_host_with_two_plugins_reuses_each_generation_and_reports_two_instances() {
+    let runtime = runtime(1, "serial", 1, CoreConfig::default());
     let trace = Arc::new(Trace::default());
     let mut tasks = Tasks::new();
-    let mut long = record("long", &trace);
-    long.delay = Duration::from_secs(120);
-    tasks.add_task(long);
-    let mut previous = "long";
-    for name in [
-        "show0", "show1", "show2", "show3", "show4", "show5", "show6", "show7", "show8", "show9",
-    ] {
-        let mut short = record(name, &trace);
-        short.previous = Some((previous, 50));
-        tasks.add_task(short);
-        previous = name;
-    }
-    let drive_batches = async {
-        for batch in 1..=5 {
-            until(|| trace.started.load(Ordering::SeqCst) == batch * 10).await;
-            tokio::time::advance(Duration::from_secs(120)).await;
-        }
-    };
-    let (results, ()) = tokio::join!(runtime.run_tasks_async(tasks, 0), drive_batches);
-    let run = results.unwrap();
-    assert_eq!(run.cleanup().entries.len(), 50);
-    assert!(run.cleanup().is_successful());
-    let results = run.into_task_results();
-    assert_eq!(results.len(), 11);
+    tasks.add_task(record("first", &trace));
+    tasks.add_task(OtherPlugin(record("other", &trace)));
+    tasks.add_task(record("revisit", &trace));
+    let run = runtime.run_tasks_async(tasks, 0).await.unwrap();
     assert!(
-        results
+        run.task_results()
             .iter()
-            .all(|result| result.passed_hosts().len() == 50)
+            .all(|root| root.passed_hosts().len() == 1)
     );
-    assert_one_generation_per_host(&trace, 50);
-    assert_eq!(trace.handles.lock().unwrap().len(), 550);
-    let counters = counters(&runtime);
-    assert_eq!(counters.create_calls, 50);
-    assert_eq!(counters.open_calls, 50);
-    assert_eq!(counters.close_calls, 50);
+    assert_eq!(run.cleanup_summary().total, 2);
+    assert_eq!(run.cleanup_summary().closed, 2);
+    let handles = trace.handles.lock().unwrap();
+    assert_eq!(handles[0].1.generation(), handles[2].1.generation());
+    assert_ne!(handles[0].1.generation(), handles[1].1.generation());
+    assert!(
+        run.cleanup_details()
+            .iter()
+            .all(|entry| entry.hostname == "router0")
+    );
+    let mut plugins: Vec<_> = run
+        .cleanup_details()
+        .iter()
+        .map(|entry| entry.plugin_name.as_str())
+        .collect();
+    plugins.sort_unstable();
+    assert_eq!(plugins, ["other", "test"]);
+    assert_eq!(counters(&runtime).close_calls, 1);
+    assert_eq!(
+        runtime
+            .inventory()
+            .unwrap()
+            .connections()
+            .connection_counters_for("other")
+            .unwrap()
+            .close_calls,
+        1
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -445,6 +625,10 @@ async fn unlimited_inventory_reuses_connections_after_disjoint_filtered_host_vis
         assert_eq!(counters(&runtime).create_calls, 80);
         assert_eq!(counters(&runtime).open_calls, 80);
         assert_eq!(counters(&runtime).close_calls, 0);
+        let shutdown = runtime.shutdown_async().await.unwrap();
+        assert!(shutdown.is_successful());
+        assert_eq!(shutdown.entries.len(), 80);
+        assert_eq!(counters(&runtime).close_calls, 80);
     }
 }
 

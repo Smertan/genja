@@ -109,7 +109,7 @@ class CoreConfig:
 
     @property
     def reuse_connections_across_runs(self) -> bool:
-        """Requested post-run retention; requires positive idle seconds. Configuration only."""
+        """Retain eligible unused sessions between invocations; requires positive idle seconds."""
         ...
 
 class InventoryConfig:

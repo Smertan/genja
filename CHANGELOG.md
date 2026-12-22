@@ -62,6 +62,8 @@ Changed packages:
 
 ### Changed
 
+- Clarified connection-lifetime guides and Python settings docstrings to describe implemented cross-run retention, read-only close handles, and the distinction between task-host lease release and invocation cleanup. Refs: #178
+
 - The connection guide keeps shutdown-report field names on one line to make the reference table easier to scan. Refs: #178
 
 - **Breaking:** All high-level Rust and Python single-task and task-list calls return `RunResults`. Access a single root through Rust `run.task_results()[0]` or Python `run.task_results[0]`; iterate `task_results` for lists, including empty lists. Inspect the invocation's `cleanup` separately. Execution or unsuccessful cleanup raises Python `RunError` with `run_results`, `execution_error`, and chained cause, or returns Rust `GenjaError::Run` containing `RunError::results()` and `execution_error()`. Preserve this report when handling errors; host outcomes are not rewritten. JSON exports wrap roots and cleanup as `{"task_results": [...], "cleanup": {...}}`. Custom Rust runners can preserve partial roots with `GenjaError::with_partial_task_results`. Refs: #178

@@ -310,7 +310,7 @@ impl PyCoreConfig {
         self.inner.max_idle_connections()
     }
 
-    /// Requested post-run retention; requires a positive idle timeout. Configuration only.
+    /// Retain eligible unused sessions between invocations; requires positive idle expiry.
     #[getter]
     pub(crate) fn reuse_connections_across_runs(&self) -> bool {
         self.inner.reuse_connections_across_runs()

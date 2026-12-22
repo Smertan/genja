@@ -27,6 +27,9 @@ and validated, including maintainer-run Python tests.
 Phase 5.5 application-owned interruption examples and subprocess regressions
 are implemented and validated, including maintainer-run Python tests.
 
+Phase 5.6 integrated lifecycle acceptance coverage and documentation review are
+implemented and validated, including maintainer-run Python tests.
+
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
 and [#177 managed opening](execution-policy-baseline.md#initial-connection-attempt-contract-for-177).
@@ -556,7 +559,9 @@ This example override does not change the built-in 30-second shutdown default.
    - 5.5: graceful interruption and process-termination documentation, runnable
      application helpers, and subprocess regressions. Implemented and validated,
      including maintainer-run Python suites.
-   - 5.6: end-to-end lifecycle regressions and documentation review.
+   - 5.6: end-to-end lifecycle regressions and documentation review. Integrated
+     workflows and the API/documentation audit are implemented and validated,
+     including maintainer-run Python suites.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
 
 Use controlled barriers and a controllable monotonic clock for lifecycle races.
@@ -899,3 +904,30 @@ entries as behavior lands; do not publish proposed settings as working features.
   stub/docstring checks, and documentation build pass. The maintainer confirmed
   `pdm run test` and `pdm run test-rust` both passed, including both Python helper
   variants and the subprocess interruption regressions.
+
+### Phase 5.6 acceptance audit and validation
+
+The acceptance suite combines the public workflows below with the focused race
+and failure regressions from earlier phases. No new lifetime API or scheduling
+policy is introduced by this audit.
+
+| Acceptance area | Rust coverage | Python coverage |
+| --- | --- | --- |
+| Disabled maintenance, long root gaps, and inventories above 64 hosts | `connection_retention.rs`: paused-clock batches for 50/80 hosts and ten later roots | `test_connection_lifecycle.py`: 80 hosts, a connection-free gap, and reuse until invocation finalization |
+| Cross-run retention, maintenance retirement, fresh generations, and shutdown | `connection_retention.rs`: expiry/capacity revisit workflows in both runners; shutdown closes 80 retained instances | `test_connection_lifecycle.py` and `test_retention_workflows.py`: expiry/capacity revisit and 80-instance shutdown |
+| More than one plugin on one host | `connection_retention.rs`: independent generations and two cleanup entries | `test_connection_lifecycle.py`: independent session tokens, per-plugin close calls, and instance counts |
+| Concurrent usage and command ownership | `connection_leases.rs`, `connection_retention.rs`, and `shutdown_draining.rs` | `test_managed_connections.py`, `test_retention_workflows.py`, and `test_context_managers.py` |
+| Failed/panicking close, partial results, fencing, and observation budgets | `connection_leases.rs`, `connection_run_finalization.rs`, and `connection_shutdown.rs` | `test_connection_plugins.py`, `test_runtime.py`, and `test_context_managers.py` |
+| Immutable reports, instance counts, and correlated logs | `connection_cleanup_reporting.rs`, `cleanup_logging.rs`, and `connection_shutdown.rs` | `test_retention_workflows.py`, `test_context_managers.py`, and `test_shutdown_async_example.py` |
+| Explicit shutdown, caller cancellation, and process interruption | `shutdown_api.rs`, `shutdown_draining.rs`, and `shutdown_interruptions.rs` | `test_shutdown.py`, `test_shutdown_async_example.py`, and `test_shutdown_interruptions.py` |
+
+The documentation review removes obsolete "configuration only" descriptions of
+cross-run reuse, describes `ConnectionCloseHandle` rather than a receiver, and
+distinguishes task-host lease release from invocation finalization. Core design
+records and their local preview describe implemented maintenance, finalization,
+and shutdown rather than treating completed phases as future work.
+
+Workspace Rust tests, the base-crate build, formatting, full workspace clippy,
+binding build/type checks, Python lint, stub/docstring checks, and the
+documentation build pass. The maintainer confirmed `pdm run test` and
+`pdm run test-rust` both passed against these phase 5.6 changes.

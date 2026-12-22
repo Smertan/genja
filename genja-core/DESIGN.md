@@ -26,7 +26,7 @@ external-work guards use the same release path. Run ownership does not affect id
 state. Repeated revocation and run-owner removal preserve the original timestamp.
 Lease acquisition clears the timestamp atomically with admission, and retirement
 clears it while barring new leases. Each new idle interval advances the epoch;
-future maintenance must recheck generation, epoch, and usage before acting on a
+maintenance rechecks generation, epoch, and usage before acting on a
 candidate. Opening has no managed idle entry. The timestamp uses a monotonic
 clock, with paused-clock tests for long gaps and an acquisition/release race test.
 This metadata is tracked independently of settings and starts no expiry timer.
@@ -409,7 +409,8 @@ fails clearly instead of transferring a possibly runtime-bound backend. The serv
 survives temporary invocation runtimes, but a handle does not keep a shut-down
 runtime's drivers alive. Runtime-dependent backend completion after teardown is
 therefore not guaranteed. Python plugins must keep required event loops alive;
-maintenance does not migrate loop-bound objects or implement cross-run retention.
+maintenance does not migrate loop-bound objects. High-level finalization selects
+cross-run retention; maintenance continues to enforce expiry and idle capacity.
 
 ### Idle Capacity Selection
 
@@ -454,9 +455,9 @@ flowchart TD
     Close --> Count
 ```
 
-Normal end-of-run cleanup, shutdown APIs, and cleanup summary logs
-remain later phases of the shared lifetime contract. They are not implemented
-steps in these diagrams.
+Normal end-of-run finalization and explicit shutdown use the same owned
+retirement operations as maintenance. Their observation, reporting, and logging
+contracts are described above; the maintenance diagrams focus on idle selection.
 
 Implementation must preserve these manager invariants:
 
