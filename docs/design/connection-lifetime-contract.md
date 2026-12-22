@@ -24,6 +24,8 @@ tests. Phase 5.3.3 high-level shutdown APIs and the separate shutdown timeout ar
 implemented and validated, including maintainer-run Python tests.
 Phase 5.4 Python context exit and shared shutdown INFO summaries are implemented
 and validated, including maintainer-run Python tests.
+Phase 5.5 application-owned interruption examples and subprocess regressions
+are implemented and validated, including maintainer-run Python tests.
 
 This record extends the execution-policy baseline's implemented
 [#174 deadline cleanup](execution-policy-baseline.md#async-deadline-revision-for-174)
@@ -437,10 +439,12 @@ handling. Platform and event-loop limitations must be explicit.
 On a shutdown request, atomically reject new invocations and stop admission of
 queued hosts, later roots, subtasks, retries, and connection attempts in existing
 invocations. Carry shutdown state to all runtime views and runners. Work that has
-already started is accounted for separately from queued work. Stop async future
-polling through the execution coordinator and request observable Python coroutine
-cancellation where supported. Preserve #174/#177 completion evidence and host
-safety rules. A shutdown request never proves that local or remote work stopped.
+already started is accounted for separately from queued work. Default shutdown
+drains admitted task work naturally; it does not automatically cancel every task
+body. Applications can explicitly abort/cancel invocation waiters, observing
+actual task/command completion separately from waiter cancellation. Preserve
+#174/#177 completion evidence and host safety rules. A shutdown request never
+proves that local or remote work stopped.
 Blocking bodies and uncooperative Python work cannot be forcibly terminated;
 retain their usage until completion is observed and report unfinished work.
 
@@ -466,6 +470,42 @@ stack but cannot guarantee completed asynchronous cleanup. OS resource release
 does not prove remote device work stopped or session state was cleaned up.
 An idle timer also stops when the process dies, so it is not crash recovery.
 Document device-side session timeouts as a separate operational safeguard.
+
+Phase 5.5 keeps interruption policy in runnable examples rather than introducing
+a built-in Genja application wrapper. Rust `run_application` registers signals
+before invocation startup, retains the spawned invocation while observing shutdown,
+and propagates execution errors after attempting cleanup. It handles Unix SIGINT
+and SIGTERM and Windows console Ctrl-C. An additional interrupt during observation
+chooses immediate process exit. The standalone runtime uses non-waiting teardown
+after observation so blocking-worker joins do not silently extend the interval.
+Tokio's Unix signal machinery is not restored to default by dropping a listener;
+the application owns that limitation and escalation policy.
+
+The Python 3.10+ standalone helper owns its loop on the main thread. It installs
+application handlers only when called, translates Unix SIGTERM to the
+`KeyboardInterrupt` flow at an event-loop callback boundary, and uses
+`try`/`except`/`finally` to observe shutdown
+on the same loop. It preserves an execution exception or cancellation and attaches
+shutdown diagnostics, retaining that original if observer initialization fails.
+Its `ExitStack` restores handlers and closes its loop even after a further
+interrupt. At a completed observation boundary it cancels any remaining invocation
+waiter without an unbounded gather of uncooperative work. The helper deliberately
+chooses process exit after its interval; incomplete reports remain incomplete.
+Existing async applications use their own loop and the phase-5.4 context exit or
+explicit shutdown instead. Framework teardown, including `asyncio.run()` waiting
+for cancellation-ignoring coroutines, can exceed Genja's observation interval.
+Windows console signals and service/process termination have distinct semantics;
+Unix subprocess signal regressions do not claim Windows service-stop coverage.
+The Python example also provides `run_application_async` for caller-owned loops.
+It uses `async with runtime`, returning `(RunResults, shutdown_report)` only
+after successful context exit; a public shutdown call retrieves the already
+frozen report without another close, interval, or INFO summary. Normal incomplete
+exit raises `CleanupError`; body errors and cancellation retain the existing
+context diagnostics. It neither installs signal handlers nor creates/closes a
+loop. The standalone helper keeps its explicit report-returning behavior.
+The runnable demos set `core.shutdown_timeout` to five seconds while their local
+task takes two minutes, making incomplete-report observation quick to exercise.
+This example override does not change the built-in 30-second shutdown default.
 
 ## Implementation phases and validation
 
@@ -513,7 +553,9 @@ Document device-side session timeouts as a separate operational safeguard.
        Implemented and validated, including maintainer-run Python tests.
    - 5.4: Python synchronous/asynchronous context management and shared shutdown
      INFO summaries. Implemented and validated, including maintainer-run Python tests.
-   - 5.5: graceful interruption and process-termination documentation.
+   - 5.5: graceful interruption and process-termination documentation, runnable
+     application helpers, and subprocess regressions. Implemented and validated,
+     including maintainer-run Python suites.
    - 5.6: end-to-end lifecycle regressions and documentation review.
 6. Complete guides, migration notes, bindings/stubs, and release validation.
 
@@ -836,3 +878,24 @@ entries as behavior lands; do not publish proposed settings as working features.
   binding build/type checks, lifecycle implementation typing, Python lint,
   stub/docstring checks, and documentation build pass. The maintainer confirmed
   `pdm run test` and `pdm run test-rust` both passed against these changes.
+
+### Phase 5.5 validation
+
+- The runnable Rust helper and its subprocess suite pass actual Unix SIGINT and
+  SIGTERM delivery, natural draining before closure, skipped queued hosts,
+  pending asynchronous and blocking work, explicit waiter cancellation, original
+  run errors, further-interrupt exit, and SIGKILL without cleanup claims.
+  The subprocess worker retains task and command usage across external work.
+- Python subprocess regressions exercise the runnable helper on normal/failed
+  runs, actual Unix signals, pending work, cancellation-ignoring task bodies,
+  handler restoration, one correlated shutdown log, further interrupts, and
+  forced termination. Import/construction signal state is also checked.
+- Async example regressions cover caller-loop execution, retained session closure,
+  one summary across cached-report retrieval, `CleanupError`, preserved run
+  results and execution causes, and cancellation/repeated cancellation with
+  diagnostics. The caller's loop and signal handlers remain owned by the caller.
+- Workspace Rust tests, base-crate check, formatting, full workspace clippy,
+  binding build/type checks, Python lint, standalone helper typing/lint,
+  stub/docstring checks, and documentation build pass. The maintainer confirmed
+  `pdm run test` and `pdm run test-rust` both passed, including both Python helper
+  variants and the subprocess interruption regressions.

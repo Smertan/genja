@@ -652,6 +652,14 @@ the last failure. Fresh-session verification stops before another replacement
 attempt. Task work is tracked even when it has no connection, including blocking
 bodies or Python coroutine work that outlives a cancelled caller.
 
+Applications own interrupt detection and escalation. The example
+`run_application` helpers below are code to copy or adapt, not built-in Genja
+wrappers. They attempt shutdown after completion, execution errors, or a first
+interrupt. A stop does not forcibly terminate admitted task bodies or prove that
+remote commands stopped. SIGKILL, process abort, fatal crashes, power loss, and
+immediate process exit cannot guarantee cleanup. Destructors are a best-effort
+fallback; device-side session timeouts are a separate operational safeguard.
+
 === ":fontawesome-brands-rust: Rust"
 
     `genja.shutdown()?` and `genja.shutdown_async().await?` use the configured
@@ -660,63 +668,92 @@ bodies or Python coroutine work that outlives a cancelled caller.
     is `ConnectionShutdownReport`; check `is_successful()` for confirmed local
     cleanup and empty pending-work lists. Use async methods inside Tokio.
 
-    This example launches a two-minute task on one host, then requests shutdown
-    30 seconds later. The task invocation and shutdown share the same managed
-    pool. The task uses local asynchronous work and requires no connection plugin.
+    **Application-owned `run_application` helper**
+
+    A helper can wait for completion or Ctrl-C, then observe shutdown outside
+    either branch. It stores execution errors until after the cleanup attempt.
+    This Ctrl-C-only version shows the core flow:
 
     ```rust
-    use genja::{Genja, genja_task};
-    use genja::genja_core::inventory::{BaseBuilderHost, Host, Hosts, Inventory};
-    use genja::genja_core::task::{HostTaskResult, TaskError, TaskRuntimeContext, TaskSuccess};
-    use std::{error::Error, time::Duration};
+    use genja::{ConnectionShutdownReport, Genja, RunResults};
+    use genja::genja_core::task::Task;
+    use std::error::Error;
 
-    struct SlowTask;
-
-    #[genja_task(name = "slow_task")]
-    impl SlowTask {
-        async fn start_async(
-            &self,
-            _: &Host,
-            _: &TaskRuntimeContext,
-        ) -> Result<HostTaskResult, TaskError> {
-            tokio::time::sleep(Duration::from_secs(120)).await;
-            Ok(HostTaskResult::passed(TaskSuccess::new()))
-        }
-    }
-
-    #[tokio::main]
-    async fn main() -> Result<(), Box<dyn Error>> {
-        let mut hosts = Hosts::new();
-        hosts.add_host("router1", Host::builder().hostname("192.0.2.1").build());
-        let genja = Genja::from_inventory(Inventory::builder().hosts(hosts).build());
+    async fn run_application<T: Task + 'static>(
+        genja: &Genja,
+        task: T,
+        max_depth: usize,
+    ) -> Result<(Option<RunResults>, ConnectionShutdownReport), Box<dyn Error>> {
         let task_runtime = genja.clone();
-        let invocation = tokio::spawn(async move {
-            task_runtime.run_task_async(SlowTask, 0).await
+        let mut invocation = tokio::spawn(async move {
+            task_runtime.run_task_async(task, max_depth).await
         });
+        let (completed, signal_result) = tokio::select! {
+            result = &mut invocation => (Some(result), Ok(())),
+            signal = tokio::signal::ctrl_c() => {
+                if signal.is_ok() {
+                    println!("Ctrl-C received. Shutting down...");
+                }
+                (None, signal)
+            },
+        };
 
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        let report = genja.shutdown_with_timeout_async(Duration::from_secs(5)).await?;
-        println!("shutdown={} complete={}", report.shutdown_id, report.is_successful());
-        println!("pending tasks: {:?}", report.pending_tasks);
-
-        // A separate wait, outside the five-second shutdown interval.
-        let run = invocation.await??;
-        println!("passed hosts: {}", run.task_results()[0].passed_hosts().len());
-        Ok(())
+        // Both branches reach shutdown, including execution errors.
+        let observed = genja.shutdown_async().await;
+        if let Ok(report) = &observed {
+            println!("shutdown report: {}", serde_json::to_string(report)?);
+        }
+        let run = match completed {
+            Some(result) => Some(result??),
+            None => None,
+        };
+        signal_result?;
+        Ok((run, observed?))
     }
     ```
 
-    The 30-second wait starts when the invocation is launched. If `slow_task` is
-    still running when shutdown observation ends at roughly 35 seconds, it appears
-    in `pending_tasks` and `is_successful()` is false. The final `invocation.await`
-    deliberately keeps the runtime alive until the admitted task completes at
-    roughly two minutes; that separate wait is not bounded by the shutdown
-    observation interval. The earlier shutdown report remains unchanged.
+    Call it from your application with its runtime and task:
 
-    The runnable example is `genja/examples/shutdown_observation.rs`.
+    ```rust
+    let (run, shutdown) = run_application(&genja, YourTask, 0).await?;
+    if let Some(run) = run {
+        println!("passed hosts: {}", run.task_results()[0].passed_hosts().len());
+    }
+    println!("local shutdown complete: {}", shutdown.is_successful());
+    ```
 
-    Choose a longer duration when shutdown should wait longer for active tasks
-    and subsequent connection closure.
+    `run_application` belongs to the application; it is not a Genja method.
+    The [runnable Rust example](../genja/examples/shutdown_observation.rs) includes
+    a local task, startup configuration, signal registration before invocation,
+    Unix SIGTERM support, and a further-interrupt policy. Run it with:
+
+    ```bash
+    cargo run -p genja --example shutdown_observation
+    ```
+
+    The application enables Tokio's `signal` feature. Its first interrupt starts
+    bounded shutdown; admitted work continues naturally. A further interrupt
+    during observation chooses immediate process exit and makes no cleanup claim.
+    The standalone example uses a non-waiting Tokio teardown after observation
+    so unfinished blocking workers cannot turn the chosen bound into an unbounded
+    runtime join. Runtime teardown can still abandon unfinished async work.
+
+    The runnable example uses a five-second shutdown interval and a two-minute
+    local task. Interrupting early therefore demonstrates an incomplete report
+    without a long wait. Configure a longer interval to observe that task finish.
+    The five-second value is an example setting, not Genja's built-in default.
+
+    On Unix, the runnable example listens for SIGINT and SIGTERM. Tokio retains
+    its process-wide signal machinery after a listener is dropped; application
+    code must own any further-interrupt policy. On Windows it listens for console
+    Ctrl-C; Windows service-stop events require the application's service framework.
+    Genja itself installs no handlers.
+
+    Aborting an invocation waiter is a separate application decision. Actual
+    blocking work and admitted commands can outlive it, so explicitly await
+    shutdown afterward and inspect pending work rather than assuming abort closed
+    its connection. Do not abort the application helper and expect it to await
+    cleanup automatically; keep a separate runtime owner to request shutdown.
 
     Low-level callers can use
     `genja.inventory()?.managed_connections().request_shutdown(timeout)?` to get
@@ -742,72 +779,180 @@ bodies or Python coroutine work that outlives a cancelled caller.
     succeeds when both pending lists are empty and every entry has disposition
     `closed`. An empty manager has no entries and can complete successfully.
 
-    **Ctrl-C with an application-owned event loop (Python 3.10+)**
+    **Standalone application: `run_application()` (Python 3.10+)**
 
-    Run this standalone application on the main thread. It owns the event loop
-    and catches `KeyboardInterrupt` outside `run_until_complete()`. The `finally`
-    block resumes the same loop to observe shutdown after normal completion,
-    an execution error, or Ctrl-C.
+    The [runnable Python example](../genja/examples/python/shutdown_observation.py)
+    defines both helpers as application code. Copy that file into your
+    application as `shutdown_observation.py`, or adapt its helper to your existing
+    entry point. Importing it does not install handlers. It keeps this control
+    flow inside the helper:
 
     ```python
-    import asyncio
-    from genja import Genja
-    from genja.task import Host, TaskSuccessResult, task
-
-    @task(name="slow_task")
-    class SlowTask:
-        async def start_async(self, task, host, context):
-            await asyncio.sleep(120)
-            return TaskSuccessResult()
-
-    runtime = Genja.from_hosts({"router1": Host(hostname="192.0.2.1")})
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    invocation = loop.create_task(runtime.run_task_async(SlowTask))
-
+    # Excerpt inside the application helper; the full file owns loop/handler setup.
+    primary = None
     try:
         run = loop.run_until_complete(invocation)
-        print(run.task_results[0].host_summary())
-    except KeyboardInterrupt:
-        print("Ctrl-C received. Shutting down...")
+    except KeyboardInterrupt as interrupted:
+        primary = interrupted
+        print("Interrupt received. Shutting down...")
+        raise
+    except BaseException as failed:
+        primary = failed
+        raise
     finally:
-        report = loop.run_until_complete(
-            runtime.shutdown_async(timeout=180)
-        )
-        print("pending tasks:", report["pending_tasks"])
-        print("pending openings:", report["pending_openings"])
-        print("connection cleanup:", report["entries"])
-
-        loop.close()
-        asyncio.set_event_loop(None)
+        report = _observe_shutdown(loop, runtime, invocation, primary)
     ```
 
-    The first Ctrl-C interrupts `run_until_complete()` and enters the `except`
-    block. It does not automatically cancel the submitted invocation. The
-    `finally` block then runs the loop again, allowing admitted work to continue
-    while shutdown stops further admission and observes cleanup. The 180-second
-    interval starts when shutdown is requested, not when the task starts.
+    `_observe_shutdown`, included in the same example file, awaits
+    `runtime.shutdown_async()` on that same loop, prints its structured report,
+    and attaches diagnostics to the original exception. It does not replace a
+    `RunError`, `KeyboardInterrupt`, or `CancelledError` with a cleanup failure.
+    The helper restores its previous signal handlers and closes its loop using
+    an `ExitStack`, including when a further interrupt abandons cleanup.
 
-    This application chooses to close its loop after the bounded observation.
-    If work is still pending, closing the loop prevents its Python coroutines
-    from finishing; complete cleanup is not guaranteed. A second Ctrl-C can
-    interrupt cleanup. Inspect the report before deciding whether an application
-    should exit or keep its loop alive longer. Repeating shutdown returns the
-    same report and does not extend its deadline.
+    The calling application uses the helper rather than repeating that flow:
 
-    This example owns the loop directly. An application already running inside
-    an asyncio loop awaits `shutdown_async()` on that loop instead. Genja does
-    not install process-wide signal handlers.
+    ```python
+    from genja import CoreConfig, Genja, Settings
+    from genja.task import Host
+    from shutdown_observation import SlowTask, run_application
+
+    runtime = Genja.from_hosts(
+        {"router1": Host(hostname="192.0.2.1")},
+        settings=Settings(core=CoreConfig(shutdown_timeout=5)),
+    )
+    try:
+        run, report = run_application(runtime, SlowTask)
+    except KeyboardInterrupt as error:
+        print("Shutdown:", getattr(error, "genja_shutdown_report", None))
+    else:
+        print(run.task_results[0].host_summary())
+        print("Shutdown:", report)
+    ```
+
+    Call from the main thread of a standalone application. The helper rejects a
+    running asyncio loop. On Unix it handles Ctrl-C and translates SIGTERM to
+    the same shutdown flow; on Windows this is a console Ctrl-C example, not a
+    service-stop handler. Windows termination through process APIs need not
+    deliver a Python signal. Native code can also delay Python signal dispatch.
+    The helper schedules `KeyboardInterrupt` at a loop callback boundary, rather
+    than raising it in the middle of task or plugin execution.
+
+    The first interrupt leaves the invocation active while the helper resumes
+    its loop to observe shutdown. The five-second interval starts at that request,
+    not at task startup. The example's two-minute task therefore stays pending
+    when interrupted early, demonstrating an incomplete report without a long
+    wait. Increase the setting to allow longer work to finish; Genja's built-in
+    default is still 30 seconds. At the observation boundary, the helper cancels any
+    remaining invocation waiter and closes its loop; it does not join blocking
+    workers indefinitely. If the report contains pending work, that exit can
+    abandon it. A further interrupt during observation can abandon cleanup early.
+    The original interrupt remains primary after observation, with
+    `genja_shutdown_report` and `genja_cleanup_error` where attachment is permitted.
+
+    **Existing async application: `run_application_async()`**
+
+    This variant uses the caller's event loop and context-manager cleanup:
+
+    ```python
+    async def run_application_async(runtime, task_class):
+        async with runtime:
+            run = await runtime.run_task_async(task_class)
+        report = await runtime.shutdown_async()
+        return run, report
+    ```
+
+    Context exit observes shutdown before the helper returns. The final
+    `shutdown_async()` call reads that operation's frozen report: it does not
+    repeat backend closure, reset the deadline, or emit another INFO summary.
+    The helper never creates or closes an event loop and installs no handlers.
+    The application or framework owns interruption and process-exit policy.
+
+    For multiple invocations on one runtime, place `run_1` and `run_2` inside a
+    single outer `async with runtime` and handle errors around that scope.
+    Both application helpers shut down the shared manager after one invocation,
+    so calling a helper separately for each run rejects the second invocation.
+    If the first call raises, later calls are skipped unless that error is
+    handled inside the context.
+
+    Both helpers return `(run, shutdown_report)` on success. The async helper
+    follows context-manager error rules: incomplete cleanup on normal exit
+    raises `CleanupError` with `shutdown_report`. The standalone helper returns
+    incomplete reports for the application to inspect. An original `RunError`
+    or cancellation stays primary, with context cleanup diagnostics attached.
+
+    Using the same example module, an existing async application can define:
+
+    ```python
+    from genja import CleanupError, CoreConfig, Genja, RunError, Settings
+    from genja.task import Host
+    from shutdown_observation import SlowTask, run_application_async
+
+    async def application_workflow():
+        runtime = Genja.from_hosts(
+            {"router1": Host(hostname="192.0.2.1")},
+            settings=Settings(core=CoreConfig(shutdown_timeout=5)),
+        )
+        try:
+            run, report = await run_application_async(runtime, SlowTask)
+        except CleanupError as error:
+            print("Context cleanup incomplete:", error.shutdown_report)
+        except RunError as error:
+            print("Run cleanup:", error.run_results.cleanup_summary())
+            print("Shutdown:", getattr(error, "genja_shutdown_report", None))
+        else:
+            print(run.task_results[0].host_summary())
+            print("Shutdown:", report)
+    ```
+
+    The surrounding application awaits `application_workflow()` on its existing
+    loop. Context exit protects cleanup observation from task cancellation,
+    including repeated cancellation requests. The async helper does not capture
+    Ctrl-C or SIGTERM itself; the framework can cancel its owning task as part
+    of its own shutdown flow. Use the configured `core.shutdown_timeout` for
+    the observation interval; these examples use five seconds.
+    Python 3.10 can reconstruct `CancelledError` at a task boundary; see
+    [Runtime Context Managers](#runtime-context-managers) for diagnostic access.
+    Genja's observation bound does not bound the surrounding framework's event
+    loop teardown: for example, `asyncio.run()` can wait longer while cancelling
+    coroutines that ignore cancellation. Process escalation belongs to the application.
+
+    Run the standalone example from `genja-core-python` after installing the
+    current bindings:
+
+    ```bash
+    pdm run python ../genja/examples/python/shutdown_observation.py
+    ```
 
 The shutdown report has a separate shape from invocation results:
 
-| Field | Meaning |
-| --- | --- |
-| `shutdown_id` | Process-local identity shared by repeated requests. |
-| `entries` | Final connection observations, using the same entry fields as invocation cleanup. |
-| `pending_tasks` | Admitted task-host work that has not completed; each item contains `hostname` and `task_name`. |
-| `pending_openings` | Setup operations still owning opening, acceptance, or cleanup work; each item contains `hostname` and `plugin_name`. |
-| `elapsed_seconds` | Total shutdown observation time. |
+<table id="shutdown-report-fields">
+  <thead>
+    <tr><th scope="col">Field</th><th scope="col">Meaning</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>shutdown_id</code></td>
+      <td>Process-local identity shared by repeated requests.</td>
+    </tr>
+    <tr>
+      <td><code>entries</code></td>
+      <td>Final connection observations, using the same entry fields as invocation cleanup.</td>
+    </tr>
+    <tr>
+      <td><code>pending_tasks</code></td>
+      <td>Admitted task-host work that has not completed; each item contains <code>hostname</code> and <code>task_name</code>.</td>
+    </tr>
+    <tr>
+      <td><code>pending_openings</code></td>
+      <td>Setup operations still owning opening, acceptance, or cleanup work; each item contains <code>hostname</code> and <code>plugin_name</code>.</td>
+    </tr>
+    <tr>
+      <td><code>elapsed_seconds</code></td>
+      <td>Total shutdown observation time.</td>
+    </tr>
+  </tbody>
+</table>
 
 For a task still running after a five-second shutdown interval, a report can contain:
 

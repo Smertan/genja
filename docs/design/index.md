@@ -37,6 +37,9 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   maintainer-run Python tests. Phase 5.4 Python context management, cleanup errors,
   exception/cancellation diagnostics, and shared shutdown INFO summaries passed
   validation, including maintainer-run Python tests.
+  Phase 5.5 application-owned interrupt helpers, process-exit guidance, and
+  isolated signal regressions passed validation, including both Python helper
+  variants and maintainer-run Python tests.
 
 Crate-specific records remain beside their code:
 

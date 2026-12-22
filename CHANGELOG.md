@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- Rust and Python application examples provide reusable, application-owned `run_application` helpers for Ctrl-C and Unix SIGTERM, bounded shutdown reporting, original-error preservation, and further-interrupt exit policies. The standalone Python helper supports 3.10+ and restores its handlers; `run_application_async` uses an existing loop and context-manager cleanup, returning results and the shutdown report on success or raising `CleanupError` for incomplete normal exit. Genja construction and import install no signal handlers. Guides explain cancellation, runtime teardown, and forced-exit limits, with isolated subprocess regressions for real signals and unfinished work. Refs: #178
+
 - Manager shutdown emits one INFO summary correlated by `shutdown_id`, with connection dispositions, pending task/setup counts, and elapsed observation seconds. Explicit Rust/Python shutdown, low-level pool observers, and Python context exit share the same message, including incomplete cleanup and cancelled waiters; repeated calls do not duplicate it. Refs: #178
 
 - Python runtimes support `with` and `async with` to observe manager-wide shutdown on context exit using `core.shutdown_timeout`. Normal exit raises `CleanupError` with `shutdown_report` when cleanup is incomplete; active body exceptions remain primary and receive `genja_shutdown_report` and `genja_cleanup_error` diagnostics where permitted. Async exit protects shutdown observation from repeated cancellation without extending the manager deadline. Filtered views share shutdown, and stopped managers reject context entry. Refs: #178
@@ -59,6 +61,8 @@ Changed packages:
 - Added bounded cleanup observation after async task deadlines, defaulting to five seconds and configurable through `runner.cleanup_timeout`. Timeout details distinguish future polling stopped, connection close requested and returned, local completion, cleanup elapsed time, and unknown external state; hosts with unconfirmed cleanup skip later work across invocations sharing a runtime, and timed-out subtasks skip later siblings on that host. Python async invocations without managed connection setup request coroutine cancellation and observe its completion; unsupported bridge paths reject deadlines before execution. Synchronous Rust invocations do not wait indefinitely for temporary Tokio runtime shutdown after a timeout. Refs: #174
 
 ### Changed
+
+- The connection guide keeps shutdown-report field names on one line to make the reference table easier to scan. Refs: #178
 
 - **Breaking:** All high-level Rust and Python single-task and task-list calls return `RunResults`. Access a single root through Rust `run.task_results()[0]` or Python `run.task_results[0]`; iterate `task_results` for lists, including empty lists. Inspect the invocation's `cleanup` separately. Execution or unsuccessful cleanup raises Python `RunError` with `run_results`, `execution_error`, and chained cause, or returns Rust `GenjaError::Run` containing `RunError::results()` and `execution_error()`. Preserve this report when handling errors; host outcomes are not rewritten. JSON exports wrap roots and cleanup as `{"task_results": [...], "cleanup": {...}}`. Custom Rust runners can preserve partial roots with `GenjaError::with_partial_task_results`. Refs: #178
 
