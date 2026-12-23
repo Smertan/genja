@@ -62,6 +62,8 @@ Changed packages:
 
 ### Changed
 
+- Python interpreter exit fences late backend closure, cancellation callbacks, and Python log forwarding before object teardown. Cleanup that cannot safely call its Python backend remains unsuccessful, and earlier shutdown snapshots retain their pending/deferred observations. Explicit shutdown and context exit remain the supported cleanup paths. Refs: #178
+
 - Package quick starts retain `RunResults` for cleanup inspection and explain default connection finalization, optional retention, and explicit shutdown. The Python async example uses the managed `execute_command_async()` accessor. Refs: #178
 
 - Clarified connection-lifetime guides and Python settings docstrings to describe implemented cross-run retention, read-only close handles, and the distinction between task-host lease release and invocation cleanup. Refs: #178

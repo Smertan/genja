@@ -917,6 +917,13 @@ fallback; device-side session timeouts are a separate operational safeguard.
     loop teardown: for example, `asyncio.run()` can wait longer while cancelling
     coroutines that ignore cancellation. Process escalation belongs to the application.
 
+    At interpreter exit, an internal `atexit` callback stops late backend-close
+    and cancellation callbacks and Python log forwarding before Python objects
+    are torn down. A close refused at that boundary does not confirm cleanup.
+    This callback does not drain tasks or replace explicit shutdown, and it does
+    not change reports already returned. Keep backend-required loops alive until
+    explicit cleanup finishes whenever possible.
+
     Run the standalone example from `genja-core-python` after installing the
     current bindings:
 

@@ -67,6 +67,7 @@ use pyo3_async_runtimes::tokio::into_future;
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -76,6 +77,36 @@ use crate::task::{
     PyHostTaskResult, PyTaskConnectionResolver, PyTaskDefinition, PyTaskResults, PyTaskRunOptions,
     hosts_to_py_dict, python_result_to_host_task_result, python_result_to_task_results,
 };
+
+// Set before interpreter destruction can collect pending coroutine usage guards.
+static PYTHON_CLEANUP_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether interpreter exit has barred background Python cleanup callbacks.
+pub(crate) fn python_cleanup_stopped() -> bool {
+    PYTHON_CLEANUP_STOPPED.load(Ordering::Acquire)
+}
+
+/// Stop background callbacks before interpreter-owned objects are torn down.
+#[pyfunction]
+fn _stop_python_cleanup() {
+    PYTHON_CLEANUP_STOPPED.store(true, Ordering::Release);
+}
+
+/// Attach for background cleanup only while Python accepts callbacks.
+pub(crate) fn with_python_cleanup<R>(f: impl for<'py> FnOnce(Python<'py>) -> R) -> Option<R> {
+    if python_cleanup_stopped() {
+        return None;
+    }
+    Python::try_attach(|py| {
+        // Recheck after obtaining the GIL: exit may have started while attaching.
+        if python_cleanup_stopped() {
+            None
+        } else {
+            Some(f(py))
+        }
+    })
+    .flatten()
+}
 
 /// A Python-exposed wrapper around the Rust `PluginManager`.
 ///
@@ -1593,7 +1624,7 @@ struct PythonCancellationGuard(Option<Py<PyAny>>);
 impl Drop for PythonCancellationGuard {
     fn drop(&mut self) {
         if let Some(future) = self.0.take() {
-            Python::attach(|py| {
+            with_python_cleanup(|py| {
                 let _ = future.bind(py).call_method0("cancel");
             });
         }
@@ -1797,6 +1828,8 @@ impl PluginConnection for PyConnectionInstance {
     /// instance. Dictionaries and other key-like objects are rejected.
     ///
     /// Failure returns `ConnectionCloseError`, without claiming closure.
+    /// Interpreter exit fences background callbacks before object destruction;
+    /// a close refused at that boundary does not call the plugin or confirm closure.
     fn close(&mut self) -> Result<ConnectionKey, ConnectionCloseError> {
         let Some(connection) = self.connection.as_ref() else {
             return Err(ConnectionCloseError::new(format!(
@@ -1808,7 +1841,7 @@ impl PluginConnection for PyConnectionInstance {
             )));
         };
 
-        Python::attach(|py| {
+        with_python_cleanup(|py| {
             let connection = connection.bind(py);
             let diagnostic = |error| {
                 ConnectionCloseError::new(python_plugin_hook_string_error(
@@ -1828,6 +1861,11 @@ impl PluginConnection for PyConnectionInstance {
                 ))));
             }
             py_any_to_connection_key(value).map_err(diagnostic)
+        })
+        .unwrap_or_else(|| {
+            Err(ConnectionCloseError::new(
+                "Python interpreter shutdown prevents connection cleanup",
+            ))
         })
     }
 
@@ -2869,6 +2907,10 @@ fn python_processor_error(err: PyErr) -> genja_core::GenjaError {
 /// due to module state issues or attribute conflicts.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPluginManager>()?;
+    PyModule::import(module.py(), "atexit")?.call_method1(
+        "register",
+        (wrap_pyfunction!(_stop_python_cleanup, module)?,),
+    )?;
     Ok(())
 }
 

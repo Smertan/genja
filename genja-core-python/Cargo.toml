@@ -19,6 +19,7 @@ genja = { version = "0.5.0", path = "../genja" }
 genja-core = { version = "0.5.0", path = "../genja-core" }
 genja-plugin-manager = { version = "0.5.0", path = "../genja-plugin-manager" }
 humantime = "2.2.0"
+log = "0.4"
 pyo3 = "0.28"
 pyo3-async-runtimes = { version = "0.28", features = ["tokio-runtime"] }
 pyo3-log = "0.13"

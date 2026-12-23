@@ -1,6 +1,7 @@
 """Child process exercising the runnable application helper, not pytest's signals."""
 
 import asyncio
+import atexit
 import importlib.util
 import logging
 from pathlib import Path
@@ -11,6 +12,17 @@ import threading
 
 def main(mode):
     logging.basicConfig(level=logging.INFO)
+    if mode == "late_cleanup":
+
+        def observe_late_cleanup():
+            # Registered before Genja imports, so its exit fence runs first.
+            report = runtime.shutdown()
+            assert {entry["disposition"] for entry in report["entries"]} == {"failed"}
+            assert closed == []
+            print("LATE_CLEANUP_REFUSED", flush=True)
+
+        atexit.register(observe_late_cleanup)
+
     before_library = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
     import genja
     from genja.task import Host, TaskSuccessResult, task
@@ -118,7 +130,7 @@ def main(mode):
         class Work:
             async def start_async(self, task, host, context):
                 starts.append(host.hostname)
-                if mode in ("normal", "error"):
+                if mode in ("normal", "error", "late_cleanup"):
                     return TaskSuccessResult()
                 loop = asyncio.get_running_loop()
                 asyncio.create_task(watch_admission())
@@ -142,6 +154,11 @@ def main(mode):
                     await asyncio.Event().wait()
                 print("BODY_FINISHED", flush=True)
                 return TaskSuccessResult()
+
+    if mode == "late_cleanup":
+        run = runtime.run_task(Work)
+        assert run.cleanup_summary()["retained"] == 2
+        return
 
     try:
         run, report = application.run_application(runtime, Work)

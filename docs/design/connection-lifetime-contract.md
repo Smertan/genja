@@ -432,6 +432,22 @@ block, start a nested runtime, or promise cleanup after interpreter/runtime exit
 
 ## Graceful interruption and process termination
 
+The Python bridge registers an `atexit` fence before interpreter object teardown.
+Late backend-close and cancellation callbacks and Python log forwarding check
+the process-wide fence before attachment and again after obtaining the GIL.
+Unavailable interpreter attachment also refuses cleanup. A refused close returns
+a Rust close error, without calling Python or confirming local closure; existing
+frozen reports remain unchanged. This is an exit-safety boundary, not a drain or
+cleanup guarantee. Core-dump evidence on CPython 3.14 located the unfenced close
+worker in `PyObject_VectorcallMethod` while the main thread deleted the interpreter.
+Subprocess regressions cover pending/cancelled bodies and deterministic late
+cleanup after the fence. The maintainer confirmed repeated `pdm run test` runs
+pass on Python 3.14.10. Binding build/type checks, Python lint, stub/docstring
+checks, Rust formatting/clippy, and the guide build pass. The maintainer also
+confirmed `pdm run test-rust` passes on Python 3.14.10 after the test wrapper
+adds the selected interpreter's library directory to Linux's runtime search
+path. The Python 3.14 CI matrix remains pending.
+
 Explicit shutdown is the primary cleanup path for an interrupted application;
 `Drop` is a best-effort fallback. Provide Rust and Python examples for normal
 completion, failed runs, Ctrl-C, service termination, and async cancellation.

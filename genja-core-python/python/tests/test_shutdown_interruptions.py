@@ -171,6 +171,13 @@ def test_application_cancellation_preserves_error_and_observes_actual_work():
         assert "HANDLERS_RESTORED" in child.output
 
 
+def test_interpreter_exit_refuses_late_backend_cleanup_without_claiming_success():
+    with ApplicationProcess("late_cleanup") as child:
+        assert child.finish() == 0, (child.output, child.errors)
+        assert "LATE_CLEANUP_REFUSED" in child.output
+        assert "CLOSED" not in child.output
+
+
 def test_further_interrupt_can_abandon_application_cleanup():
     with ApplicationProcess("force") as child:
         child.wait_line("READY")

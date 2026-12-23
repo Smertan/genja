@@ -1,11 +1,21 @@
+"""Run PyO3 Rust tests with the selected Python interpreter and its Linux library."""
+
 import os
 import subprocess
 import sys
+import sysconfig
 
 
 def main() -> int:
     env = os.environ.copy()
     env["PYO3_PYTHON"] = sys.executable
+    if sys.platform.startswith("linux"):
+        library_dir = sysconfig.get_config_var("LIBDIR")
+        if library_dir:
+            existing = env.get("LD_LIBRARY_PATH")
+            env["LD_LIBRARY_PATH"] = (
+                os.pathsep.join((library_dir, existing)) if existing else library_dir
+            )
     command = [
         "cargo",
         "test",

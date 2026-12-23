@@ -830,6 +830,7 @@ dependencies = [
  "genja-core",
  "genja-plugin-manager",
  "humantime",
+ "log",
  "pyo3",
  "pyo3-async-runtimes",
  "pyo3-log",
