@@ -9,6 +9,17 @@ import sysconfig
 def main() -> int:
     env = os.environ.copy()
     env["PYO3_PYTHON"] = sys.executable
+    # A recreated .venv keeps the same executable path. Explicitly invalidate
+    # PyO3's cached interpreter configuration when its version or base changes.
+    env["PYO3_ENVIRONMENT_SIGNATURE"] = "|".join(
+        (
+            env.get("PYO3_ENVIRONMENT_SIGNATURE", ""),
+            sys.implementation.name,
+            str(sys.version_info),
+            sys.base_prefix,
+            str(sysconfig.get_config_var("LIBDIR")),
+        )
+    )
     if sys.platform.startswith("linux"):
         library_dir = sysconfig.get_config_var("LIBDIR")
         if library_dir:

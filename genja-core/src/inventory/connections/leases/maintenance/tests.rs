@@ -2,6 +2,68 @@ use super::super::tests::{acquire, idle, setup};
 use super::*;
 use std::sync::Barrier;
 
+#[tokio::test]
+async fn idle_reason_survives_finalization_or_timeout_before_close_publication() {
+    for reason in [
+        ConnectionCloseReason::IdleExpiry,
+        ConnectionCloseReason::IdleCapacity,
+    ] {
+        for finalize in [false, true] {
+            let (pool, closes) = setup(None, false);
+            let run = ConnectionRun::new();
+            let lease = acquire(&pool, "router1", &run).await;
+            let handle = lease.handle();
+            drop(lease);
+            let (since, epoch) = idle(&handle);
+            {
+                // Hold publication while maintenance bars new usage. This makes the
+                // interval that raced CI observable without a scheduling sleep.
+                let publication = handle.entry.retirement.lock().unwrap();
+                let maintenance_pool = pool.clone();
+                let entry = handle.entry.clone();
+                let maintenance = std::thread::spawn(move || {
+                    let _gate = maintenance_pool.gate(&entry.key).blocking_lock_owned();
+                    maintenance_pool.retire_idle_candidate(
+                        &entry,
+                        epoch,
+                        since.unwrap(),
+                        reason,
+                        None,
+                    )
+                });
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while !handle.usage().retiring {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert!(publication.close.is_none());
+                assert_eq!(
+                    handle.entry.usage.lock().unwrap().retirement_reason,
+                    Some(reason)
+                );
+                let observer_pool = pool.clone();
+                let observer_handle = handle.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let observer = std::thread::spawn(move || {
+                    let _context = runtime.enter();
+                    if finalize {
+                        observer_pool.request_run_finalization(&run, Duration::from_secs(3));
+                    } else {
+                        observer_pool.request_close(observer_handle);
+                    }
+                });
+                drop(publication);
+                assert!(maintenance.join().unwrap());
+                observer.join().unwrap();
+            }
+            let closed = observe_close(&handle).await;
+            assert_eq!(closed.reason, reason);
+            assert!(closed.local_termination_confirmed());
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
 fn controlled_pool(
     fail_close: bool,
 ) -> (ManagedConnectionPool, Arc<std::sync::atomic::AtomicUsize>) {

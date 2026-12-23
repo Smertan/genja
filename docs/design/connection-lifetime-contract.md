@@ -208,6 +208,18 @@ No deadline permits closing underneath another active operation.
 
 ## Cleanup, reporting, and shutdown
 
+The first retirement reason is recorded with the usage transition that bars new
+admissions. Maintenance can mark a generation retiring before publishing its close
+record; concurrent finalization or timeout requests preserve that selected reason
+even if they publish the shared close record first. A controlled publication-gap
+regression exercises both observers against expiry and capacity selection.
+The follow-up passes workspace Rust tests, clippy, formatting, the base-crate
+build, binding/type checks, Python lint, and the guide build. The maintainer
+confirmed both `pdm run test` and `pdm run test-rust` pass on Python 3.10 and
+3.14. The Rust-test wrapper supplies a version/base-interpreter signature to
+invalidate PyO3 configuration when an existing virtualenv changes interpreters.
+Remote CI validation remains pending.
+
 Use one close operation and shared completion record per instance, regardless of
 whether timeout, eviction, replacement, finalization, or shutdown requests it.
 Closing and failed/unconfirmed cleanup remain unavailable for reuse. Do not retry

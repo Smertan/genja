@@ -424,10 +424,6 @@ async fn retained_generations_survive_reuse_then_retire_reopen_and_shutdown() {
                     .unwrap();
             }
             until(|| original.usage().retiring).await;
-            // Maintenance marks usage retiring before publishing its close record.
-            // Wait for backend dispatch so request_close below only joins that
-            // record instead of winning the race with a TaskTimeout request.
-            until(|| counters(&runtime).close_calls > 0).await;
             // Join maintenance's existing close, checking its first reason rather
             // than introducing a replacement close or another observation interval.
             let closed = runtime

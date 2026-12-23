@@ -172,6 +172,8 @@ struct Usage {
     operations: usize,
     runs: HashSet<u64>,
     retiring: bool,
+    /// First retirement decision, recorded atomically with barring new usage.
+    retirement_reason: Option<ConnectionCloseReason>,
     /// Final usage release for this idle interval; absent while active or retiring.
     idle_since: Option<Instant>,
     /// Changes on each new idle interval so stale maintenance candidates can be rejected.
@@ -757,14 +759,15 @@ impl ManagedConnectionPool {
         reason: ConnectionCloseReason,
         budget: Option<Arc<super::ConnectionCleanupBudget>>,
     ) -> ConnectionCloseHandle {
-        let deferred = {
+        let (deferred, reason) = {
             let mut usage = entry.usage.lock().expect("connection usage poisoned");
             let mut count = entry.idle_count.lock().expect("idle count poisoned");
+            let reason = *usage.retirement_reason.get_or_insert(reason);
             usage.retiring = true;
             if usage.idle_since.take().is_some() {
                 *count -= 1;
             }
-            !usage.leases.is_empty() || usage.operations > 0
+            (!usage.leases.is_empty() || usage.operations > 0, reason)
         };
         entry.notify_changed();
         let mut retirement = entry

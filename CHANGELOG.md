@@ -62,6 +62,8 @@ Changed packages:
 
 ### Changed
 
+- Connection retirement records its first reason atomically with barring new usage, preserving idle-expiry/capacity diagnostics when maintenance races run finalization or timeout cleanup. The Python Rust-test wrapper invalidates cached interpreter configuration when switching Python versions at the same virtualenv path. Refs: #178
+
 - Python interpreter exit fences late backend closure, cancellation callbacks, and Python log forwarding before object teardown. Cleanup that cannot safely call its Python backend remains unsuccessful, and earlier shutdown snapshots retain their pending/deferred observations. Explicit shutdown and context exit remain the supported cleanup paths. Refs: #178
 
 - Package quick starts retain `RunResults` for cleanup inspection and explain default connection finalization, optional retention, and explicit shutdown. The Python async example uses the managed `execute_command_async()` accessor. Refs: #178

@@ -43,6 +43,9 @@ Pool gates serialize acquisition/replacement. Entry usage mutexes protect short
 metadata transitions and are released before awaiting a command mutex or backend
 work. Operation admission and task revocation use the same usage mutex. Dropping
 a command guard releases its backend mutex before decrementing operation usage.
+Retirement records its first reason under the usage mutex when marking the
+generation unavailable. A concurrent finalizer or timeout request uses that
+reason even if it publishes the shared close record first.
 Retirement marks the generation unavailable before waiting for leases/operations;
 one owned worker closes it and publishes shared completion. It never needs a pool
 gate to release usage. Conditional removal checks entry identity so late retirement

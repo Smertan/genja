@@ -180,6 +180,9 @@ impl ManagedConnectionPool {
                     Action::Retained
                 } else {
                     let mut count = entry.idle_count.lock().expect("idle count poisoned");
+                    usage
+                        .retirement_reason
+                        .get_or_insert(ConnectionCloseReason::RunFinalization);
                     usage.retiring = true;
                     if usage.idle_since.take().is_some() {
                         *count -= 1;

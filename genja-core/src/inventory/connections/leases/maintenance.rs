@@ -287,6 +287,7 @@ impl ManagedConnectionPool {
             if maximum.is_some_and(|maximum| *count <= maximum) {
                 return false;
             }
+            usage.retirement_reason.get_or_insert(reason);
             usage.retiring = true;
             usage.idle_since = None;
             *count -= 1;
