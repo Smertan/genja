@@ -407,7 +407,7 @@ use std::sync::Mutex;
 
 use crate::plugin_manager::{PyPluginManager, register_python_plugin_on_manager};
 use crate::settings::PySettings;
-use crate::task::{self, PyRunResults};
+use crate::task::{self, PyResultOutcome, PyResultScope, PyRunResults, PyTaskResults};
 
 /// Python wrapper for the Genja runtime.
 ///
@@ -1049,6 +1049,41 @@ impl PyGenja {
                 ))
             })
             .collect()
+    }
+
+    /// Return a new host selection matching one outcome in a TaskResults tree.
+    ///
+    /// ROOT_ONLY examines the supplied root; RECURSIVE matches any node at the
+    /// root or in its descendants. PASSED includes passes with warnings. Missing
+    /// results do not imply skips. A host can match different outcomes at different
+    /// nodes. Select a root from RunResults.task_results before calling.
+    ///
+    /// Matches intersect the current selection in inventory order. Unknown IDs
+    /// are excluded; no matches produce an empty selection. Inventory, connection
+    /// cache, settings, plugins, and admission and unavailable-host state are
+    /// shared. The original runtime, host views, and results are not mutated.
+    /// Chained filters intersect rather than union their matches.
+    ///
+    /// Timeout failures match FAILED; timeout_cleanup_unconfirmed skips match
+    /// SKIPPED. Selection does not confirm cleanup, change eligibility, or mark
+    /// a host safe or recovered. Later runs retain execution admission checks.
+    ///
+    /// Raises TypeError for invalid arguments and ValueError if inventory is
+    /// unavailable. Both outcome and the required keyword-only scope take enums.
+    #[pyo3(signature = (results, outcome, *, scope))]
+    fn filter_by_result(
+        &self,
+        results: PyRef<'_, PyTaskResults>,
+        outcome: PyRef<'_, PyResultOutcome>,
+        scope: PyRef<'_, PyResultScope>,
+    ) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .filter_by_result(&results.inner, (*outcome).into(), (*scope).into())
+            .map_err(|err| {
+                PyValueError::new_err(format!("failed to filter hosts by result: {err}"))
+            })?;
+        Ok(Self { inner })
     }
 
     /// Filters the runtime using a Python predicate over each selected host payload.

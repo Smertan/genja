@@ -536,6 +536,37 @@ class TaskConnectionResolver:
 
     ...
 
+class ResultOutcome:
+    """Recorded outcome for host selection; PASSED includes passes with warnings.
+
+    FAILED includes timeout failures. SKIPPED includes every recorded skip reason.
+    Outcome matching does not confirm cleanup or establish recovery eligibility.
+    """
+
+    FAILED: ClassVar[ResultOutcome]
+    PASSED: ClassVar[ResultOutcome]
+    SKIPPED: ClassVar[ResultOutcome]
+
+    @property
+    def value(self) -> str:
+        """Stable lowercase outcome name for display."""
+        ...
+
+class ResultScope:
+    """Nodes examined during host selection from one TaskResults tree.
+
+    ROOT_ONLY examines the root. RECURSIVE matches any node at the root or in
+    descendants; it does not calculate an overall outcome for the tree.
+    """
+
+    ROOT_ONLY: ClassVar[ResultScope]
+    RECURSIVE: ClassVar[ResultScope]
+
+    @property
+    def value(self) -> str:
+        """Stable lowercase scope name for display."""
+        ...
+
 class SubtaskContinuation:
     """When a task's subtasks continue after its final result on a host."""
 
@@ -1207,6 +1238,35 @@ class Genja:
                 retrieved, or a host payload cannot be converted to Python.
         """
         ...
+    def filter_by_result(
+        self,
+        results: TaskResults,
+        outcome: ResultOutcome,
+        *,
+        scope: ResultScope,
+    ) -> Genja:
+        """Return a selection matching one outcome in a TaskResults tree.
+
+        Select a root from RunResults.task_results before calling. ROOT_ONLY
+        examines that root; RECURSIVE matches any root or descendant result.
+        PASSED includes warnings. Missing results do not imply skips. Hosts can
+        match different outcomes at different nodes and appear only once.
+
+        Matches intersect the current selection in inventory order, excluding
+        unknown IDs. No matches produce an empty selection. Inventory, connection
+        cache, settings, plugins, and eligibility guards are shared. The original
+        runtime, host views, and results are not mutated. Chained filters intersect.
+
+        Timeout failures match FAILED; timeout_cleanup_unconfirmed skips match
+        SKIPPED. Selection does not confirm cleanup or mark hosts safe or recovered.
+        Later runs retain all execution admission checks.
+
+        Raises:
+            TypeError: If arguments are invalid; outcome and scope require enums.
+            ValueError: If inventory is unavailable.
+        """
+        ...
+
     def filter_hosts(self, predicate: Callable[[dict[str, Any]], Any]) -> Genja:
         """Filter selected hosts with a Python predicate.
 
