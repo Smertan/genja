@@ -585,6 +585,38 @@ Use Python `filter_hosts` when host selection is easier to express as code:
 Plain keys can match nested objects recursively. Dot paths such as
 `data.site.name` match from the host root or a nested object.
 
+=== ":fontawesome-brands-rust: Rust"
+
+    Use `filter_by_result` to select hosts by recorded outcomes from one
+    `TaskResults` tree, such as a root from `run.task_results()`:
+
+    ```rust
+    use genja::{ResultOutcome, ResultScope};
+
+    let failed = genja.filter_by_result(
+        &run.task_results()[0], ResultOutcome::Failed, ResultScope::RootOnly,
+    )?;
+    let failed_anywhere = genja.filter_by_result(
+        &run.task_results()[0], ResultOutcome::Failed, ResultScope::Recursive,
+    )?;
+    ```
+
+    `RootOnly` examines the supplied root. `Recursive` matches any result at
+    the root or in any descendant. `Passed` includes passes with warnings;
+    `Skipped` includes any recorded skip reason. Missing results do not match.
+    A host with a passed root and failed subtask matches both recursive passed
+    and failed selections. Matching does not calculate an overall tree outcome.
+
+    Matches are intersected with the current selection in inventory order;
+    unknown IDs are excluded and no matches produce an empty selection. The
+    new runtime shares inventory and connection state. Chained filters intersect
+    their matches.
+
+    A timeout failure matches `Failed`, and a skip with reason
+    `timeout_cleanup_unconfirmed` matches `Skipped`. Selection does not confirm
+    cleanup or mark hosts safe or recovered. Later runs retain eligibility and
+    connection admission checks.
+
 ## Shared Example Data
 
 The repository includes shared example inventory files:

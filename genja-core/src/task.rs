@@ -23,6 +23,8 @@
 //!   execution error when execution or required cleanup fails.
 //!   [`RunResults::cleanup_summary`] counts instance dispositions and
 //!   [`RunResults::cleanup_details`] borrows their final evidence.
+//!   [`ResultOutcome`] and [`ResultScope`] describe outcome-based host selection
+//!   without changing execution eligibility or cleanup state.
 //! - **Rich Metadata**: Tasks can attach detailed metadata including per-host execution
 //!   timing, retry state, warnings, messages, diffs, and custom data to their results.
 //!   Optional `execution_metadata.connection` summaries retain initial connection
@@ -1997,6 +1999,28 @@ impl TaskResults {
 pub struct HostTaskResult {
     outcome: HostTaskOutcome,
     execution_metadata: HostExecutionMetadata,
+}
+
+/// Outcome category used to select hosts from recorded task results.
+///
+/// These categories describe recorded results, not recovery or cleanup safety.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultOutcome {
+    /// Match failed results, including timeouts with unconfirmed cleanup.
+    Failed,
+    /// Match passed results, including passes with warnings.
+    Passed,
+    /// Match skipped results, regardless of their reason.
+    Skipped,
+}
+
+/// Nodes examined when selecting hosts from one task-result tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultScope {
+    /// Examine only the supplied root's host results.
+    RootOnly,
+    /// Match any node at the root or any depth of descendants.
+    Recursive,
 }
 
 #[derive(Debug, Clone, Serialize)]

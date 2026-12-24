@@ -1,7 +1,8 @@
 # Result-based host selection contract
 
-Status: phase-one API contract agreed; implementation is pending. The examples
-below describe the planned API and are not available runtime methods yet.
+Status: phase-two Rust API implemented and validated. Python bindings
+and stubs are pending. Rust examples describe the implemented API; Python
+examples describe the planned API.
 
 ## Purpose and boundaries
 
@@ -15,7 +16,7 @@ connection cleanup, or mark hosts recovered. Those contracts remain in the
 [execution-policy record](execution-policy-baseline.md) and
 [connection-lifetime record](connection-lifetime-contract.md).
 
-## Planned public API
+## Public API
 
 Rust provides payload-free selector enums and a borrowed-results method:
 
@@ -136,9 +137,16 @@ them. Even a passed match elsewhere in the tree does not confirm cleanup.
 
 ## Implementation and validation handoff
 
-Subsequent phases implement Rust selection, add matching Python bindings and
+Phase two adds the Rust enums and filter, root and descendant outcome coverage,
+shared-inventory and unavailable-guard identity checks, and a later-run workflow
+regression using a selected root timeout failure. Workspace Rust tests (excluding
+`genja-core-python`, with all features), the base-feature build, formatting, and
+workspace clippy pass. The final workflow regression also passes in the focused
+selection tests. Python validation belongs to the binding phase.
+
+Subsequent phases add matching Python bindings and
 stubs, verify shared-state and timeout behavior, and publish current-behavior
-guidance with an `Unreleased` changelog entry. Keep this draft out of published
+guidance. Rust selection has an `Unreleased` changelog entry. Keep this draft out of published
 navigation. Update its status when implementation is available.
 
 Required coverage includes all selector values; root-only and deeply nested

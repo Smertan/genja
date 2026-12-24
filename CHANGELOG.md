@@ -11,6 +11,8 @@ Changed packages:
 
 ### Added
 
+- Rust `Genja::filter_by_result` selects hosts by `ResultOutcome` with an explicit root-only or recursive `ResultScope`. Selections preserve inventory order and share inventory and connection state without changing host eligibility or recovery status.
+
 - Rust and Python application examples provide reusable, application-owned `run_application` helpers for Ctrl-C and Unix SIGTERM, bounded shutdown reporting, original-error preservation, and further-interrupt exit policies. The standalone Python helper supports 3.10+ and restores its handlers; `run_application_async` uses an existing loop and context-manager cleanup, returning results and the shutdown report on success or raising `CleanupError` for incomplete normal exit. Genja construction and import install no signal handlers. Guides explain cancellation, runtime teardown, and forced-exit limits, with isolated subprocess regressions for real signals and unfinished work. Refs: #178
 
 - Manager shutdown emits one INFO summary correlated by `shutdown_id`, with connection dispositions, pending task/setup counts, and elapsed observation seconds. Explicit Rust/Python shutdown, low-level pool observers, and Python context exit share the same message, including incomplete cleanup and cancelled waiters; repeated calls do not duplicate it. Refs: #178
