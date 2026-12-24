@@ -1,0 +1,155 @@
+# Result-based host selection contract
+
+Status: phase-one API contract agreed; implementation is pending. The examples
+below describe the planned API and are not available runtime methods yet.
+
+## Purpose and boundaries
+
+Result-based filtering returns a new `Genja` selection for diagnostic or recovery
+workflows. It selects hosts by recorded outcomes in one `TaskResults` tree.
+Callers choose a root from `RunResults.task_results` before filtering; this API
+does not aggregate multiple roots or accept a `RunResults` directly.
+
+Selection does not propagate failures, determine recovery eligibility, perform
+connection cleanup, or mark hosts recovered. Those contracts remain in the
+[execution-policy record](execution-policy-baseline.md) and
+[connection-lifetime record](connection-lifetime-contract.md).
+
+## Planned public API
+
+Rust provides payload-free selector enums and a borrowed-results method:
+
+```rust,ignore
+pub enum ResultOutcome {
+    Failed,
+    Passed,
+    Skipped,
+}
+
+pub enum ResultScope {
+    RootOnly,
+    Recursive,
+}
+
+impl Genja {
+    pub fn filter_by_result(
+        &self,
+        results: &TaskResults,
+        outcome: ResultOutcome,
+        scope: ResultScope,
+    ) -> Result<Self, GenjaError>;
+}
+```
+
+The enums are defined in `genja-core::task` and re-exported by `genja`, so Rust
+callers can import `Genja`, `ResultOutcome`, and `ResultScope` together. They are
+selectors rather than payload-bearing `HostTaskOutcome` values.
+
+Python exposes corresponding enums and a method with a required keyword-only
+scope:
+
+```python
+from genja import ResultOutcome, ResultScope
+
+selected = runtime.filter_by_result(
+    results,
+    ResultOutcome.FAILED,
+    scope=ResultScope.ROOT_ONLY,
+)
+```
+
+The planned Python signature is
+`filter_by_result(self, results: TaskResults, outcome: ResultOutcome, *, scope: ResultScope) -> Genja`.
+`ResultOutcome` has `FAILED`, `PASSED`, and `SKIPPED`; `ResultScope` has
+`ROOT_ONLY` and `RECURSIVE`. Both selectors require enum values, with no string
+aliases or boolean alternatives. Invalid Python arguments raise `TypeError`.
+Both languages require an explicit scope and accept exactly one outcome per
+call. Chained filters intersect their selections; they do not union outcomes.
+
+## Matching rules
+
+`RootOnly` examines only the supplied tree's root host results. `Recursive`
+examines the root and every descendant, at any depth. A host matches when any
+examined node records the requested outcome for that host. Each matching host
+appears once, regardless of how many nodes match.
+
+| Selector | Matching recorded outcomes |
+| --- | --- |
+| Failed | `Failed` |
+| Passed | `Passed` and `PassedWithWarnings`, consistent with `is_passed()` |
+| Skipped | `Skipped`, regardless of its reason |
+
+A missing host result does not match any outcome and does not imply a skip.
+Matching reads the supplied results as recorded, including any finalized
+processor modifications; it does not rerun processors, infer failure propagation,
+or calculate an overall tree outcome.
+
+For a host with a passed root and a failed descendant:
+
+| Requested outcome | RootOnly | Recursive |
+| --- | --- | --- |
+| Failed | Excluded | Included |
+| Passed | Included | Included |
+| Skipped | Excluded | Excluded unless another examined node records a skip |
+
+Recursive passed matching therefore does not mean every node passed. Separate
+selections for different outcomes can contain the same host.
+
+## Selection and shared state
+
+Matching uses inventory host IDs, not hostnames, addresses, or host properties.
+The returned host IDs are the intersection of matching result IDs and the
+caller's current selection, restricted to hosts present in its inventory.
+Unknown IDs are excluded. Results from another runtime are matched by ID alone;
+the API does not establish inventory provenance.
+
+Filter the caller's existing ordered host IDs to retain inventory order, rather
+than taking order from the result tree or a matching-ID set. A match outside an
+already-filtered selection is excluded. No matches produce a valid empty
+selection. An unloaded inventory produces `GenjaError::InventoryNotLoaded`,
+using the same Python error conversion as existing host filters.
+
+Follow the existing `filter_hosts` sharing model: create a new selected-host
+list while sharing the original inventory, connection cache and managed pool,
+settings, plugins, unavailable-host state, and shutdown admission state. Preserve
+the plugin-loaded flag. Creating a selection performs no connection acquisition,
+cleanup, run registration, or task execution.
+
+The original `Genja`, its selected host list, existing `HostView` values, and
+the supplied results are not mutated. Sharing state preserves existing lifecycle
+behavior; it does not freeze the shared state against later runtime activity.
+
+## Timeouts, cleanup, and eligibility
+
+A recorded timeout failure matches `Failed`, including when its diagnostics
+report unconfirmed cleanup or termination. A recorded skip with reason
+`timeout_cleanup_unconfirmed` matches `Skipped`. Match the actual recorded
+outcome rather than synthesizing an outcome from cleanup diagnostics. Cleanup
+reports alone do not create a matching host result.
+
+These selections report outcomes only. They do not assert that local work or a
+remote operation stopped, that connections are safe to reuse, or that a host is
+safe or recovered. Retain all unavailable-host and connection admission guards.
+A later diagnostic or recovery run uses the existing execution eligibility and
+cleanup rules; inclusion in a selection does not authorize that run to bypass
+them. Even a passed match elsewhere in the tree does not confirm cleanup.
+
+## Implementation and validation handoff
+
+Subsequent phases implement Rust selection, add matching Python bindings and
+stubs, verify shared-state and timeout behavior, and publish current-behavior
+guidance with an `Unreleased` changelog entry. Keep this draft out of published
+navigation. Update its status when implementation is available.
+
+Required coverage includes all selector values; root-only and deeply nested
+matches; mixed and duplicate matching outcomes; warning-bearing passes; missing
+results; already-filtered inventories; unknown IDs; and empty results and
+selections. Verify inventory and connection-cache identity, unchanged original
+selections and results, and preserved unavailable-host and shutdown guards.
+Include timeout failures and unconfirmed-cleanup skips without granting recovery
+or cleanup guarantees. Rust and Python must agree on the matching matrix.
+
+Run the repository's documented Rust test, base-feature build, formatting, and
+clippy checks and Python lint, type, and stub checks during implementation.
+A maintainer runs `pdm run test` and `pdm run test-rust` from `genja-core-python`;
+the agent harness does not run those two commands.
