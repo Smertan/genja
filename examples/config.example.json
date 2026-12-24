@@ -1,6 +1,9 @@
 {
   "core": {
-    "raise_on_error": false
+    "raise_on_error": false,
+    "connection_idle_timeout": null,
+    "max_idle_connections": null,
+    "reuse_connections_across_runs": false
   },
   "inventory": {
     "plugin": "FileInventoryPlugin",

@@ -96,8 +96,8 @@ def test_runner_plugin_run_tasks_executes_from_python_side():
         plugin_manager=manager,
     ).with_runner("python_batch_runner")
 
-    first = runtime.run_task(PluginManagerRunnerTask)
-    second = runtime.run_task(PluginManagerRunnerTaskTwo)
+    first = (runtime.run_task(PluginManagerRunnerTask)).task_results[0]
+    second = (runtime.run_task(PluginManagerRunnerTaskTwo)).task_results[0]
 
     assert first.passed_hosts == ["router1", "router2"]
     assert second.passed_hosts == ["router1", "router2"]
@@ -106,7 +106,7 @@ def test_runner_plugin_run_tasks_executes_from_python_side():
     tasks.add_task(PluginManagerRunnerTask)
     tasks.add_task(PluginManagerRunnerTaskTwo)
 
-    batch = runtime.run_tasks(tasks)
+    batch = (runtime.run_tasks(tasks)).task_results
 
     assert [result.task_name for result in batch] == [
         "plugin_manager_runner_task",
@@ -148,10 +148,10 @@ def test_runner_plugin_receives_subtask_continuation_for_task_and_list():
         subtask_continuation=genja.SubtaskContinuation.ALWAYS,
     )
 
-    runtime.run_task(PluginManagerRunnerTask, run_options=options)
+    (runtime.run_task(PluginManagerRunnerTask, run_options=options)).task_results[0]
     tasks = genja.Tasks()
     tasks.add_task(PluginManagerRunnerTask)
-    runtime.run_tasks(tasks, run_options=options)
+    (runtime.run_tasks(tasks, run_options=options)).task_results
 
     assert seen_modes == [
         genja.SubtaskContinuation.ALWAYS,

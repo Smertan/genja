@@ -78,7 +78,7 @@ def test_runtime_run_task_async_executes_async_task():
             "router2": Host(hostname="10.0.0.2", platform="ios"),
         }).with_runner("serial")
 
-        return await runtime.run_task_async(AsyncBackupTask)
+        return (await runtime.run_task_async(AsyncBackupTask)).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -89,7 +89,7 @@ def test_runtime_run_task_async_executes_async_task():
     data = results.to_dict()
     assert (
         "async backup completed"
-        in data["hosts"]["router1"]["outcome"]["Passed"]["summary"]
+        in data["hosts"]["router1"]["outcome"]["passed"]["summary"]
     )
 
 
@@ -99,7 +99,7 @@ def test_runtime_run_task_async_handles_failures():
             "router1": Host(hostname="10.0.0.1", platform="ios"),
         }).with_runner("serial")
 
-        return await runtime.run_task_async(AsyncFailingTask)
+        return (await runtime.run_task_async(AsyncFailingTask)).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -109,7 +109,7 @@ def test_runtime_run_task_async_handles_failures():
 
     data = results.to_dict()
     assert (
-        "async task failed" in data["hosts"]["router1"]["outcome"]["Failed"]["message"]
+        "async task failed" in data["hosts"]["router1"]["outcome"]["failed"]["message"]
     )
 
 
@@ -124,7 +124,7 @@ def test_runtime_run_task_async_with_connection():
             plugin_manager=plugins,
         ).with_runner("serial")
 
-        return await runtime.run_task_async(AsyncConnectionTask)
+        return (await runtime.run_task_async(AsyncConnectionTask)).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -138,10 +138,12 @@ def test_runtime_run_task_async_with_sub_tasks():
             "router1": Host(hostname="10.0.0.1", platform="ios"),
         }).with_runner("serial")
 
-        return await runtime.run_task_async(
-            AsyncParentTask,
-            run_options=genja.TaskRunOptions(max_depth=2),
-        )
+        return (
+            await runtime.run_task_async(
+                AsyncParentTask,
+                run_options=genja.TaskRunOptions(max_depth=2),
+            )
+        ).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -165,7 +167,7 @@ def test_runtime_run_task_async_supports_asyncio_gather():
             runtime.run_task_async(AsyncBackupTask),
             runtime.run_task_async(SyncBackupTask),
         )
-        return first, second
+        return first.task_results[0], second.task_results[0]
 
     first, second = asyncio.run(run_case())
 
@@ -184,7 +186,7 @@ def test_runtime_run_tasks_async_executes_multiple_tasks():
 
         results = []
         for task_class in [AsyncBackupTask, SyncBackupTask, MixedTask]:
-            result = await runtime.run_task_async(task_class)
+            result = (await runtime.run_task_async(task_class)).task_results[0]
             results.append(result)
         return results
 
@@ -251,7 +253,7 @@ def test_list_failure_control_and_multiple_recovery_roots():
             False,
         ]
         assert tasks[2].is_recovery_root
-        return await runtime.run_tasks_async(tasks)
+        return (await runtime.run_tasks_async(tasks)).task_results
 
     results = asyncio.run(run_case())
     assert [result.failed_hosts for result in results] == [
@@ -294,7 +296,7 @@ def test_list_failure_control_continue_keeps_later_root_eligible():
         )
         options = defaults.with_failure_control(genja.TaskListFailureControl.CONTINUE)
         assert options.failure_control == genja.TaskListFailureControl.CONTINUE
-        return await runtime.run_tasks_async(tasks, run_options=options)
+        return (await runtime.run_tasks_async(tasks, run_options=options)).task_results
 
     results = asyncio.run(run_case())
     assert results[0].failed_hosts == ["router1"]
@@ -309,7 +311,7 @@ def test_runtime_run_task_async_preserves_order_with_multiple_hosts():
             "router3": Host(hostname="10.0.0.3", platform="ios"),
         }).with_runner("serial")
 
-        return await runtime.run_task_async(AsyncBackupTask)
+        return (await runtime.run_task_async(AsyncBackupTask)).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -322,7 +324,7 @@ async def test_runtime_run_task_async_works_in_pytest_asyncio():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
 
-    results = await runtime.run_task_async(AsyncBackupTask)
+    results = (await runtime.run_task_async(AsyncBackupTask)).task_results[0]
 
     assert results.task_name == "async_backup"
     assert results.passed_hosts == ["router1"]
@@ -351,15 +353,17 @@ async def test_runtime_run_task_async_supports_dry_run():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
 
-    results = await runtime.run_task_async(
-        AsyncPreviewTask,
-        run_options=genja.TaskRunOptions(dry_run=True),
-    )
+    results = (
+        await runtime.run_task_async(
+            AsyncPreviewTask,
+            run_options=genja.TaskRunOptions(dry_run=True),
+        )
+    ).task_results[0]
 
     assert calls == ["dry_run_async"]
     assert results.passed_hosts == ["router1"]
     host_result = results.to_dict()["hosts"]["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["changed"] is True
     assert host_result["execution_metadata"]["dry_run"] is True
 
 
@@ -385,13 +389,15 @@ async def test_runtime_run_task_async_idempotent_converged_check_skips_start():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
 
-    results = await runtime.run_task_async(AsyncIdempotentConvergedTask)
+    results = (await runtime.run_task_async(AsyncIdempotentConvergedTask)).task_results[
+        0
+    ]
     host_result = results.to_dict()["hosts"]["router1"]
 
     assert calls == ["check_async"]
     assert results.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is False
-    assert host_result["outcome"]["Passed"]["summary"] == "10.0.0.1 already configured"
+    assert host_result["outcome"]["passed"]["changed"] is False
+    assert host_result["outcome"]["passed"]["summary"] == "10.0.0.1 already configured"
 
 
 @pytest.mark.asyncio
@@ -418,13 +424,15 @@ async def test_runtime_run_task_async_check_and_verify_reuses_check_hook():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
 
-    results = await runtime.run_task_async(AsyncIdempotentVerifiedTask)
+    results = (await runtime.run_task_async(AsyncIdempotentVerifiedTask)).task_results[
+        0
+    ]
     host_result = results.to_dict()["hosts"]["router1"]
 
     assert calls == ["check_async", "start_async", "check_async"]
     assert results.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
-    assert host_result["outcome"]["Passed"]["summary"] == "applied"
+    assert host_result["outcome"]["passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["summary"] == "applied"
 
 
 @pytest.mark.asyncio
@@ -453,15 +461,17 @@ async def test_runtime_run_task_async_dry_run_bypasses_idempotency_check():
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
 
-    results = await runtime.run_task_async(
-        AsyncIdempotentDryRunTask,
-        run_options=genja.TaskRunOptions(dry_run=True),
-    )
+    results = (
+        await runtime.run_task_async(
+            AsyncIdempotentDryRunTask,
+            run_options=genja.TaskRunOptions(dry_run=True),
+        )
+    ).task_results[0]
     host_result = results.to_dict()["hosts"]["router1"]
 
     assert calls == ["dry_run_async"]
     assert results.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["changed"] is True
     assert host_result["execution_metadata"]["dry_run"] is True
 
 
@@ -477,7 +487,7 @@ def test_runtime_run_task_async_handles_exception_in_task():
             "router1": Host(hostname="10.0.0.1", platform="ios"),
         }).with_runner("serial")
 
-        return await runtime.run_task_async(AsyncExceptionTask)
+        return (await runtime.run_task_async(AsyncExceptionTask)).task_results[0]
 
     results = asyncio.run(run_case())
 
@@ -485,7 +495,7 @@ def test_runtime_run_task_async_handles_exception_in_task():
     data = results.to_dict()
     assert (
         "something went wrong"
-        in data["hosts"]["router1"]["outcome"]["Failed"]["message"]
+        in data["hosts"]["router1"]["outcome"]["failed"]["message"]
     )
 
 
@@ -502,10 +512,12 @@ def test_runtime_run_task_async_with_timeout():
         }).with_runner("serial")
 
         try:
-            return await asyncio.wait_for(
-                runtime.run_task_async(SlowAsyncTask),
-                timeout=0.1,
-            )
+            return (
+                await asyncio.wait_for(
+                    runtime.run_task_async(SlowAsyncTask),
+                    timeout=0.1,
+                )
+            ).task_results[0]
         except asyncio.TimeoutError:
             return "timeout"
 
@@ -531,13 +543,15 @@ def test_runtime_task_timeout_observes_python_async_cancellation():
         runtime = Genja.from_hosts({
             "router1": Host(hostname="10.0.0.1", platform="ios"),
         }).with_runner("serial")
-        return await runtime.run_task_async(
-            DeadlineAsyncTask,
-            run_options=genja.TaskRunOptions(task_timeout=0.02),
-        )
+        return (
+            await runtime.run_task_async(
+                DeadlineAsyncTask,
+                run_options=genja.TaskRunOptions(task_timeout=0.02),
+            )
+        ).task_results[0]
 
     results = asyncio.run(run_case())
-    details = results.to_dict()["hosts"]["router1"]["outcome"]["Failed"]["details"]
+    details = results.to_dict()["hosts"]["router1"]["outcome"]["failed"]["details"]
     assert calls == ["10.0.0.1"]
     assert cancelled == ["10.0.0.1"]
     assert details["deadline_expired"] is True
@@ -558,11 +572,13 @@ def test_sync_invocation_rejects_python_async_deadline_before_start():
     runtime = Genja.from_hosts({
         "router1": Host(hostname="10.0.0.1", platform="ios"),
     }).with_runner("serial")
-    with pytest.raises(ValueError, match="cannot confirm cancellation"):
-        runtime.run_task(
-            AsyncTask,
-            run_options=genja.TaskRunOptions(task_timeout=0.02),
-        )
+    with pytest.raises(genja.RunError, match="cannot confirm cancellation"):
+        (
+            runtime.run_task(
+                AsyncTask,
+                run_options=genja.TaskRunOptions(task_timeout=0.02),
+            )
+        ).task_results[0]
     assert calls == []
 
 
@@ -579,12 +595,14 @@ def test_python_async_deadline_rejects_unobservable_connection_setup():
         runtime = Genja.from_hosts({
             "router1": Host(hostname="10.0.0.1", platform="ios"),
         }).with_runner("serial")
-        return await runtime.run_task_async(
-            AsyncTask,
-            run_options=genja.TaskRunOptions(task_timeout=0.02),
-        )
+        return (
+            await runtime.run_task_async(
+                AsyncTask,
+                run_options=genja.TaskRunOptions(task_timeout=0.02),
+            )
+        ).task_results[0]
 
-    with pytest.raises(ValueError, match="cannot confirm cancellation"):
+    with pytest.raises(genja.RunError, match="cannot confirm cancellation"):
         asyncio.run(run_case())
     assert calls == []
 
@@ -620,7 +638,7 @@ def test_runtime_task_list_recovers_after_confirmed_python_async_timeout():
             defaults.timeout_control
             == genja.TaskListTimeoutControl.SKIP_REMAINING_FOR_HOST
         )
-        return await runtime.run_tasks_async(tasks, run_options=defaults)
+        return (await runtime.run_tasks_async(tasks, run_options=defaults)).task_results
 
     results = asyncio.run(run_case())
     assert results[0].failed_hosts == ["router1"]
@@ -655,15 +673,17 @@ def test_python_coroutine_still_running_after_grace_blocks_later_host_work():
         tasks = genja.Tasks()
         tasks.add_task(SlowTask)
         tasks.add_task(LaterTask)
-        results = await runtime.run_tasks_async(
-            tasks,
-            run_options=genja.TaskRunOptions(task_timeout=0.02),
-        )
-        later_result = await runtime.run_task_async(LaterTask)
+        results = (
+            await runtime.run_tasks_async(
+                tasks,
+                run_options=genja.TaskRunOptions(task_timeout=0.02),
+            )
+        ).task_results
+        later_result = (await runtime.run_task_async(LaterTask)).task_results[0]
         return results, later_result
 
     results, later_result = asyncio.run(run_case())
-    details = results[0].to_dict()["hosts"]["router1"]["outcome"]["Failed"]["details"]
+    details = results[0].to_dict()["hosts"]["router1"]["outcome"]["failed"]["details"]
     assert details["python_coroutine_completion_observed"] is False
     assert details["local_termination_confirmed"] is False
     assert results[1].skipped_hosts == ["router1"]
@@ -715,7 +735,7 @@ def test_mixed_sync_and_async_tasks_in_sequence():
             SyncBackupTask,
             AsyncBackupTask,
         ]:
-            result = await runtime.run_task_async(task_class)
+            result = (await runtime.run_task_async(task_class)).task_results[0]
             results.append(result)
         return results
 

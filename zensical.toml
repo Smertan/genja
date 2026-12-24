@@ -5,7 +5,10 @@ copyright = "Copyright &copy; 2026 Genja by Smertan Networks Ltd"
 docs_dir = "docs"
 site_dir = "site"
 draft_docs = "/design/"
-extra_css = ["assets/stylesheets/tui-example.css"]
+extra_css = [
+  "assets/stylesheets/tui-example.css",
+  "assets/stylesheets/reference-tables.css",
+]
 repo_url = "https://github.com/Smertan/genja"
 nav = [
   {"Home" = "index.md"},

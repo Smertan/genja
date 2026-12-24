@@ -12,6 +12,9 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``RunnerConfig``
 - ``RunnerTaskRetryConfig``
 - ``LoggingConfig``
+
+``CoreConfig`` configures managed idle expiry and oldest-idle capacity eviction.
+High-level invocations close eligible sessions unless cross-run reuse retains them.
 """
 
 from __future__ import annotations
@@ -56,20 +59,57 @@ class OptionsConfig:
         ...
 
 class CoreConfig:
-    """Core runtime behavior settings."""
+    """Core settings, including optional managed connection idle expiry."""
 
-    def __init__(self, raise_on_error: bool | None = None) -> None:
+    def __init__(
+        self,
+        raise_on_error: bool | None = None,
+        *,
+        connection_idle_timeout: float | None = None,
+        max_idle_connections: int | None = None,
+        reuse_connections_across_runs: bool = False,
+        shutdown_timeout: float | None = None,
+    ) -> None:
         """Create core runtime settings.
 
         Args:
             raise_on_error: Whether task execution should raise when errors occur.
                 When omitted, the runtime default is used.
+            connection_idle_timeout: Positive finite seconds or None for disabled expiry.
+                Zero is invalid. Expiry starts after final lease and operation release.
+            max_idle_connections: Nonnegative integer or None for no count limit.
+                Oldest idle instances retire above the limit; zero requests no idle retention.
+                Active usage is excluded. This limit works with idle expiry disabled.
+            reuse_connections_across_runs: Requested post-run retention, requiring
+                a positive idle timeout. Retains eligible unused sessions at run completion.
+            shutdown_timeout: Positive finite total explicit shutdown seconds;
+                None uses the 30-second default. Separate from runner cleanup_timeout.
         """
         ...
 
     @property
     def raise_on_error(self) -> bool:
         """Whether task execution should raise when errors occur."""
+        ...
+
+    @property
+    def shutdown_timeout(self) -> float:
+        """Total explicit shutdown observation seconds; defaults to 30."""
+        ...
+
+    @property
+    def connection_idle_timeout(self) -> float | None:
+        """Managed idle expiry seconds or None for disabled expiry; zero is invalid."""
+        ...
+
+    @property
+    def max_idle_connections(self) -> int | None:
+        """Idle count limit; None is unlimited, zero retains none; oldest idle instances retire first."""
+        ...
+
+    @property
+    def reuse_connections_across_runs(self) -> bool:
+        """Retain eligible unused sessions between invocations; requires positive idle seconds."""
         ...
 
 class InventoryConfig:

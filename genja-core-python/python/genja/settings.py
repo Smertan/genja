@@ -12,6 +12,9 @@ directly. The top-level package re-exports these names for compatibility, but
 - ``RunnerConfig``
 - ``RunnerTaskRetryConfig``
 - ``LoggingConfig``
+
+``CoreConfig`` configures managed idle expiry and oldest-idle capacity eviction.
+High-level invocations close eligible sessions unless cross-run reuse retains them.
 """
 
 from .genja import (

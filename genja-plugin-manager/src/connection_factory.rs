@@ -112,9 +112,9 @@
 //!         Ok(())
 //!     }
 //!
-//!     fn close(&mut self) -> ConnectionKey {
+//!     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 //!         // Clean up connection
-//!         self.key.clone()
+//!         Ok(self.key.clone())
 //!     }
 //!
 //!     fn is_alive(&self) -> bool {
@@ -247,7 +247,7 @@
 //!
 //! // Close connection
 //! drop(conn);
-//! connection_manager.close_connection(&key);
+//! connection_manager.close_connection(&key).expect("close succeeds");
 //! # Ok(())
 //! # }
 //! ```
@@ -316,7 +316,7 @@ pub struct PluginConnectionAdapter {
     /// Tracks whether the connection is currently alive.
     ///
     /// This flag is set to `true` when `open()` succeeds and reset to `false`
-    /// when `close()` is called. It provides a quick way to check connection
+    /// when `close()` succeeds. It provides a quick way to check connection
     /// status without querying the plugin directly.
     alive: bool,
 }
@@ -470,7 +470,7 @@ impl Connection for PluginConnectionAdapter {
         self.inner.execute_command(command).await
     }
 
-    /// Closes the connection and returns its key.
+    /// Close the underlying connection, preserving its typed failure.
     ///
     /// Delegates the connection teardown to the underlying plugin and resets
     /// the `alive` flag to `false`. The connection key is returned for tracking
@@ -482,7 +482,8 @@ impl Connection for PluginConnectionAdapter {
     ///
     /// # State Changes
     ///
-    /// Always sets `alive` to `false`, regardless of the plugin's close operation result.
+    /// Sets `alive` to `false` only after success. Failure retains the last known
+    /// state and does not claim the backend session closed.
     ///
     /// # Examples
     ///
@@ -491,13 +492,13 @@ impl Connection for PluginConnectionAdapter {
     ///
     /// // let mut adapter: Box<dyn Connection> = ...;
     /// // adapter.open(&params)?;
-    /// // let key = adapter.close();
+    /// // let key = adapter.close()?;
     /// // assert!(!adapter.is_alive());
     /// ```
-    fn close(&mut self) -> ConnectionKey {
-        let key = self.inner.close();
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+        let key = self.inner.close()?;
         self.alive = false;
-        key
+        Ok(key)
     }
 }
 
@@ -599,6 +600,7 @@ mod tests {
         name: &'static str,
         key: ConnectionKey,
         alive: bool,
+        fail_close: bool,
     }
 
     impl TestConnection {
@@ -607,6 +609,7 @@ mod tests {
                 name,
                 key,
                 alive: false,
+                fail_close: false,
             }
         }
     }
@@ -631,14 +634,33 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+            if self.fail_close {
+                return Err("backend refused close".into());
+            }
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
 
         fn is_alive(&self) -> bool {
             self.alive
         }
+    }
+
+    #[test]
+    fn adapter_preserves_close_failure_and_last_known_liveness() {
+        let mut plugin = TestConnection::new("ssh", ConnectionKey::new("router1", "ssh"));
+        plugin.fail_close = true;
+        plugin.alive = true;
+        let mut adapter = PluginConnectionAdapter::new(Box::new(plugin));
+        adapter.alive = true;
+        let error = adapter.close().unwrap_err();
+        assert_eq!(
+            error,
+            genja_core::inventory::ConnectionCloseError::from("backend refused close")
+        );
+        assert_eq!(error.to_string(), "backend refused close");
+        assert!(adapter.is_alive());
     }
 
     #[derive(Debug)]
@@ -703,7 +725,7 @@ mod tests {
         run_async(adapter.open(&default_params())).unwrap();
         assert!(adapter.is_alive());
 
-        let closed_key = adapter.close();
+        let closed_key = adapter.close().expect("close succeeds");
         assert_eq!(closed_key, key);
         assert!(!adapter.is_alive());
     }
@@ -749,7 +771,7 @@ mod tests {
             assert!(!guard.is_alive());
             run_async(guard.open(&default_params())).unwrap();
             assert!(guard.is_alive());
-            let closed_key = guard.close();
+            let closed_key = guard.close().expect("close succeeds");
             assert_eq!(closed_key, key);
             assert!(!guard.is_alive());
         }
@@ -777,7 +799,9 @@ mod tests {
         assert_eq!(counters.close_calls, 0);
 
         drop(connection);
-        connection_manager.close_connection(&key);
+        connection_manager
+            .close_connection(&key)
+            .expect("close succeeds");
         let counters = connection_manager.connection_counters_for("ssh").unwrap();
         assert_eq!(counters.create_calls, 1);
         assert_eq!(counters.open_calls, 1);
@@ -935,7 +959,7 @@ mod tests {
         thread_a.join().unwrap();
         thread_b.join().unwrap();
 
-        manager.close_connection(&key);
+        manager.close_connection(&key).expect("close succeeds");
         let counters = manager.connection_counters_for("ssh").unwrap();
 
         assert_eq!(counters.create_calls, 1);
@@ -967,8 +991,10 @@ mod tests {
                 Err("boom".into())
             }
 
-            fn close(&mut self) -> ConnectionKey {
-                ConnectionKey::new("host1", "fail")
+            fn close(
+                &mut self,
+            ) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+                Ok(ConnectionKey::new("host1", "fail"))
             }
 
             fn is_alive(&self) -> bool {

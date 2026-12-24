@@ -1,5 +1,6 @@
 //! Initial opening policy and exclusive ownership of interrupted attempts.
 
+use super::leases::OpeningScope;
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -115,6 +116,16 @@ impl ConnectionOpenOptions {
             kind: error.kind(),
             message: error.message().to_owned(),
         });
+        if let Some(close) = error.cleanup_close() {
+            metadata.cleanup = Some(ConnectionCleanupMetadata {
+                grace_seconds: self.cleanup.limit().as_secs_f64(),
+                elapsed_seconds: self.cleanup.elapsed().as_secs_f64(),
+                local_termination_confirmed: error.local_termination_confirmed(),
+                connection_close_observed: close.close_returned,
+                close: Some(close.clone()),
+                external_state_known: false,
+            });
+        }
         metadata.retry_exhausted = error.local_termination_confirmed
             && !error.task_deadline_expired
             && error.kind() == ConnectionFailureKind::Transient
@@ -183,13 +194,27 @@ async fn until<F: std::future::Future>(
 
 type Opened = Result<Arc<Mutex<dyn Connection>>, ConnectionOpenError>;
 
+async fn until_admission<F: std::future::Future>(
+    scope: Option<&OpeningScope>,
+    deadline: Option<Instant>,
+    future: F,
+) -> Result<F::Output, ConnectionOpenError> {
+    if let Some(scope) = scope {
+        scope.check()?;
+        tokio::select! { result = until(deadline, future) => result,
+        _ = scope.stopped() => Err(super::leases::admission_error()) }
+    } else {
+        until(deadline, future).await
+    }
+}
+
 /// The worker owns the lifecycle guard until it receives acceptance or finishes
 /// closure. Dropping the caller's acceptance sender requests cleanup; the worker
 /// never mutates a cache slot, so late completion cannot evict a newer instance.
 struct OpeningWorker {
     opened: oneshot::Receiver<Opened>,
     accept: std::sync::mpsc::Sender<()>,
-    finished: oneshot::Receiver<bool>,
+    close: ConnectionCloseHandle,
 }
 
 fn spawn_opening(
@@ -199,17 +224,25 @@ fn spawn_opening(
     lifecycle: OwnedMutexGuard<()>,
     existing: Option<tokio::sync::OwnedMutexGuard<dyn Connection>>,
     counters: Arc<DashMap<String, ConnectionCounters>>,
+    shutdown: Option<(OpeningScope, Arc<ConnectionCleanupBudget>)>,
 ) -> Result<OpeningWorker, ConnectionOpenError> {
     let (opened_tx, opened) = oneshot::channel();
     let (accept, accepted) = std::sync::mpsc::channel();
-    let (finished_tx, finished) = oneshot::channel();
+    let close = ConnectionCloseHandle::new(&key, None, ConnectionCloseReason::OpeningCleanup);
+    let worker_close = close.clone();
+    if let Some((scope, budget)) = &shutdown {
+        scope.check()?;
+        scope.track_close(close.clone(), budget.clone());
+    }
     let runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("genja-connection-open".into())
         .spawn(move || {
+            let _shutdown_owner = shutdown;
             let _runtime_context = runtime.enter();
             // Catch panics only to keep cleanup ownership. A panic is never evidence
             // of successful termination/closure: no completion acknowledgement is sent.
+            let mut cleanup_failed = false;
             let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let connection = match existing {
                     Some(guard) => {
@@ -233,7 +266,7 @@ fn spawn_opening(
                         ConnectionFailureKind::Permanent,
                         "required connection plugin supplied no instance",
                     )));
-                    let _ = finished_tx.send(false);
+                    worker_close.not_required();
                     return;
                 };
                 let mut guard = connection.blocking_lock();
@@ -247,27 +280,43 @@ fn spawn_opening(
                 let successful = result.is_ok();
                 let sent = opened_tx.send(result.map(|()| connection.clone())).is_ok();
                 let close_required = !(successful && sent && accepted.recv().is_ok());
-                if close_required {
-                    guard.close();
+                let cleanup = if close_required {
+                    worker_close.request();
                     counters
                         .entry(key.plugin_name.clone())
                         .or_default()
                         .close_calls += 1;
-                }
+                    guard.close().map(|_| true)
+                } else {
+                    Ok(false)
+                };
+                cleanup_failed = cleanup.is_err();
                 drop(guard);
-                let _ = finished_tx.send(close_required);
+                if close_required {
+                    worker_close.complete(cleanup.map(|_| ()));
+                } else {
+                    worker_close.not_required();
+                }
             }));
-            if completed.is_err() {
-                // A panicking backend cannot confirm cleanup. Keep this key fenced
+            if completed.is_err() || cleanup_failed {
+                if completed.is_err() {
+                    worker_close.unconfirmed(
+                        "connection opening worker panicked; local cleanup is unconfirmed",
+                    );
+                }
+                // Failed or panicking closure cannot confirm cleanup. Keep this key fenced
                 // even if another invocation was already waiting for its lifecycle lock.
                 std::mem::forget(lifecycle);
             }
         })
-        .map_err(|error| ConnectionOpenError::from(error.to_string()))?;
+        .map_err(|error| {
+            close.not_required();
+            ConnectionOpenError::from(error.to_string())
+        })?;
     Ok(OpeningWorker {
         opened,
         accept,
-        finished,
+        close,
     })
 }
 
@@ -286,11 +335,35 @@ impl ConnectionManager {
         params: &ResolvedConnectionParams,
         options: &ConnectionOpenOptions,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
+        self.open_connection_tracked(key, params, options, None)
+            .await
+    }
+
+    pub(super) async fn open_connection_with_admission(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        options: &ConnectionOpenOptions,
+        scope: &OpeningScope,
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
+        self.open_connection_tracked(key, params, options, Some(scope))
+            .await
+    }
+
+    async fn open_connection_tracked(
+        &self,
+        key: &ConnectionKey,
+        params: &ResolvedConnectionParams,
+        options: &ConnectionOpenOptions,
+        scope: Option<&OpeningScope>,
+    ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
         *options
             .metadata
             .lock()
             .expect("connection metadata lock poisoned") = Some(options.initial_metadata());
-        let mut result = self.open_initial_connection(key, params, options).await;
+        let mut result = self
+            .open_initial_connection(key, params, options, scope)
+            .await;
         if let Err(error) = &mut result {
             error.attempts = options
                 .execution_metadata()
@@ -308,6 +381,7 @@ impl ConnectionManager {
         key: &ConnectionKey,
         params: &ResolvedConnectionParams,
         options: &ConnectionOpenOptions,
+        scope: Option<&OpeningScope>,
     ) -> Result<Option<Arc<Mutex<dyn Connection>>>, ConnectionOpenError> {
         if options.max_attempts == 0
             || options
@@ -323,11 +397,14 @@ impl ConnectionManager {
             ConnectionOpenError::new(ConnectionFailureKind::Permanent, message)
         })?;
         for attempt in 1..=options.max_attempts {
-            let lifecycle = until(options.deadline, self.lock_connection_lifecycle(key)).await?;
+            let lifecycle =
+                until_admission(scope, options.deadline, self.lock_connection_lifecycle(key))
+                    .await?;
             let cached = self.get(key);
             let existing = match cached {
                 Some(connection) => {
-                    let guard = until(options.deadline, connection.lock_owned()).await?;
+                    let guard =
+                        until_admission(scope, options.deadline, connection.lock_owned()).await?;
                     if guard.is_alive() {
                         let mut slot = options
                             .metadata
@@ -367,7 +444,7 @@ impl ConnectionManager {
             let OpeningWorker {
                 mut opened,
                 accept,
-                finished,
+                close,
             } = spawn_opening(
                 factory.clone(),
                 key.clone(),
@@ -375,8 +452,9 @@ impl ConnectionManager {
                 lifecycle,
                 existing,
                 self.counters.clone(),
+                scope.map(|scope| (scope.clone(), options.cleanup.clone())),
             )?;
-            let outcome = until(cutoff, &mut opened).await;
+            let outcome = until_admission(scope, cutoff, &mut opened).await;
             let mut error = match outcome {
                 Ok(Ok(Ok(connection)))
                     if options
@@ -401,6 +479,7 @@ impl ConnectionManager {
                     return Ok(Some(connection));
                 }
                 Ok(Ok(Err(error))) => error,
+                Err(error) if scope.is_some_and(|scope| scope.check().is_err()) => error,
                 Ok(Err(_)) => ConnectionOpenError::from("connection opening worker failed"),
                 _ => {
                     if options
@@ -419,11 +498,16 @@ impl ConnectionManager {
                 }
             };
             drop(accept);
+            close.request();
             let cleanup_started = Instant::now();
             let cleanup_observation =
-                tokio::time::timeout(options.cleanup.remaining(), finished).await;
-            let close_observed = matches!(cleanup_observation, Ok(Ok(true)));
-            error.local_termination_confirmed = matches!(cleanup_observation, Ok(Ok(_)));
+                tokio::time::timeout(options.cleanup.remaining(), close.wait())
+                    .await
+                    .unwrap_or_else(|_| close.snapshot());
+            let close_observed = cleanup_observation.close_returned;
+            error.local_termination_confirmed = cleanup_observation.local_termination_confirmed();
+            error.cleanup_error = cleanup_observation.error.clone();
+            error.cleanup_close = Some(Box::new(cleanup_observation.clone()));
             options.cleanup.record(cleanup_started.elapsed());
             error.cleanup_elapsed = options.cleanup.elapsed();
             error.attempts = attempt;
@@ -460,6 +544,7 @@ impl ConnectionManager {
                     elapsed_seconds: options.cleanup.elapsed().as_secs_f64(),
                     local_termination_confirmed: error.local_termination_confirmed,
                     connection_close_observed: close_observed,
+                    close: Some(cleanup_observation),
                     external_state_known: false,
                 });
             }

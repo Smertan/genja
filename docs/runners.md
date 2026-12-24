@@ -1,5 +1,12 @@
 # Runners
 
+High-level single-task and task-list calls return `RunResults`, with ordered task
+trees and one separate cleanup report. Managed connections are finalized after
+the invocation, including execution errors. See [Inspect Results](tasks.md#inspect-results)
+for successful and failed invocation access, and [End Of Run Cleanup](connection.md#end-of-run-cleanup)
+for ownership and observation limits. Custom runner hooks return their task
+results to the high-level runtime, which owns invocation finalization.
+
 Runners control how Genja executes tasks across the selected hosts. A runner is
 selected by name in settings or with `with_runner(...)`.
 
@@ -81,8 +88,7 @@ An explicit `task_timeout` on a blocking task, declared by the task or supplied
 through `TaskRunOptions`, is rejected before connection setup or execution.
 The `runner.task_timeout` default is ignored for blocking tasks, so one runner
 can execute both async and blocking tasks. Use the connection plugin's own
-timeout settings for blocking work. A synchronous Rust invocation can still
-run an async task with a deadline.
+timeout settings for blocking work.
 For async task bodies, the selected limit starts when that task begins on a
 host and covers connection setup, checks, attempts, retry waits, and
 verification. Retry attempts share the same deadline. An expired task reports
@@ -96,15 +102,27 @@ Cleanup has a configurable maximum observation period (`runner.cleanup_timeout`,
 separate from the task deadline. Timeout details in the failed host result's
 `details` distinguish deadline expiry, cancellation requested, local completion,
 connection close requested, and whether `close()` returned. The
-`connection_close_observed` field records that the local close method returned;
-the connection API cannot confirm that the network socket closed successfully.
-Neither that field nor future polling stopped establishes the device outcome.
+`connection_close_observed` field records a returned close, including an error.
+`connection_close_success` records successful local closure. The optional
+`connection_close` object distinguishes pending, closed, failed, unconfirmed,
+and unnecessary closure, with the instance identity and any error diagnostic.
+The same snapshot appears under `execution_metadata.connection.cleanup.close`
+for initial setup. Failed cleanup or a pending lifecycle operation prevents
+clearing the host safety guard. Task-local completion observations alone do not
+establish successful connection cleanup or the device outcome.
+See [Closing Errors](connection.md#closing-errors) for the plugin close contract.
+The [Result Formats](tasks.md#result-formats) examples show how to read these
+fields and initial-setup close snapshots through either API.
+Normalized results use `outcome.failed.details`; raw results use
+`outcome.Failed.details`.
 Other hosts continue normally. A host with unconfirmed local
 cleanup remains unavailable to later invocations on the same `Genja` runtime
 and its filtered views. This guard is separate from the connection cache;
 closing or evicting a cached connection does not clear an unconfirmed host.
 If cleanup is still unconfirmed when the grace period ends, that runtime keeps
 the host unavailable; it does not infer completion from elapsed time.
+Backend completion alone does not clear this host safety guard. Returned result
+snapshots retain the observations made within the cleanup budget.
 
 Tune this setting cautiously for backend latency. Longer observation can
 accommodate slow cleanup; shorter observation returns sooner but may leave
@@ -112,10 +130,8 @@ completion unconfirmed. Neither guarantees clean connection termination or
 stopped remote work. See [Settings](settings.md) for configuration examples.
 
 Timeout details include `cleanup_elapsed_seconds`, measured after the task
-deadline, and `external_state_known: false`. The Python bridge also reports
-`python_coroutine_completion_observed` when it schedules a coroutine. These
-diagnostics appear only on deadline timeout results; ordinary result JSON has
-the same shape as before.
+deadline, and `external_state_known: false`. These diagnostics appear only on
+deadline timeout results; ordinary results omit them.
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -128,6 +144,9 @@ the same shape as before.
     unrelated blocking workers.
 
 === ":fontawesome-brands-python: Python"
+
+    The bridge reports `python_coroutine_completion_observed` when it schedules
+    a coroutine.
 
     `run_task_async()` and `run_tasks_async()` capture the running Python event
     loop. A Python async task without a Genja-managed connection can use a
@@ -159,27 +178,32 @@ override use runner defaults. The root override does not change subtasks.
 This resolution is per field, so a task can set `allow` while inheriting
 `max_attempts` and `delay_ms` from the runner.
 
-Algorithm selection has its own order. A root uses a custom Rust policy
-attached to its `TaskDefinition`, otherwise an explicit selection in its
-`TaskDefinition` retry override, otherwise its authored task metadata,
-otherwise a Rust invocation fallback, otherwise `runner.task_retry.policy`,
-otherwise fixed delay. When a root
-override exists without a policy selection, the authored policy is replaced
-along with the other authored retry metadata. A subtask uses its own explicit
-algorithm selection if present; otherwise it inherits the parent's selected
-algorithm. Each subtask still resolves `allow`, `max_attempts`, and
-`delay_ms` from its own metadata and the runner defaults.
+Algorithm selection has its own precedence. A subtask uses its own explicit
+selection if present; otherwise it inherits the parent's selected algorithm.
+Each subtask still resolves `allow`, `max_attempts`, and `delay_ms` from its own
+metadata and the runner defaults. A root override replaces authored retry
+metadata, including the authored policy when no override policy is selected.
+See [Tasks](tasks.md) for task-level retry override examples.
 
-Rust callers can add a root with its own policy using
-`tasks.add_task_with_retry_policy(task, policy)`.
-`Genja::run_task_with_retry_policy(...)` accepts a policy
-for one task tree, while `run_tasks_with_retry_policy(...)` supplies a fallback
-for roots in a list. Both have async forms. The built-in serial and threaded
-runners carry custom policies; other runner plugins must declare support or
-Genja reports an error when a custom policy is selected.
+=== ":fontawesome-brands-rust: Rust"
 
-See [Tasks](tasks.md) for Rust `#[genja_task(...)]` and Python `@task(...)`
-examples showing how to set task-level retry overrides.
+    A root selects its algorithm in this order: a custom policy attached to its
+    `TaskDefinition`, an explicit selection in its retry override, authored task
+    metadata, an invocation fallback, `runner.task_retry.policy`, then fixed delay.
+
+    Add a root with its own policy using
+    `tasks.add_task_with_retry_policy(task, policy)`.
+    `Genja::run_task_with_retry_policy(...)` accepts a policy for one task tree;
+    `run_tasks_with_retry_policy(...)` supplies a fallback for roots in a list.
+    Both have async forms. Built-in serial and threaded runners carry custom
+    policies; other runners must declare support or Genja reports an error.
+
+=== ":fontawesome-brands-python: Python"
+
+    A root selects a built-in algorithm from its retry override, authored task
+    metadata, `runner.task_retry.policy`, then fixed delay. Custom
+    `TaskRetryPolicy` implementations and invocation fallback policies are not
+    exposed by the Python API.
 
 ## Threaded Runner
 
@@ -268,32 +292,33 @@ runner:
 
 When running a task directly, the call may also provide a maximum depth.
 
-=== ":fontawesome-brands-rust: Rust"
-
-    ```rust
-    let results = genja.run_task(task, 1)?;
-    ```
-
-=== ":fontawesome-brands-python: Python"
-
-    ```python
-    import genja as genja_lib
-
-    results = genja.run_task(
-        CollectFacts,
-        run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
-    ```
-
 The depth limits recursive sub-task execution: the root is depth `0`, direct
 children are depth `1`, and a deeper task node records a failed host result
 instead of running. Use `0` for tasks without sub-tasks, or a higher value
 when sub-tasks should run.
 
-Rust `run_task(...)` and `run_tasks(...)` require the depth argument. Python
-uses `run_options=TaskRunOptions(...)` for runtime execution controls; when
-`run_options` is omitted or `TaskRunOptions.max_depth` is `None`, the runtime
-uses `runner.max_task_depth` from settings.
+=== ":fontawesome-brands-rust: Rust"
+
+    `run_task(...)` and `run_tasks(...)` require the depth argument.
+
+    ```rust
+    let results = genja.run_task(task, 1)?.into_task_results().remove(0);
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    Supply runtime execution controls through `run_options=TaskRunOptions(...)`.
+    When `run_options` is omitted or `TaskRunOptions.max_depth` is `None`, the
+    runtime uses `runner.max_task_depth` from settings.
+
+    ```python
+    import genja as genja_lib
+
+    results = (genja.run_task(
+        CollectFacts,
+        run_options=genja_lib.TaskRunOptions(max_depth=1),
+    )).task_results[0]
+    ```
 
 ## Multiple Tasks
 
@@ -317,17 +342,21 @@ it does not run separate root tasks from the same `Tasks` list at the same time.
 Each `run_task` or `run_tasks` call schedules work independently. Runner worker
 limits and the `serial` runner apply within one invocation; they do not
 serialize separate invocations. Concurrent async calls or calls from separate
-OS threads can run task bodies on the same host at the same time. The connection
-cache protects individual connection operations, not the full task. Steps may
-interleave, and timeout cleanup in one invocation may affect a connection used
-by another. Genja does not guarantee ordering or isolation between concurrent
-invocations on the same host.
+OS threads can run task bodies on the same host at the same time. The managed
+connection pool serializes individual connection operations, not the full task.
+Steps may interleave. Usage leases protect active managed users while a timeout
+retires a connection; retirement bars new acquisitions and waits for existing
+users. Unconfirmed cleanup keeps the host unavailable. Genja does not guarantee
+ordering or task-level isolation between concurrent invocations on the same host.
 
 These examples assume both tasks select the same host. The first pair in each
 tab can overlap; run potentially conflicting work sequentially as shown after
 them.
 
 === ":fontawesome-brands-rust: Rust"
+
+    Raw custom connection resolvers remain responsible for their own shared
+    references outside Genja's managed pool.
 
     Separate OS threads can overlap synchronous calls:
 
@@ -358,12 +387,12 @@ them.
 
     ```rust
     // Synchronous caller
-    genja.run_task(FirstTask, 0)?;
-    genja.run_task(SecondTask, 0)?;
+    genja.run_task(FirstTask, 0)?.into_task_results().remove(0);
+    genja.run_task(SecondTask, 0)?.into_task_results().remove(0);
 
     // Inside an async function
-    genja.run_task_async(FirstTask, 0).await?;
-    genja.run_task_async(SecondTask, 0).await?;
+    genja.run_task_async(FirstTask, 0).await?.into_task_results().remove(0);
+    genja.run_task_async(SecondTask, 0).await?.into_task_results().remove(0);
     ```
 
 === ":fontawesome-brands-python: Python"
@@ -395,12 +424,12 @@ them.
 
     ```python
     # Synchronous caller
-    runtime.run_task(FirstTask)
-    runtime.run_task(SecondTask)
+    (runtime.run_task(FirstTask)).task_results[0]
+    (runtime.run_task(SecondTask)).task_results[0]
 
     # Inside an async function
-    await runtime.run_task_async(FirstTask)
-    await runtime.run_task_async(SecondTask)
+    (await runtime.run_task_async(FirstTask)).task_results[0]
+    (await runtime.run_task_async(SecondTask)).task_results[0]
     ```
 
 If timeout cleanup remains unconfirmed, later work that reaches the host check
@@ -439,7 +468,7 @@ from async task deadlines.
     let options = TaskListRunOptions::new(
         TaskRunOptions::new(1).with_task_timeout(Duration::from_secs(30)),
     );
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
     ```
 
     Existing calls that pass `TaskRunOptions` use both blocking defaults. The
@@ -457,13 +486,17 @@ from async task deadlines.
     let options = TaskListRunOptions::new(TaskRunOptions::new(1))
         .with_failure_control(TaskListFailureControl::Continue)
         .with_timeout_control(TaskListTimeoutControl::Continue);
-    let results = genja.run_tasks_with_options(tasks, options)?;
+    let results = genja.run_tasks_with_options(tasks, options)?.into_task_results();
     ```
 
     Unconfirmed timeout cleanup still keeps the host unavailable. With either
     control set to `SkipRemainingForHost`, a recovery root can restore
     eligibility after its full tree passes, provided timeout cleanup was
     confirmed.
+
+    The default failure-blocking mode calls the runner's `run_task` method for
+    each root to decide host eligibility between roots. A custom runner's
+    `run_tasks` override is used only when both controls are explicitly `Continue`.
 
 === ":fontawesome-brands-python: Python"
 
@@ -473,7 +506,7 @@ from async task deadlines.
     options = genja.TaskListRunOptions(
         task_options=genja.TaskRunOptions(task_timeout=30),
     )
-    results = runtime.run_tasks(tasks, run_options=options)
+    results = (runtime.run_tasks(tasks, run_options=options)).task_results
     ```
 
     `run_tasks_async(...)` accepts the same options. Omitting `task_options`
@@ -487,18 +520,13 @@ from async task deadlines.
         failure_control=genja.TaskListFailureControl.CONTINUE,
         timeout_control=genja.TaskListTimeoutControl.CONTINUE,
     )
-    results = runtime.run_tasks(tasks, run_options=options)
+    results = (runtime.run_tasks(tasks, run_options=options)).task_results
     ```
 
     Unconfirmed timeout cleanup still keeps the host unavailable. With either
     control set to `SKIP_REMAINING_FOR_HOST`, a recovery root can restore
     eligibility after its full tree passes, provided timeout cleanup was
     confirmed.
-
-Rust's default failure-blocking mode calls the runner's `run_task` method for
-each root to make host eligibility decisions between roots. A custom runner's
-`run_tasks` override is used only when both failure and timeout controls are
-explicitly `Continue`.
 
 ## Empty Host Selections
 

@@ -108,14 +108,14 @@ router2
 
 ## Run A Task
 
-Rust callers can use either:
-
-- `run_task(...)` from synchronous code
-- `run_task_async(...)` from inside `#[tokio::main]` or another active Tokio runtime
-
-The sync wrapper returns an error if it is called from an active Tokio runtime.
-
 === ":fontawesome-brands-rust: Rust"
+
+    Use either:
+
+    - `run_task(...)` from synchronous code
+    - `run_task_async(...)` from inside `#[tokio::main]` or another active Tokio runtime
+
+    The sync wrapper returns an error if it is called from an active Tokio runtime.
 
     ```rust
     use genja::genja_core::inventory::Host;
@@ -146,7 +146,7 @@ The sync wrapper returns an error if it is called from an active Tokio runtime.
 
     fn main() -> Result<(), genja::GenjaError> {
         let genja = Genja::from_settings_file("settings.yaml")?;
-        let results = genja.run_task(CollectFacts, 1)?;
+        let results = genja.run_task(CollectFacts, 1)?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -167,7 +167,7 @@ The sync wrapper returns an error if it is called from an active Tokio runtime.
         let genja = Genja::from_settings_file("settings.yaml")?;
         let results = genja
             .run_task_async(CollectFacts, 1)
-            .await?;
+            .await?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -210,10 +210,10 @@ The sync wrapper returns an error if it is called from an active Tokio runtime.
 
 
     genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
+    results = (genja.run_task(
         CollectFacts,
         run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
+    )).task_results[0]
 
     print(results.to_json(pretty=True))
     ```
@@ -240,7 +240,7 @@ The sync wrapper returns an error if it is called from an active Tokio runtime.
             connection = context.connection()
             show_version = None
             if connection is not None:
-                show_version = await connection.execute_command("show version")
+                show_version = await connection.execute_command_async("show version")
 
             return TaskSuccessResult(
                 summary=f"collected facts from {host.hostname}",
@@ -255,10 +255,10 @@ The sync wrapper returns an error if it is called from an active Tokio runtime.
 
     async def main() -> None:
         genja = genja_lib.Genja.from_settings_file("settings.yaml")
-        results = await genja.run_task_async(
+        results = (await genja.run_task_async(
             CollectFactsAsync,
             run_options=genja_lib.TaskRunOptions(max_depth=1),
-        )
+        )).task_results[0]
 
         print(results.to_json(pretty=True))
 

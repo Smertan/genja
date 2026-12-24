@@ -309,7 +309,7 @@ def test_registered_python_task_kwargs_factory_constructs_from_input():
     )
 
     result = task_definition.run_on_host(Host(hostname="router1"))
-    assert result.to_dict()["hosts"]["router1"]["outcome"]["Passed"]["summary"] == (
+    assert result.to_dict()["hosts"]["router1"]["outcome"]["passed"]["summary"] == (
         "edge-inbound:1"
     )
 
@@ -332,7 +332,7 @@ def test_registered_python_task_default_factory_rejects_input():
     )
     result = task_definition.run_on_host(Host(hostname="router1"))
 
-    assert result.to_dict()["hosts"]["router1"]["outcome"]["Passed"]["summary"] == (
+    assert result.to_dict()["hosts"]["router1"]["outcome"]["passed"]["summary"] == (
         "default"
     )
     with pytest.raises(
@@ -533,14 +533,14 @@ def test_task_definition_run_on_host_executes_python_body():
 
     assert result.passed_hosts == ["router1"]
     assert (
-        data["hosts"]["router1"]["outcome"]["Passed"]["summary"] == "backed up router1"
+        data["hosts"]["router1"]["outcome"]["passed"]["summary"] == "backed up router1"
     )
     assert (
-        data["hosts"]["router1"]["outcome"]["Passed"]["metadata"]["sub_task_name"]
+        data["hosts"]["router1"]["outcome"]["passed"]["metadata"]["sub_task_name"]
         == "verify_backup_plain"
     )
     assert (
-        data["hosts"]["router1"]["outcome"]["Passed"]["metadata"]["backup_path"]
+        data["hosts"]["router1"]["outcome"]["passed"]["metadata"]["backup_path"]
         == "/tmp/configs"
     )
 
@@ -655,8 +655,8 @@ def test_python_task_policy_overrides_runner_policy_during_execution():
         {"router1": Host(hostname="router1")}, settings=settings
     )
 
-    inherited = runtime.run_task(RunnerNoRetryTask)
-    overridden = runtime.run_task(TaskFixedRetryTask)
+    inherited = (runtime.run_task(RunnerNoRetryTask)).task_results[0]
+    overridden = (runtime.run_task(TaskFixedRetryTask)).task_results[0]
 
     assert inherited_attempts == [1]
     assert (
@@ -698,7 +698,7 @@ def test_python_backed_task_dry_run_calls_dry_run_not_start():
     assert calls == ["dry_run"]
     assert result.passed_hosts == ["router1"]
     host_result = result.to_dict()["hosts"]["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["changed"] is True
     assert host_result["execution_metadata"]["dry_run"] is True
 
 
@@ -717,10 +717,10 @@ def test_python_backed_task_can_return_passed_with_warnings():
 
     assert result.passed_hosts == ["router1"]
     host_result = result.to_dict()["hosts"]["router1"]
-    assert host_result["outcome"]["PassedWithWarnings"]["summary"] == (
+    assert host_result["outcome"]["passed_with_warnings"]["summary"] == (
         "state appears converged"
     )
-    assert host_result["outcome"]["PassedWithWarnings"]["warnings"] == [
+    assert host_result["outcome"]["passed_with_warnings"]["warnings"] == [
         "previous attempt may have skipped finalization"
     ]
 
@@ -778,9 +778,9 @@ def test_python_backed_idempotent_task_converged_check_skips_start():
     assert task_definition.idempotency == IdempotencyMode.CHECK
     assert task_definition.to_dict()["idempotency"] == "check"
     assert calls == ["check"]
-    assert host_result["outcome"]["Passed"]["changed"] is False
-    assert host_result["outcome"]["Passed"]["summary"] == "router1 already configured"
-    assert host_result["outcome"]["Passed"]["metadata"] == {
+    assert host_result["outcome"]["passed"]["changed"] is False
+    assert host_result["outcome"]["passed"]["summary"] == "router1 already configured"
+    assert host_result["outcome"]["passed"]["metadata"] == {
         "idempotency": {
             "state": "converged",
             "details": {"current": "desired"},
@@ -806,7 +806,7 @@ def test_python_backed_idempotent_task_change_required_invokes_start():
 
     assert calls == ["check", "start"]
     assert (
-        result.to_dict()["hosts"]["router1"]["outcome"]["Passed"]["summary"]
+        result.to_dict()["hosts"]["router1"]["outcome"]["passed"]["summary"]
         == "applied"
     )
 
@@ -835,8 +835,8 @@ def test_python_backed_check_and_verify_preserves_applied_result_when_converged(
 
     assert calls == ["check", "start", "check"]
     assert result.passed_hosts == ["router1"]
-    assert host_result["outcome"]["Passed"]["changed"] is True
-    assert host_result["outcome"]["Passed"]["summary"] == "applied"
+    assert host_result["outcome"]["passed"]["changed"] is True
+    assert host_result["outcome"]["passed"]["summary"] == "applied"
 
 
 def test_python_backed_check_and_verify_fails_when_post_check_requires_change():
@@ -864,7 +864,7 @@ def test_python_backed_check_and_verify_fails_when_post_check_requires_change():
 
     assert calls == ["check", "start", "check"]
     assert result.failed_hosts == ["router1"]
-    failure = host_result["outcome"]["Failed"]
+    failure = host_result["outcome"]["failed"]
     assert failure["kind"] == "Validation"
     assert failure["message"] == "Configuration did not converge after application"
     assert failure["details"] == {
@@ -897,16 +897,16 @@ def test_python_backed_idempotent_pre_check_exception_fails_only_affected_host()
         "router1": Host(hostname="10.0.0.1"),
         "router2": Host(hostname="10.0.0.2"),
     }).with_runner("serial")
-    result = runtime.run_task(IdempotentCheckExceptionTask)
+    result = (runtime.run_task(IdempotentCheckExceptionTask)).task_results[0]
     data = result.to_dict()
 
     assert calls == ["check:10.0.0.1", "check:10.0.0.2"]
     assert result.failed_hosts == ["router1"]
     assert result.passed_hosts == ["router2"]
     assert (
-        "inspection failed" in data["hosts"]["router1"]["outcome"]["Failed"]["message"]
+        "inspection failed" in data["hosts"]["router1"]["outcome"]["failed"]["message"]
     )
-    assert data["hosts"]["router2"]["outcome"]["Passed"]["changed"] is False
+    assert data["hosts"]["router2"]["outcome"]["passed"]["changed"] is False
 
 
 def test_python_backed_idempotent_task_dry_run_does_not_call_check():
@@ -958,7 +958,7 @@ def test_python_backed_task_dry_run_fails_unsupported_without_start():
     assert task_definition.supports_dry_run is False
     assert calls == []
     host_result = result.to_dict()["hosts"]["router1"]
-    assert "does not support dry-run" in host_result["outcome"]["Failed"]["message"]
+    assert "does not support dry-run" in host_result["outcome"]["failed"]["message"]
     assert host_result["execution_metadata"]["dry_run"] is True
 
 

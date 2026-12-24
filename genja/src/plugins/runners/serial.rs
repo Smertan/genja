@@ -169,7 +169,11 @@ impl PluginRunner for SerialRunnerPlugin {
                     runner_config,
                     run_options,
                 )
-                .await?;
+                .await;
+            let task_results = match task_results {
+                Ok(result) => result,
+                Err(error) => return Err(GenjaError::with_partial_task_results(results, error)),
+            };
             results.push(task_results);
         }
         Ok(results)

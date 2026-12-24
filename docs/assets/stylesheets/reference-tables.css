@@ -1,0 +1,11 @@
+.md-typeset #shutdown-report-fields th:first-child,
+.md-typeset #shutdown-report-fields td:first-child {
+  white-space: nowrap;
+  width: 1%;
+}
+
+.md-typeset #shutdown-report-fields td:first-child code {
+  overflow-wrap: normal;
+  white-space: nowrap;
+  word-break: normal;
+}

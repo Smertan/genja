@@ -5,6 +5,8 @@
 //! This crate provides the [`Genja`] type, which orchestrates inventory management,
 //! plugin loading, and task execution. It serves as the primary entry point for
 //! building and running network automation workflows.
+//! [`Genja::shutdown`] and [`Genja::shutdown_async`] stop admission across shared
+//! views and return a bounded observation of manager cleanup and pending work.
 //!
 //! ## Quick Start
 //!
@@ -104,14 +106,17 @@ pub use ::async_trait::async_trait;
 pub use genja_cli as cli;
 pub use genja_core;
 pub use genja_core::GenjaError;
+pub use genja_core::inventory::ConnectionShutdownReport;
 use genja_core::inventory::{
-    Connection, ConnectionKey, Host, Hosts, Inventory, ResolvedConnectionParams,
+    Connection, ConnectionHandle, ConnectionKey, ConnectionLease, ConnectionRun, Host, Hosts,
+    Inventory, ResolvedConnectionParams,
 };
 use genja_core::settings::RunnerConfig;
 use genja_core::task::{
     HostTaskResult, Task, TaskConnectionResolver, TaskDefinition, TaskFailureKind, TaskInfo,
     TaskProcessorResolver, TaskResults, TaskResultsSummary, TaskRetryPolicy, Tasks,
 };
+pub use genja_core::task::{RunError, RunResults};
 pub use genja_core::task::{SubtaskContinuation, TaskRunOptions};
 pub use genja_core::task::{TaskListFailureControl, TaskListRunOptions, TaskListTimeoutControl};
 use genja_core::{ConfigLoadError, NatString, Settings};
@@ -170,10 +175,137 @@ pub struct Genja {
 
 pub mod plugins;
 
+/// Own finalization separately from resolver/lease clones, including caller drop.
+struct RunFinalizer {
+    pool: genja_core::inventory::ManagedConnectionPool,
+    run: ConnectionRun,
+    timeout: Duration,
+}
+
+impl RunFinalizer {
+    fn new(inventory: &Inventory, run: ConnectionRun, timeout: Duration) -> Self {
+        Self {
+            pool: inventory.managed_connections().clone(),
+            run,
+            timeout,
+        }
+    }
+
+    async fn finish(
+        &self,
+        mut task_results: Vec<TaskResults>,
+        error: Option<GenjaError>,
+    ) -> Result<RunResults, GenjaError> {
+        let error = error.map(|error| {
+            let (partial, original) = error.into_partial_task_results();
+            task_results.extend(partial);
+            original
+        });
+        let mut cleanup = self
+            .pool
+            .request_run_finalization(&self.run, self.timeout)
+            .wait()
+            .await;
+        for root in &task_results {
+            append_initial_cleanup(root, &mut cleanup);
+        }
+        log_run_cleanup(&cleanup);
+        let results = RunResults::new(task_results, cleanup);
+        if error.is_some() || !results.cleanup().is_successful() {
+            Err(GenjaError::Run(Box::new(RunError::new(results, error))))
+        } else {
+            Ok(results)
+        }
+    }
+}
+
+/// Log one observed invocation snapshot, without resolved parameters or backend text.
+fn log_run_cleanup(report: &genja_core::inventory::RunCleanupReport) {
+    use genja_core::inventory::RunCleanupDisposition;
+    let summary = report.summary();
+    info!(target: "genja::cleanup",
+        "finished run cleanup: run_id={} total={} closed={} failed={} unconfirmed={} deferred={} shared={} retained={} elapsed_seconds={:.6}",
+        summary.run_id, summary.total, summary.closed, summary.failed,
+        summary.unconfirmed, summary.deferred, summary.shared, summary.retained,
+        summary.elapsed_seconds);
+    for entry in &report.entries {
+        let diagnostic = match entry.disposition {
+            RunCleanupDisposition::Failed => "backend_close_failed",
+            RunCleanupDisposition::Unconfirmed => "local_cleanup_unconfirmed",
+            RunCleanupDisposition::Deferred => "active_usage_pending",
+            RunCleanupDisposition::Shared => "another_run_owns_connection",
+            RunCleanupDisposition::Retained => "cross_run_retention",
+            RunCleanupDisposition::Closed => continue,
+        };
+        let reason = entry.close.as_ref().map(|close| close.reason);
+        let state = entry.close.as_ref().map(|close| close.state);
+        if matches!(
+            entry.disposition,
+            RunCleanupDisposition::Shared | RunCleanupDisposition::Retained
+        ) {
+            log::debug!(target: "genja::cleanup",
+                "run cleanup detail: run_id={} host={:?} plugin={:?} generation={:?} disposition={:?} diagnostic={diagnostic}",
+                report.run_id, entry.hostname, entry.plugin_name, entry.generation, entry.disposition);
+        } else {
+            log::warn!(target: "genja::cleanup",
+                "run cleanup incomplete: run_id={} host={:?} plugin={:?} generation={:?} disposition={:?} reason={reason:?} state={state:?} diagnostic={diagnostic}",
+                report.run_id, entry.hostname, entry.plugin_name, entry.generation, entry.disposition);
+        }
+    }
+}
+
+/// Failed/recovered initial attempts can close before a managed generation exists.
+/// Preserve their already-observed evidence without granting another task budget.
+fn append_initial_cleanup(
+    root: &TaskResults,
+    report: &mut genja_core::inventory::RunCleanupReport,
+) {
+    use genja_core::inventory::{ConnectionCloseState, RunCleanupDisposition, RunCleanupEntry};
+    for (_, host) in root.hosts().iter() {
+        if let Some(close) = host
+            .execution_metadata()
+            .connection()
+            .and_then(|connection| connection.cleanup.as_ref())
+            .and_then(|cleanup| cleanup.close.as_ref())
+            .filter(|close| {
+                close.generation.is_none() && close.state != ConnectionCloseState::NotRequired
+            })
+        {
+            let disposition = if close.local_termination_confirmed() {
+                RunCleanupDisposition::Closed
+            } else if close.state == ConnectionCloseState::Failed {
+                RunCleanupDisposition::Failed
+            } else if close.deferred_active_use {
+                RunCleanupDisposition::Deferred
+            } else {
+                RunCleanupDisposition::Unconfirmed
+            };
+            report.entries.push(RunCleanupEntry {
+                hostname: close.hostname.clone(),
+                plugin_name: close.plugin_name.clone(),
+                generation: None,
+                disposition,
+                close: Some(close.clone()),
+            });
+        }
+    }
+    for (_, child) in root.sub_tasks().iter() {
+        append_initial_cleanup(child, report);
+    }
+}
+
+impl Drop for RunFinalizer {
+    fn drop(&mut self) {
+        // Starts no backend work on this thread and never waits for completion.
+        self.pool.request_run_finalization(&self.run, self.timeout);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RuntimeTaskConnectionResolver {
     inventory: Arc<Inventory>,
     unavailable_hosts: Arc<StdMutex<HashMap<String, usize>>>,
+    run: ConnectionRun,
 }
 
 impl RuntimeTaskConnectionResolver {
@@ -184,11 +316,16 @@ impl RuntimeTaskConnectionResolver {
     fn new(
         inventory: Arc<Inventory>,
         unavailable_hosts: Arc<StdMutex<HashMap<String, usize>>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, GenjaError> {
+        let run = inventory
+            .managed_connections()
+            .begin_run()
+            .map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))?;
+        Ok(Self {
             inventory,
             unavailable_hosts,
-        }
+            run,
+        })
     }
 
     /// Resolve the task's connection key and current inventory parameters.
@@ -221,6 +358,101 @@ impl RuntimeTaskConnectionResolver {
 
 #[async_trait]
 impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
+    fn admit_task_execution(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+    ) -> Result<
+        Option<genja_core::inventory::ConnectionTaskGuard>,
+        genja_core::inventory::ConnectionOpenError,
+    > {
+        self.inventory
+            .managed_connections()
+            .admit_task(task.name(), hostname)
+            .map(Some)
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        self.inventory.managed_connections().is_shutting_down()
+    }
+
+    async fn wait_for_shutdown(&self) {
+        self.inventory
+            .managed_connections()
+            .wait_for_admission_stop()
+            .await;
+    }
+
+    async fn resolve_task_connection_lease(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        options: &genja_core::inventory::ConnectionOpenOptions,
+    ) -> Result<Option<ConnectionLease>, genja_core::inventory::ConnectionOpenError> {
+        use genja_core::inventory::{ConnectionFailureKind, ConnectionOpenError};
+        let Some((key, params)) = self
+            .task_connection_key_and_params(task, hostname)
+            .map_err(|error| {
+                ConnectionOpenError::new(ConnectionFailureKind::Permanent, error.to_string())
+            })?
+        else {
+            return Ok(None);
+        };
+        let result = self
+            .inventory
+            .managed_connections()
+            .acquire(&key, &params, options, &self.run)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.local_termination_confirmed())
+        {
+            self.mark_host_unavailable_after_timeout(hostname);
+        }
+        result
+    }
+
+    async fn replace_task_connection_lease(
+        &self,
+        task: &dyn Task,
+        hostname: &str,
+        previous: Option<&ConnectionHandle>,
+    ) -> Result<Option<ConnectionLease>, GenjaError> {
+        if self.host_unavailable_after_timeout(hostname) {
+            return Err(GenjaError::Message(
+                "connection cleanup is unconfirmed for this host".into(),
+            ));
+        }
+        let Some((key, params)) = self.task_connection_key_and_params(task, hostname)? else {
+            return Ok(None);
+        };
+        let result = self
+            .inventory
+            .managed_connections()
+            .replace(&key, &params, &self.run, previous)
+            .await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.local_termination_confirmed())
+        {
+            self.mark_host_unavailable_after_timeout(hostname);
+        }
+        result.map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))
+    }
+
+    fn request_task_connection_close_handle(
+        &self,
+        _task: &dyn Task,
+        _hostname: &str,
+        connection: Option<ConnectionHandle>,
+    ) -> Option<genja_core::inventory::ConnectionCloseHandle> {
+        Some(
+            self.inventory
+                .managed_connections()
+                .request_close(connection?),
+        )
+    }
+
     async fn resolve_task_connection(
         &self,
         task: &dyn Task,
@@ -279,18 +511,34 @@ impl TaskConnectionResolver for RuntimeTaskConnectionResolver {
         task: &dyn Task,
         hostname: &str,
         connection: Option<Arc<tokio::sync::Mutex<dyn Connection>>>,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+    ) -> Option<genja_core::inventory::ConnectionCloseHandle> {
         let key = task.get_connection_key(hostname)?;
         let connection = connection?;
         let inventory = Arc::clone(&self.inventory);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let worker = genja_core::inventory::ConnectionCloseOperation::new(
+            &key,
+            None,
+            genja_core::inventory::ConnectionCloseReason::TaskTimeout,
+        );
+        worker.request();
+        let handle = worker.handle();
         std::thread::spawn(move || {
-            let closed = inventory
-                .connections()
-                .close_connection_if_current(&key, &connection);
-            let _ = sender.send(closed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                inventory
+                    .connections()
+                    .close_connection_if_current(&key, &connection)
+            }));
+            match result {
+                Ok(Ok(true)) => worker.complete(Ok(())),
+                Ok(Err(error)) => worker.complete(Err(error)),
+                Ok(Ok(false)) => {
+                    worker.unconfirmed("expected connection instance was absent during close")
+                }
+                Err(_) => worker
+                    .unconfirmed("connection close worker panicked; local cleanup is unconfirmed"),
+            }
         });
-        Some(receiver)
+        Some(handle)
     }
 
     fn host_unavailable_after_timeout(&self, hostname: &str) -> bool {
@@ -506,6 +754,7 @@ impl Genja {
         genja.set_settings(settings);
         genja.load_plugins()?;
         genja.load_inventory_from_settings()?;
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 
@@ -514,6 +763,7 @@ impl Genja {
         genja.set_settings(settings);
         genja.load_plugins()?;
         genja.load_inventory_from_settings_async_strict().await?;
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 
@@ -530,6 +780,7 @@ impl Genja {
         genja.set_settings(settings);
         genja.load_plugins()?;
         genja.load_inventory_from_settings_async_strict().await?;
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 
@@ -664,6 +915,70 @@ impl Genja {
         &self.settings
     }
 
+    /// Stop new work and observe manager-wide shutdown using `core.shutdown_timeout`.
+    ///
+    /// Filtered views and clones share this operation. The returned report includes
+    /// unfinished work and unsuccessful closure without converting them into an error.
+    /// Repeated calls return the first operation's immutable report.
+    /// Use [`Self::shutdown_async`] inside a Tokio runtime.
+    pub fn shutdown(&self) -> Result<ConnectionShutdownReport, GenjaError> {
+        self.shutdown_with_timeout(self.settings.core().shutdown_timeout())
+    }
+
+    /// Observe shutdown with a positive total interval overriding the configured default.
+    /// The first shutdown request fixes the deadline; later overrides do not extend it.
+    /// Returns an error for invalid intervals, missing inventory, or observer setup failure.
+    /// Calling this from an active Tokio runtime returns an error; use the async variant.
+    pub fn shutdown_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<ConnectionShutdownReport, GenjaError> {
+        ensure_sync_execution_outside_tokio(
+            "shutdown_with_timeout()",
+            "shutdown_with_timeout_async()",
+        )?;
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                GenjaError::Message(format!("failed to build async runtime: {error}"))
+            })?;
+        let report = runtime.block_on(self.shutdown_with_timeout_async(timeout));
+        runtime.shutdown_timeout(Duration::ZERO);
+        report
+    }
+
+    /// Asynchronously observe manager-wide shutdown using `core.shutdown_timeout`.
+    /// Dropping this waiter does not cancel an already-started shutdown operation.
+    /// Inspect [`ConnectionShutdownReport::is_successful`] for local completion.
+    pub async fn shutdown_async(&self) -> Result<ConnectionShutdownReport, GenjaError> {
+        self.shutdown_with_timeout_async(self.settings.core().shutdown_timeout())
+            .await
+    }
+
+    /// Asynchronously observe shutdown with a positive total interval override.
+    ///
+    /// The first request stops admission and fixes one deadline for draining admitted
+    /// work and observing closure. Pending work remains protected after the interval.
+    /// Repeated calls observe the same frozen report, even after late completion.
+    /// Invalid intervals and failures to initialize the observer return an error.
+    pub async fn shutdown_with_timeout_async(
+        &self,
+        timeout: Duration,
+    ) -> Result<ConnectionShutdownReport, GenjaError> {
+        if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
+            return Err(GenjaError::Message(
+                "shutdown timeout must be positive and representable by the runtime clock".into(),
+            ));
+        }
+        let shutdown = self
+            .inventory()?
+            .managed_connections()
+            .request_shutdown(timeout)
+            .map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))?;
+        Ok(shutdown.wait().await)
+    }
+
     /// Returns a reference to the loaded inventory, if available.
     ///
     /// # Errors
@@ -676,8 +991,23 @@ impl Genja {
     }
 
     /// Replaces the current settings with the provided configuration.
+    ///
+    /// Retention policy is immutable once bound to the shared manager. A later
+    /// invocation rejects conflicting retention settings instead of altering it.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = Arc::new(settings);
+    }
+
+    /// Bind the inventory's shared manager before execution or configured construction.
+    /// Later settings replacements cannot silently alter another view's policy.
+    fn configure_connection_retention(&self) -> Result<(), GenjaError> {
+        if let Some(inventory) = &self.inventory {
+            inventory
+                .managed_connections()
+                .configure_retention(self.settings.core())
+                .map_err(|error| GenjaError::ConnectionSetup(Box::new(error)))?;
+        }
+        Ok(())
     }
 
     /// Returns a new `Genja` with the selected runner plugin activated.
@@ -1086,7 +1416,8 @@ impl Genja {
     ///
     /// # Returns
     ///
-    /// Returns `Ok(TaskResults)` containing the execution results for all hosts, including:
+    /// Returns `Ok(RunResults)` with one root in `task_results()` and one invocation
+    /// cleanup report in `cleanup()`. The root contains:
     /// - Individual host results (passed, failed, or skipped)
     /// - Timing information (start time, end time, duration)
     /// - Sub-task results (if `max_depth > 0`)
@@ -1099,7 +1430,8 @@ impl Genja {
     /// * `GenjaError::PluginNotFound` - The configured runner plugin does not exist
     /// * `GenjaError::NotRunnerPlugin` - The configured plugin is not a runner plugin
     /// * `GenjaError::Message` - The internal async runtime could not be created
-    /// * Other errors from the runner plugin's execution
+    /// * `GenjaError::Run` - Execution or required cleanup failed; inspect its
+    ///   collected results, cleanup report, and original execution error.
     ///
     /// # Examples
     ///
@@ -1129,14 +1461,15 @@ impl Genja {
     /// let genja = Genja::from_inventory(inventory);
     ///
     /// let results = genja.run_task(MyTask, 0)?;
-    /// assert_eq!(results.passed_hosts().len(), 1);
+    /// assert_eq!(results.task_results()[0].passed_hosts().len(), 1);
+    /// assert!(results.cleanup().is_successful());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn run_task<T: Task + 'static>(
         &self,
         task: T,
         max_depth: usize,
-    ) -> Result<TaskResults, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         ensure_sync_execution_outside_tokio("run_task()", "run_task_async()")?;
         self.run_task_with_options(task, TaskRunOptions::new(max_depth))
     }
@@ -1149,7 +1482,7 @@ impl Genja {
         &self,
         task: T,
         run_options: TaskRunOptions,
-    ) -> Result<TaskResults, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         ensure_sync_execution_outside_tokio(
             "run_task_with_options()",
             "run_task_with_options_async()",
@@ -1172,7 +1505,7 @@ impl Genja {
         &self,
         task: T,
         max_depth: usize,
-    ) -> Result<TaskResults, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         self.run_task_with_options_async(task, TaskRunOptions::new(max_depth))
             .await
     }
@@ -1185,7 +1518,7 @@ impl Genja {
         &self,
         task: T,
         run_options: TaskRunOptions,
-    ) -> Result<TaskResults, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         self.run_task_definition_async(TaskDefinition::new(task), run_options)
             .await
     }
@@ -1200,7 +1533,7 @@ impl Genja {
         task: T,
         max_depth: usize,
         policy: P,
-    ) -> Result<TaskResults, GenjaError>
+    ) -> Result<RunResults, GenjaError>
     where
         T: Task + 'static,
         P: TaskRetryPolicy + 'static,
@@ -1222,7 +1555,7 @@ impl Genja {
         task: T,
         run_options: TaskRunOptions,
         policy: P,
-    ) -> Result<TaskResults, GenjaError>
+    ) -> Result<RunResults, GenjaError>
     where
         T: Task + 'static,
         P: TaskRetryPolicy + 'static,
@@ -1253,7 +1586,7 @@ impl Genja {
         task: T,
         max_depth: usize,
         policy: P,
-    ) -> Result<TaskResults, GenjaError>
+    ) -> Result<RunResults, GenjaError>
     where
         T: Task + 'static,
         P: TaskRetryPolicy + 'static,
@@ -1273,7 +1606,7 @@ impl Genja {
         task: T,
         run_options: TaskRunOptions,
         policy: P,
-    ) -> Result<TaskResults, GenjaError>
+    ) -> Result<RunResults, GenjaError>
     where
         T: Task + 'static,
         P: TaskRetryPolicy + 'static,
@@ -1289,7 +1622,8 @@ impl Genja {
         &self,
         task_definition: TaskDefinition,
         run_options: TaskRunOptions,
-    ) -> Result<TaskResults, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
+        self.configure_connection_retention()?;
         let max_depth = run_options.max_depth();
         let hosts = self.selected_hosts()?;
         let host_count = hosts.len();
@@ -1298,11 +1632,16 @@ impl Genja {
             .as_ref()
             .ok_or(GenjaError::InventoryNotLoaded)?;
         let processor_resolver: Arc<dyn TaskProcessorResolver> = self.plugins.clone();
-        let connection_resolver: Arc<dyn TaskConnectionResolver> =
-            Arc::new(RuntimeTaskConnectionResolver::new(
-                Arc::clone(inventory),
-                Arc::clone(&self.unavailable_hosts),
-            ));
+        let resolver = RuntimeTaskConnectionResolver::new(
+            Arc::clone(inventory),
+            Arc::clone(&self.unavailable_hosts),
+        )?;
+        let finalizer = RunFinalizer::new(
+            inventory,
+            resolver.run.clone(),
+            self.settings.runner().cleanup_timeout(),
+        );
+        let connection_resolver: Arc<dyn TaskConnectionResolver> = Arc::new(resolver);
         let task_definition = task_definition.with_processor_resolver(processor_resolver);
         let runner_name = self.settings.runner().plugin();
         info!(
@@ -1332,22 +1671,23 @@ impl Genja {
                 self.settings.runner(),
                 run_options,
             )
-            .await?;
-        let summary = results.task_summary();
-        log_task_summary(&summary, host_count, 0);
-        Ok(results)
+            .await;
+        match results {
+            Ok(result) => {
+                log_task_summary(&result.task_summary(), host_count, 0);
+                finalizer.finish(vec![result], None).await
+            }
+            Err(error) => finalizer.finish(Vec::new(), Some(error)).await,
+        }
     }
 
     /// Executes an ordered list of root task trees using the configured runner plugin.
     ///
-    /// Each root task in `tasks` may have its own nested sub-tasks. The returned vector
-    /// preserves the order of the root task list, so `results[n]` corresponds to
-    /// `tasks[n]`.
-    pub fn run_tasks(
-        &self,
-        tasks: Tasks,
-        max_depth: usize,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    /// Each root task may have nested sub-tasks. `RunResults::task_results()`
+    /// preserves root order and may be empty. `RunResults::cleanup()` contains
+    /// one invocation report. Execution or cleanup errors preserve these through
+    /// `GenjaError::Run`; individual failed host outcomes stay in the task trees.
+    pub fn run_tasks(&self, tasks: Tasks, max_depth: usize) -> Result<RunResults, GenjaError> {
         ensure_sync_execution_outside_tokio("run_tasks()", "run_tasks_async()")?;
         self.run_tasks_with_options(tasks, TaskRunOptions::new(max_depth))
     }
@@ -1360,7 +1700,7 @@ impl Genja {
         &self,
         tasks: Tasks,
         run_options: impl Into<TaskListRunOptions>,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         ensure_sync_execution_outside_tokio(
             "run_tasks_with_options()",
             "run_tasks_with_options_async()",
@@ -1383,7 +1723,7 @@ impl Genja {
         &self,
         tasks: Tasks,
         max_depth: usize,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         self.run_tasks_with_options_async(tasks, TaskRunOptions::new(max_depth))
             .await
     }
@@ -1399,7 +1739,7 @@ impl Genja {
         tasks: Tasks,
         max_depth: usize,
         policy: P,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         ensure_sync_execution_outside_tokio(
             "run_tasks_with_retry_policy()",
             "run_tasks_with_retry_policy_async()",
@@ -1417,7 +1757,7 @@ impl Genja {
         tasks: Tasks,
         run_options: impl Into<TaskListRunOptions>,
         policy: P,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         ensure_sync_execution_outside_tokio(
             "run_tasks_with_retry_policy_and_options()",
             "run_tasks_with_retry_policy_and_options_async()",
@@ -1445,7 +1785,7 @@ impl Genja {
         tasks: Tasks,
         max_depth: usize,
         policy: P,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         self.run_tasks_with_retry_policy_and_options_async(
             tasks,
             TaskRunOptions::new(max_depth),
@@ -1461,7 +1801,7 @@ impl Genja {
         mut tasks: Tasks,
         run_options: impl Into<TaskListRunOptions>,
         policy: P,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
         let shared_policy: Arc<dyn TaskRetryPolicy> = Arc::new(policy);
         for task in tasks.iter_mut() {
             *task = task
@@ -1479,7 +1819,8 @@ impl Genja {
         &self,
         mut tasks: Tasks,
         list_options: impl Into<TaskListRunOptions>,
-    ) -> Result<Vec<TaskResults>, GenjaError> {
+    ) -> Result<RunResults, GenjaError> {
+        self.configure_connection_retention()?;
         let list_options = list_options.into();
         let run_options = list_options.task_options();
         let max_depth = run_options.max_depth();
@@ -1493,6 +1834,11 @@ impl Genja {
         let runtime_connection_resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(inventory),
             Arc::clone(&self.unavailable_hosts),
+        )?;
+        let finalizer = RunFinalizer::new(
+            inventory,
+            runtime_connection_resolver.run.clone(),
+            self.settings.runner().cleanup_timeout(),
         );
         let connection_resolver: Arc<dyn TaskConnectionResolver> =
             Arc::new(runtime_connection_resolver.clone());
@@ -1524,12 +1870,13 @@ impl Genja {
                 "runner '{runner_name}' does not support custom task retry policies"
             )));
         }
-        let results = match (
-            list_options.failure_control(),
-            list_options.timeout_control(),
-        ) {
-            (TaskListFailureControl::Continue, TaskListTimeoutControl::Continue) => {
-                runner
+        let mut results = Vec::with_capacity(tasks.len());
+        let execution = async {
+            match (
+                list_options.failure_control(),
+                list_options.timeout_control(),
+            ) {
+                (TaskListFailureControl::Continue, TaskListTimeoutControl::Continue) => runner
                     .run_tasks(
                         &tasks,
                         &hosts,
@@ -1537,81 +1884,83 @@ impl Genja {
                         self.settings.runner(),
                         run_options,
                     )
-                    .await?
-            }
-            _ => {
-                let mut results = Vec::with_capacity(tasks.len());
-                let mut failed_hosts = HashSet::new();
-                let mut timed_out_hosts = HashSet::new();
-                for task in tasks.iter() {
-                    let mut available = Hosts::new();
-                    let mut skipped = Vec::new();
-                    for (host_id, host) in hosts.iter() {
-                        let hostname = host_id.as_str();
-                        let skip_reason = if runtime_connection_resolver
-                            .host_unavailable_after_timeout(hostname)
-                        {
-                            Some("timeout_cleanup_unconfirmed")
-                        } else if !task.is_recovery_root() && timed_out_hosts.contains(hostname) {
-                            Some("a previous task's deadline expired on this host")
-                        } else if !task.is_recovery_root() && failed_hosts.contains(hostname) {
-                            Some("previous_task_tree_failed")
-                        } else {
-                            None
-                        };
-                        if let Some(reason) = skip_reason {
-                            skipped.push((hostname, reason));
-                        } else {
-                            available.add_host(hostname, host.clone());
-                        }
-                    }
-                    let mut task_results = runner
-                        .run_task(
-                            task,
-                            &available,
-                            Some(Arc::clone(&connection_resolver)),
-                            self.settings.runner(),
-                            run_options,
-                        )
-                        .await?;
-                    if list_options.timeout_control()
-                        == TaskListTimeoutControl::SkipRemainingForHost
-                    {
-                        collect_deadline_expired_hosts(&task_results, &mut timed_out_hosts);
-                    }
-                    if list_options.failure_control()
-                        == TaskListFailureControl::SkipRemainingForHost
-                    {
-                        collect_matching_hosts_in_tree(
-                            &task_results,
-                            &mut failed_hosts,
-                            &HostTaskResult::is_failed,
-                        );
-                    }
-                    if task.is_recovery_root() {
-                        for (host_id, _) in available.iter() {
-                            if task_tree_passed_on_host(&task_results, host_id.as_str()) {
-                                failed_hosts.remove(host_id.as_str());
-                                timed_out_hosts.remove(host_id.as_str());
+                    .await
+                    .map(|roots| results.extend(roots))?,
+                _ => {
+                    let mut failed_hosts = HashSet::new();
+                    let mut timed_out_hosts = HashSet::new();
+                    for task in tasks.iter() {
+                        let mut available = Hosts::new();
+                        let mut skipped = Vec::new();
+                        for (host_id, host) in hosts.iter() {
+                            let hostname = host_id.as_str();
+                            let skip_reason = if runtime_connection_resolver
+                                .host_unavailable_after_timeout(hostname)
+                            {
+                                Some("timeout_cleanup_unconfirmed")
+                            } else if !task.is_recovery_root() && timed_out_hosts.contains(hostname)
+                            {
+                                Some("a previous task's deadline expired on this host")
+                            } else if !task.is_recovery_root() && failed_hosts.contains(hostname) {
+                                Some("previous_task_tree_failed")
+                            } else {
+                                None
+                            };
+                            if let Some(reason) = skip_reason {
+                                skipped.push((hostname, reason));
+                            } else {
+                                available.add_host(hostname, host.clone());
                             }
                         }
+                        let mut task_results = runner
+                            .run_task(
+                                task,
+                                &available,
+                                Some(Arc::clone(&connection_resolver)),
+                                self.settings.runner(),
+                                run_options,
+                            )
+                            .await?;
+                        if list_options.timeout_control()
+                            == TaskListTimeoutControl::SkipRemainingForHost
+                        {
+                            collect_deadline_expired_hosts(&task_results, &mut timed_out_hosts);
+                        }
+                        if list_options.failure_control()
+                            == TaskListFailureControl::SkipRemainingForHost
+                        {
+                            collect_matching_hosts_in_tree(
+                                &task_results,
+                                &mut failed_hosts,
+                                &HostTaskResult::is_failed,
+                            );
+                        }
+                        if task.is_recovery_root() {
+                            for (host_id, _) in available.iter() {
+                                if task_tree_passed_on_host(&task_results, host_id.as_str()) {
+                                    failed_hosts.remove(host_id.as_str());
+                                    timed_out_hosts.remove(host_id.as_str());
+                                }
+                            }
+                        }
+                        for (hostname, reason) in skipped {
+                            task_results.insert_host_result(
+                                hostname,
+                                HostTaskResult::skipped_with_reason(reason),
+                            );
+                        }
+                        results.push(task_results);
                     }
-                    for (hostname, reason) in skipped {
-                        task_results.insert_host_result(
-                            hostname,
-                            HostTaskResult::skipped_with_reason(reason),
-                        );
-                    }
-                    results.push(task_results);
                 }
-                results
             }
-        };
+            Ok::<(), GenjaError>(())
+        }
+        .await;
         for result in &results {
             let summary = result.task_summary();
             log_task_summary(&summary, host_count, 0);
         }
-        Ok(results)
+        finalizer.finish(results, execution.err()).await
     }
 }
 
@@ -2423,8 +2772,8 @@ mod tests {
             Err("factory should not be opened directly".into())
         }
 
-        fn close(&mut self) -> ConnectionKey {
-            ConnectionKey::new("", "test")
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+            Ok(ConnectionKey::new("", "test"))
         }
 
         fn is_alive(&self) -> bool {
@@ -2455,9 +2804,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
 
         fn is_alive(&self) -> bool {
@@ -2486,9 +2835,9 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
-            self.key.clone()
+            Ok(self.key.clone())
         }
     }
 
@@ -2528,12 +2877,13 @@ mod tests {
             Ok(())
         }
 
-        fn close(&mut self) -> ConnectionKey {
+        fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
             self.alive = false;
             self.close_count.fetch_add(1, Ordering::SeqCst);
-            self.key
+            Ok(self
+                .key
                 .clone()
-                .unwrap_or_else(|| ConnectionKey::new("", "session-test"))
+                .unwrap_or_else(|| ConnectionKey::new("", "session-test")))
         }
 
         fn is_alive(&self) -> bool {
@@ -2559,7 +2909,7 @@ mod tests {
             context: &TaskRuntimeContext,
         ) -> Result<HostTaskResult, TaskError> {
             let alive = if let Some(connection) = context.connection() {
-                let guard = connection.lock().await;
+                let guard = connection.lock().await.map_err(TaskError::new)?;
                 guard.is_alive()
             } else {
                 false
@@ -2698,7 +3048,7 @@ mod tests {
             self.saw_dry_run_context
                 .store(context.dry_run(), Ordering::SeqCst);
             let alive = if let Some(connection) = context.connection() {
-                let guard = connection.lock().await;
+                let guard = connection.lock().await.map_err(TaskError::new)?;
                 guard.is_alive()
             } else {
                 false
@@ -2961,6 +3311,7 @@ mod tests {
                 },
                 0,
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("task should execute for all hosts");
 
         assert_eq!(results.task_name(), "test-task");
@@ -2996,6 +3347,7 @@ mod tests {
                 },
                 0,
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("task should execute for selected hosts");
 
         assert_eq!(results.passed_hosts().len(), 1);
@@ -3419,6 +3771,7 @@ mod tests {
                 },
                 0,
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("threaded runner should execute the task");
 
         assert_eq!(results.task_name(), "threaded-task");
@@ -3460,6 +3813,7 @@ mod tests {
                     },
                     0,
                 )
+                .map(|run| run.into_task_results().remove(0))
                 .expect("runner should retry and succeed");
 
             assert_eq!(
@@ -3520,7 +3874,10 @@ mod tests {
                 attempts: Arc::clone(&attempts),
             });
 
-            let results = genja.run_tasks(tasks, 1).expect("task list should run");
+            let results = genja
+                .run_tasks(tasks, 1)
+                .map(|run| run.into_task_results())
+                .expect("task list should run");
             assert_eq!(results.len(), 2);
             assert_eq!(results[0].task_name(), "root-a");
             assert_eq!(results[1].task_name(), "root-b");
@@ -3621,7 +3978,10 @@ mod tests {
                 },
             );
 
-            let results = genja.run_tasks(tasks, 1).expect("task list should run");
+            let results = genja
+                .run_tasks(tasks, 1)
+                .map(|run| run.into_task_results())
+                .expect("task list should run");
             let child = results[0].sub_task("child").expect("child results");
             for (hostname, root_attempts) in [("router1", 3), ("router2", 2)] {
                 assert_eq!(
@@ -3685,6 +4045,7 @@ mod tests {
                     calls: Arc::clone(&calls),
                 },
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("single task should run");
         assert_eq!(
             result
@@ -3713,7 +4074,8 @@ mod tests {
                     calls: Arc::clone(&calls),
                 },
             ))
-            .expect("task list should run");
+            .expect("task list should run")
+            .into_task_results();
         assert_eq!(
             results[0]
                 .host_result("router1")
@@ -3773,6 +4135,7 @@ mod tests {
                     calls: Arc::clone(&calls),
                 },
             )
+            .map(|run| run.into_task_results())
             .expect("task list should run");
         assert_eq!(
             results[0]
@@ -3868,7 +4231,10 @@ mod tests {
             },
         );
 
-        let results = genja.run_tasks(tasks, 1).expect("task tree should run");
+        let results = genja
+            .run_tasks(tasks, 1)
+            .map(|run| run.into_task_results())
+            .expect("task tree should run");
         assert_eq!(
             results[0]
                 .host_result("router1")
@@ -3944,7 +4310,10 @@ mod tests {
                     attempts: Arc::clone(&attempts),
                 });
 
-                let results = genja.run_tasks(tasks, 1).expect("task list should run");
+                let results = genja
+                    .run_tasks(tasks, 1)
+                    .map(|run| run.into_task_results())
+                    .expect("task list should run");
                 assert_eq!(results.len(), 2);
                 let child_results = results[0].sub_task("child").expect("child results");
                 for (hostname, expected_root_attempts) in [("router1", 3), ("router2", 2)] {
@@ -3997,11 +4366,12 @@ mod tests {
                     },
                     0,
                 )
+                .map(|run| run.into_task_results().remove(0))
                 .expect("session verification should succeed");
 
             assert_eq!(results.passed_hosts().len(), 2);
             assert_eq!(start_calls.load(Ordering::SeqCst), 2);
-            assert_eq!(close_count.load(Ordering::SeqCst), 2);
+            assert_eq!(close_count.load(Ordering::SeqCst), 4);
             assert_eq!(
                 *open_counts
                     .lock()
@@ -4053,6 +4423,7 @@ mod tests {
                 },
                 0,
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("threaded runner should capture host-scoped verification failure");
 
         assert_eq!(start_calls.load(Ordering::SeqCst), 2);
@@ -4106,6 +4477,7 @@ mod tests {
                 },
                 TaskRunOptions::new(0).with_dry_run(true),
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("dry-run should execute");
 
         assert_eq!(start_calls.load(Ordering::SeqCst), 0);
@@ -4138,6 +4510,7 @@ mod tests {
                 },
                 TaskRunOptions::new(0).with_dry_run(true),
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("blocking dry-run should execute");
 
         assert_eq!(start_calls.load(Ordering::SeqCst), 0);
@@ -4161,6 +4534,7 @@ mod tests {
                 },
                 TaskRunOptions::new(0).with_dry_run(true),
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("unsupported dry-run should be captured in results");
 
         assert_eq!(start_calls.load(Ordering::SeqCst), 0);
@@ -4196,6 +4570,7 @@ mod tests {
                 },
                 TaskRunOptions::new(0).with_dry_run(true),
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("dry-run should resolve connection");
 
         assert_eq!(start_calls.load(Ordering::SeqCst), 0);
@@ -4226,8 +4601,10 @@ mod tests {
                     "service unavailable",
                 ))
             }
-            fn close(&mut self) -> ConnectionKey {
-                ConnectionKey::new("router1", "test")
+            fn close(
+                &mut self,
+            ) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+                Ok(ConnectionKey::new("router1", "test"))
             }
         }
         let inventory = Arc::new(test_inventory());
@@ -4239,7 +4616,8 @@ mod tests {
         let resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(&inventory),
             Arc::new(Mutex::new(HashMap::new())),
-        );
+        )
+        .unwrap();
         let task = ConnectionAwareTask {
             saw_connection: Arc::new(AtomicBool::new(false)),
         };
@@ -4299,7 +4677,8 @@ mod tests {
         let resolver = RuntimeTaskConnectionResolver::new(
             Arc::clone(&inventory),
             Arc::new(Mutex::new(HashMap::new())),
-        );
+        )
+        .unwrap();
         let task = ConnectionAwareTask {
             saw_connection: Arc::new(AtomicBool::new(false)),
         };
@@ -4365,6 +4744,7 @@ mod tests {
                 },
                 TaskRunOptions::new(0).with_dry_run(true),
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("dry-run should retry retryable failures");
 
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -4396,6 +4776,7 @@ mod tests {
 
         let results = genja
             .run_tasks_with_options(tasks, TaskRunOptions::new(0).with_dry_run(true))
+            .map(|run| run.into_task_results())
             .expect("dry-run should finish after the policy stops retrying");
 
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -4427,6 +4808,7 @@ mod tests {
                     calls: Arc::clone(&single_calls),
                 },
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("single-task dry-run should retry once");
         assert_eq!(single_attempts.load(Ordering::SeqCst), 2);
         assert_eq!(single_calls.load(Ordering::SeqCst), 1);
@@ -4453,7 +4835,8 @@ mod tests {
                     calls: Arc::clone(&list_calls),
                 },
             ))
-            .expect("task-list dry-run should stop after one failure");
+            .expect("task-list dry-run should stop after one failure")
+            .into_task_results();
         assert_eq!(list_attempts.load(Ordering::SeqCst), 1);
         assert_eq!(list_calls.load(Ordering::SeqCst), 1);
         let list_host_result = list_results[0].host_result("router1").expect("host result");
@@ -4474,6 +4857,7 @@ mod tests {
                 0,
             )
             .await
+            .map(|run| run.into_task_results().remove(0))
             .expect("async task execution should succeed");
 
         assert_eq!(results.task_name(), "async-task");
@@ -4486,6 +4870,7 @@ mod tests {
 
         let results = genja
             .run_task(BlockingSuccessTask, 0)
+            .map(|run| run.into_task_results().remove(0))
             .expect("blocking task execution should succeed");
 
         assert_eq!(results.task_name(), "blocking-success");
@@ -4499,6 +4884,7 @@ mod tests {
         let results = genja
             .run_task_async(BlockingSuccessTask, 0)
             .await
+            .map(|run| run.into_task_results().remove(0))
             .expect("blocking task execution should succeed");
 
         assert_eq!(results.task_name(), "blocking-success");
@@ -4539,7 +4925,10 @@ mod tests {
             .await
             .expect("blocking task join should succeed");
 
-        let results = results.expect("blocking task execution should succeed");
+        let results = results
+            .expect("blocking task execution should succeed")
+            .into_task_results()
+            .remove(0);
         assert_eq!(results.task_name(), "slow-blocking");
         assert_eq!(results.passed_hosts().len(), 1);
     }
@@ -4583,6 +4972,7 @@ mod tests {
 
         let results = genja
             .run_tasks(tasks, 10)
+            .map(|run| run.into_task_results())
             .expect("task list should execute");
 
         assert_eq!(results.len(), 3);
@@ -4624,6 +5014,7 @@ mod tests {
         let results = genja
             .run_tasks_async(tasks, 10)
             .await
+            .map(|run| run.into_task_results())
             .expect("async task list should execute");
 
         assert_eq!(results.len(), 3);
@@ -4671,7 +5062,10 @@ mod tests {
     fn run_preserves_failed_host_outcomes_and_timing() {
         let genja = Genja::from_inventory(test_inventory());
 
-        let results = genja.run_task(FailedTask, 0).expect("run should succeed");
+        let results = genja
+            .run_task(FailedTask, 0)
+            .map(|run| run.into_task_results().remove(0))
+            .expect("run should succeed");
 
         assert_eq!(results.failed_hosts().len(), 2);
         let host_result = results
@@ -4692,7 +5086,10 @@ mod tests {
     fn run_preserves_skipped_host_outcomes_in_summary() {
         let genja = Genja::from_inventory(test_inventory());
 
-        let results = genja.run_task(SkippedTask, 0).expect("run should succeed");
+        let results = genja
+            .run_task(SkippedTask, 0)
+            .map(|run| run.into_task_results().remove(0))
+            .expect("run should succeed");
 
         assert_eq!(results.skipped_hosts().len(), 2);
         let summary = results.task_summary();
@@ -4725,6 +5122,7 @@ mod tests {
                 },
                 0,
             )
+            .map(|run| run.into_task_results().remove(0))
             .expect("run should succeed");
 
         assert!(saw_connection.load(Ordering::SeqCst));
@@ -4735,6 +5133,311 @@ mod tests {
                 .expect("router1 result should exist")
                 .is_passed()
         );
+    }
+
+    #[tokio::test]
+    async fn configured_runtime_expires_idle_connections_and_rejects_policy_changes() {
+        let mut plugins = PluginManager::new();
+        plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+        let settings = Settings::builder()
+            .core(
+                genja_core::settings::CoreConfig::builder()
+                    .connection_idle_timeout(Duration::from_millis(30))
+                    .build(),
+            )
+            .build();
+        let runtime = Genja::builder(test_inventory())
+            .with_settings(settings)
+            .with_plugin_manager(plugins)
+            .build()
+            .unwrap();
+        let results = runtime
+            .run_task_async(
+                ConnectionAwareTask {
+                    saw_connection: Arc::new(AtomicBool::new(false)),
+                },
+                0,
+            )
+            .await
+            .map(|run| run.into_task_results().remove(0))
+            .unwrap();
+        assert_eq!(results.passed_hosts().len(), 2);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let counters = runtime
+                    .inventory()
+                    .unwrap()
+                    .connections()
+                    .connection_counters_for("test")
+                    .unwrap();
+                if counters.close_calls == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("configured runtime should expire both idle sessions");
+        let mut changed = runtime.with_runner("serial").unwrap();
+        changed.set_settings(Settings::default());
+        let error = changed.run_task_async(FailedTask, 0).await.unwrap_err();
+        assert!(error.to_string().contains("retention settings conflict"));
+        assert_eq!(
+            runtime.settings().core().connection_idle_timeout(),
+            Some(Duration::from_millis(30))
+        );
+        assert!(
+            Genja::builder(runtime.inventory().unwrap().clone())
+                .build()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_idle_capacity_is_applied_independently_of_runner_worker_count() {
+        for workers in [1, 4] {
+            let mut plugins = PluginManager::new();
+            plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+            let settings = Settings::builder()
+                .core(
+                    genja_core::settings::CoreConfig::builder()
+                        .max_idle_connections(0)
+                        .build(),
+                )
+                .runner(
+                    RunnerConfig::builder()
+                        .plugin("threaded")
+                        .worker_count(workers)
+                        .build(),
+                )
+                .build();
+            let runtime = Genja::builder(test_inventory())
+                .with_settings(settings)
+                .with_plugin_manager(plugins)
+                .build()
+                .unwrap();
+            assert_eq!(runtime.settings().core().connection_idle_timeout(), None);
+            let results = runtime
+                .run_task_async(
+                    ConnectionAwareTask {
+                        saw_connection: Arc::new(AtomicBool::new(false)),
+                    },
+                    0,
+                )
+                .await
+                .map(|run| run.into_task_results().remove(0))
+                .unwrap();
+            assert_eq!(results.passed_hosts().len(), 2);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if runtime
+                        .inventory()
+                        .unwrap()
+                        .connections()
+                        .connection_counters_for("test")
+                        .unwrap()
+                        .close_calls
+                        == 2
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("zero idle capacity should close both unused sessions");
+        }
+    }
+
+    #[test]
+    fn managed_leases_span_roots_and_subtasks_without_authorizing_retained_handles() {
+        use genja_core::inventory::ConnectionHandle;
+        use std::sync::Mutex as StdMutex;
+
+        struct LeaseTask {
+            name: &'static str,
+            seen: Arc<StdMutex<Vec<(String, ConnectionHandle)>>>,
+            children: Vec<Arc<dyn Task>>,
+        }
+        impl TaskInfo for LeaseTask {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn connection_plugin_name(&self) -> Option<&str> {
+                Some("test")
+            }
+            fn options(&self) -> Option<&Value> {
+                None
+            }
+        }
+        #[async_trait]
+        impl Task for LeaseTask {
+            async fn start_async(
+                &self,
+                _: &Host,
+                context: &TaskRuntimeContext,
+            ) -> Result<HostTaskResult, TaskError> {
+                let handle = context.connection().unwrap().clone();
+                assert_eq!(handle.usage().leases, 1);
+                assert_eq!(handle.usage().runs, 1);
+                let prior = self.seen.lock().unwrap().clone();
+                for (_, previous) in prior {
+                    assert!(previous.lock().await.is_err());
+                    if previous.key() == handle.key() {
+                        assert_eq!(previous.generation(), handle.generation());
+                    }
+                }
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((self.name.to_owned(), handle));
+                Ok(HostTaskResult::passed(TaskSuccess::new()))
+            }
+            fn sub_tasks(&self) -> Vec<Arc<dyn Task>> {
+                self.children.clone()
+            }
+            fn execution_mode(&self) -> TaskExecutionMode {
+                TaskExecutionMode::Async
+            }
+        }
+
+        for runner in ["serial", "threaded"] {
+            let seen = Arc::new(StdMutex::new(Vec::new()));
+            let mut plugins = PluginManager::new();
+            plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+            let settings = Settings::builder()
+                .runner(
+                    RunnerConfig::builder()
+                        .plugin(runner)
+                        .worker_count(1)
+                        .build(),
+                )
+                .build();
+            let genja = Genja::builder(test_inventory())
+                .with_settings(settings)
+                .with_plugin_manager(plugins)
+                .build()
+                .unwrap();
+            let mut tasks = Tasks::new();
+            tasks.add_task(LeaseTask {
+                name: "root",
+                seen: seen.clone(),
+                children: vec![Arc::new(LeaseTask {
+                    name: "child",
+                    seen: seen.clone(),
+                    children: vec![],
+                })],
+            });
+            tasks.add_task(LeaseTask {
+                name: "second",
+                seen: seen.clone(),
+                children: vec![],
+            });
+            let results = genja
+                .run_tasks(tasks, 1)
+                .map(|run| run.into_task_results())
+                .unwrap();
+            assert_eq!(results.len(), 2);
+            assert_eq!(
+                results[0].sub_task("child").unwrap().passed_hosts().len(),
+                2
+            );
+            let handles = seen.lock().unwrap();
+            assert_eq!(handles.len(), 6);
+            for (_, handle) in handles.iter() {
+                assert_eq!(handle.usage().leases, 0);
+                assert_eq!(handle.usage().runs, 0);
+            }
+            assert_eq!(
+                genja
+                    .inventory
+                    .as_ref()
+                    .unwrap()
+                    .connections()
+                    .connection_counters_for("test")
+                    .unwrap()
+                    .create_calls,
+                2
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_invocation_preserves_usage_while_its_blocking_body_still_runs() {
+        use genja_core::inventory::ConnectionHandle;
+        use std::sync::Mutex as StdMutex;
+
+        struct HoldingTask {
+            entered: StdMutex<Option<tokio::sync::oneshot::Sender<ConnectionHandle>>>,
+            release: StdMutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl TaskInfo for HoldingTask {
+            fn name(&self) -> &str {
+                "holding"
+            }
+            fn connection_plugin_name(&self) -> Option<&str> {
+                Some("test")
+            }
+        }
+        #[async_trait]
+        impl Task for HoldingTask {
+            fn start(
+                &self,
+                _: &Host,
+                context: &BlockingTaskRuntimeContext,
+            ) -> Result<HostTaskResult, TaskError> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap()
+                    .send(context.connection().unwrap().handle())
+                    .unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                Ok(HostTaskResult::passed(TaskSuccess::new()))
+            }
+            fn execution_mode(&self) -> TaskExecutionMode {
+                TaskExecutionMode::Blocking
+            }
+        }
+        let mut plugins = PluginManager::new();
+        plugins.register_plugin(Plugins::Connection(Box::new(TestConnectionPlugin)));
+        let genja = Arc::new(
+            Genja::builder(single_host_inventory())
+                .with_plugin_manager(plugins)
+                .build()
+                .unwrap(),
+        );
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let runtime = genja.clone();
+        let invocation = tokio::spawn(async move {
+            runtime
+                .run_task_async(
+                    HoldingTask {
+                        entered: StdMutex::new(Some(entered_tx)),
+                        release: StdMutex::new(release_rx),
+                    },
+                    0,
+                )
+                .await
+        });
+        let handle = entered_rx.await.unwrap();
+        invocation.abort();
+        assert!(invocation.await.unwrap_err().is_cancelled());
+        assert_eq!(handle.usage().leases, 0);
+        assert_eq!(handle.usage().operations, 1);
+        assert!(handle.lock().await.is_err());
+        let closed = genja
+            .inventory
+            .as_ref()
+            .unwrap()
+            .managed_connections()
+            .request_close(handle.clone());
+        assert!(closed.snapshot().deferred_active_use);
+        release_tx.send(()).unwrap();
+        assert!(closed.wait().await.local_termination_confirmed());
+        assert_eq!(handle.usage().operations, 0);
     }
 
     #[test]
@@ -4758,7 +5461,10 @@ mod tests {
     fn run_builds_recursive_sub_task_summary_with_duration() {
         let genja = Genja::from_inventory(test_inventory());
 
-        let results = genja.run_task(ParentTask, 1).expect("run should succeed");
+        let results = genja
+            .run_task(ParentTask, 1)
+            .map(|run| run.into_task_results().remove(0))
+            .expect("run should succeed");
 
         let summary = results.task_summary();
         assert!(summary.duration_ms().is_some());
@@ -5046,6 +5752,7 @@ mod tests {
                     tasks,
                     TaskRunOptions::new(0).with_task_timeout(Duration::from_millis(60)),
                 )
+                .map(|run| run.into_task_results())
                 .expect("both roots should run");
             assert_eq!(results.len(), 2);
             assert!(
@@ -5093,6 +5800,7 @@ mod tests {
                     .with_failure_control(TaskListFailureControl::Continue)
                     .with_timeout_control(TaskListTimeoutControl::Continue),
                 )
+                .map(|run| run.into_task_results())
                 .expect("expiry should be recorded");
             assert!(matches!(
                 results[0]
@@ -5122,7 +5830,8 @@ mod tests {
             let resolver = RuntimeTaskConnectionResolver::new(
                 Arc::clone(genja.inventory.as_ref().unwrap()),
                 Arc::clone(&genja.unavailable_hosts),
-            );
+            )
+            .unwrap();
             resolver.mark_host_unavailable_after_timeout("router1");
 
             let calls = Arc::new(AtomicUsize::new(0));
@@ -5131,15 +5840,22 @@ mod tests {
                 delay: Duration::ZERO,
                 calls: Arc::clone(&calls),
             };
-            let first = filtered.run_task(task(), 0).expect("run should finish");
+            let first = filtered
+                .run_task(task(), 0)
+                .map(|run| run.into_task_results().remove(0))
+                .expect("run should finish");
             assert!(first.host_result("router1").unwrap().is_skipped());
-            let second = genja.run_task(task(), 0).expect("run should finish");
+            let second = genja
+                .run_task(task(), 0)
+                .map(|run| run.into_task_results().remove(0))
+                .expect("run should finish");
             assert!(second.host_result("router1").unwrap().is_skipped());
             assert!(second.host_result("router2").unwrap().is_passed());
             let mut recovery = Tasks::new();
             recovery.add_recovery_task(task());
             let recovery_results = filtered
                 .run_tasks(recovery, 0)
+                .map(|run| run.into_task_results())
                 .expect("recovery list should finish");
             assert!(
                 recovery_results[0]
@@ -5148,7 +5864,10 @@ mod tests {
                     .is_skipped()
             );
             resolver.clear_host_unavailable_after_timeout("router1");
-            let third = filtered.run_task(task(), 0).expect("run should finish");
+            let third = filtered
+                .run_task(task(), 0)
+                .map(|run| run.into_task_results().remove(0))
+                .expect("run should finish");
             assert!(third.host_result("router1").unwrap().is_passed());
             assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
@@ -5174,7 +5893,9 @@ mod tests {
         let result = receiver
             .recv_timeout(Duration::from_secs(2))
             .expect("sync invocation should return after timeout")
-            .expect("timeout should be reported as a host result");
+            .expect("timeout should be reported as a host result")
+            .into_task_results()
+            .remove(0);
         release.store(true, Ordering::SeqCst);
         assert!(started.load(Ordering::SeqCst));
         assert!(matches!(
@@ -5218,6 +5939,7 @@ mod tests {
                 if inherited {
                     let results = genja
                         .run_tasks_with_options(tasks, options)
+                        .map(|run| run.into_task_results())
                         .expect("runner default should not time out blocking work");
                     assert!(
                         results[0]
@@ -5270,6 +5992,7 @@ mod tests {
                     .with_failure_control(TaskListFailureControl::Continue)
                     .with_timeout_control(TaskListTimeoutControl::Continue),
                 )
+                .map(|run| run.into_task_results())
                 .expect("nested expiry should be recorded");
             assert!(
                 results[0]
@@ -5315,6 +6038,7 @@ mod tests {
                         )
                         .with_failure_control(TaskListFailureControl::Continue),
                     )
+                    .map(|run| run.into_task_results())
                     .expect("task list should complete");
 
                 assert!(
@@ -5343,7 +6067,10 @@ mod tests {
                 name: "second".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 0).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 0)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[0].host_result("router1").unwrap().is_failed());
             assert!(results[1].host_result("router1").unwrap().is_skipped());
             assert_eq!(
@@ -5378,7 +6105,10 @@ mod tests {
                 name: "second".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 0).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 0)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[0].host_result("router1").unwrap().is_failed());
             assert!(results[0].host_result("router2").unwrap().is_passed());
             assert!(results[1].host_result("router1").unwrap().is_skipped());
@@ -5398,7 +6128,10 @@ mod tests {
                 name: "after-skip".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 0).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 0)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[0].host_result("router1").unwrap().is_skipped());
             assert!(results[1].host_result("router1").unwrap().is_passed());
         }
@@ -5433,6 +6166,7 @@ mod tests {
 
         let default_results = genja
             .run_tasks(tasks(), 0)
+            .map(|run| run.into_task_results())
             .expect("default list should run");
         assert!(
             default_results[1]
@@ -5453,6 +6187,7 @@ mod tests {
             .with_failure_control(TaskListFailureControl::Continue);
         let partial_results = genja
             .run_tasks_with_options(tasks(), failure_continue)
+            .map(|run| run.into_task_results())
             .expect("single-control continuation should run per root");
         assert!(
             partial_results[1]
@@ -5466,6 +6201,7 @@ mod tests {
         let both_continue = failure_continue.with_timeout_control(TaskListTimeoutControl::Continue);
         let continued_results = genja
             .run_tasks_with_options(tasks(), both_continue)
+            .map(|run| run.into_task_results())
             .expect("batch override should run");
         assert!(
             continued_results[1]
@@ -5489,7 +6225,10 @@ mod tests {
                 name: "next".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 0).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 0)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[1].host_result("router1").unwrap().is_skipped());
             assert!(results[1].host_result("router2").unwrap().is_passed());
 
@@ -5500,6 +6239,7 @@ mod tests {
                     },
                     0,
                 )
+                .map(|run| run.into_task_results().remove(0))
                 .expect("separate invocation should complete");
             assert!(later.host_result("router1").unwrap().is_passed());
         }
@@ -5527,7 +6267,10 @@ mod tests {
                 name: "resumed".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 1).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 1)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[0].host_result("router1").unwrap().is_passed());
             assert!(
                 results[0]
@@ -5556,7 +6299,10 @@ mod tests {
                 name: "still-blocked".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 0).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 0)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[1].host_result("router1").unwrap().is_failed());
             assert!(results[2].host_result("router1").unwrap().is_skipped());
         }
@@ -5579,7 +6325,10 @@ mod tests {
                 name: "still-blocked".to_string(),
             });
 
-            let results = genja.run_tasks(tasks, 1).expect("list should complete");
+            let results = genja
+                .run_tasks(tasks, 1)
+                .map(|run| run.into_task_results())
+                .expect("list should complete");
             assert!(results[1].host_result("router1").unwrap().is_passed());
             assert!(
                 results[1]
@@ -5633,6 +6382,7 @@ mod tests {
 
             let results = genja
                 .run_tasks_with_options(tasks, options)
+                .map(|run| run.into_task_results())
                 .expect("list should return timeout, skip, and recovery results");
             assert_eq!(
                 options.timeout_control(),
@@ -5737,6 +6487,7 @@ mod tests {
 
             let results = genja
                 .run_tasks_with_options(tasks, options)
+                .map(|run| run.into_task_results())
                 .expect("nested timeout should skip the later root");
             assert!(
                 results[0]
@@ -5779,6 +6530,7 @@ mod tests {
 
             let results = genja
                 .run_tasks_with_options(tasks, options)
+                .map(|run| run.into_task_results())
                 .expect("only the timed-out host should be skipped");
             assert!(
                 results[0]
@@ -5936,6 +6688,7 @@ impl GenjaBuilder {
         }
 
         genja.load_inventory(self.inventory);
+        genja.configure_connection_retention()?;
         Ok(genja)
     }
 }

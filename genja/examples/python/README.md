@@ -18,7 +18,26 @@ python /path/to/genja/genja/examples/python/filter_hosts.py
 python /path/to/genja/genja/examples/python/run_task.py
 python /path/to/genja/genja/examples/python/run_task_tree.py
 python /path/to/genja/genja/examples/python/task_registration.py
+python /path/to/genja/genja/examples/python/shutdown_observation.py
 ```
+
+The shutdown example uses a local task and needs no device inventory. Its
+application-owned `run_application` helper catches Ctrl-C and Unix SIGTERM,
+observes Genja shutdown on the same loop, and restores its signal handlers.
+It supports Python 3.10+ and uses a five-second shutdown interval so an early
+interrupt quickly demonstrates pending-work reporting. Increase that example
+setting to allow the two-minute task to finish. A further interrupt can abandon
+cleanup. See
+[Bounded Manager Shutdown](../../../docs/connection.md#bounded-manager-shutdown)
+for observation limits and the corresponding Rust flow.
+
+The same file provides `run_application_async(runtime, task_class)` for an
+existing asyncio application. Await it on the caller's loop; it uses Genja's
+async context manager and installs no handlers. Both helpers return
+`(run, shutdown_report)` on success. The async variant raises `CleanupError` on
+normal incomplete context exit; the standalone variant returns an incomplete
+report for the application to inspect. Body errors and cancellation retain
+their cleanup diagnostics.
 
 The adjacent `pyproject.toml` declares `task_registration_tasks` for CLI
 discovery. Install `genja-py[cli]` v0.5.x in the selected Python environment,

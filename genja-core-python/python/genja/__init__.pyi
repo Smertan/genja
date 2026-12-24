@@ -1,5 +1,8 @@
 """Python bindings for Genja core.
 
+Runtime contexts observe shared-manager shutdown on exit. ``CleanupError``
+reports incomplete context cleanup when no body exception is active.
+
 Task authoring helpers live in ``genja.task``. They are re-exported here for
 compatibility, but new code should prefer:
 
@@ -8,7 +11,10 @@ compatibility, but new code should prefer:
 
 from __future__ import annotations
 
-from typing import Any, Awaitable, Callable, ClassVar
+from typing import Any, Awaitable, Callable, ClassVar, Literal
+from types import TracebackType
+
+from .lifecycle import CleanupError
 
 from .connection import (
     ConnectionFailureKind,
@@ -93,7 +99,7 @@ class HostTaskResult:
         ...
 
     def to_dict(self) -> dict[str, Any]:
-        """Return the host task result as a dictionary."""
+        """Return native host serialization with Rust outcome names such as Failed."""
         ...
 
 class IdempotencyMode:
@@ -547,6 +553,51 @@ class Tasks:
         """Return a task definition by index."""
         ...
 
+class RunResults:
+    """One invocation's ordered root results and immutable cleanup report."""
+
+    @property
+    def task_results(self) -> list[TaskResults]:
+        """One root for a single task, or zero or more roots for a task list."""
+        ...
+
+    @property
+    def cleanup(self) -> dict[str, Any]:
+        """Cleanup snapshot with run_id, entries, and elapsed_seconds."""
+        ...
+
+    def cleanup_summary(self) -> dict[str, Any]:
+        """Return run_id, total, all six disposition counts, and elapsed_seconds.
+
+        Counts describe connection instances, not hosts. Shared and retained are
+        normal outcomes. The returned dictionary is independent of the report.
+        """
+        ...
+
+    def cleanup_details(self) -> list[dict[str, Any]]:
+        """Return final instance observations, including available close evidence.
+
+        These are the cleanup entries; changing this list does not change the report.
+        """
+        ...
+
+    def to_dict(self, *, raw: bool = False) -> dict[str, Any]:
+        """Export task_results and cleanup; raw retains native task variants."""
+        ...
+
+    def to_json(self, *, raw: bool = False, pretty: bool = False) -> str:
+        """Serialize the invocation, including its single cleanup report."""
+        ...
+
+class RunError(RuntimeError):
+    """Execution or cleanup failure preserving run_results and its original cause."""
+
+    run_results: RunResults
+    """Collected root results and the final cleanup observation."""
+
+    execution_error: BaseException | None
+    """Original execution error, also exposed as __cause__, if present."""
+
 class TaskResults:
     """Aggregated task execution results."""
 
@@ -587,11 +638,12 @@ class TaskResults:
 
         Initial connection summaries survive success; deadline diagnostics also
         appear in failed-host details. Inapplicable connection fields are omitted.
+        Default outcome keys use snake_case, such as failed; raw=True retains Failed.
         """
         ...
 
     def to_json(self, *, raw: bool = False, pretty: bool = False) -> str:
-        """Return task results as JSON."""
+        """Return JSON with snake_case outcomes, or Rust variants with raw=True."""
         ...
 
 class Genja:
@@ -601,7 +653,41 @@ class Genja:
     selected runner, and the current host selection. Filtering and runner selection
     are immutable operations: they return a new runtime and leave the original
     runtime unchanged. Views share timeout cleanup guards and the connection cache.
+    Synchronous and asynchronous contexts shut down their shared manager on exit.
     """
+
+    def __enter__(self) -> Genja:
+        """Return this runtime; reject stopped managers and running asyncio loops."""
+        ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Literal[False]:
+        """Observe shutdown using core.shutdown_timeout; never suppress body exceptions.
+
+        Normal incomplete exit raises CleanupError. Body exceptions retain their
+        identity and gain genja_shutdown_report and genja_cleanup_error diagnostics
+        where permitted. Exit affects all views of the shared manager.
+        """
+        ...
+    def __aenter__(self) -> Awaitable[Genja]:
+        """Return a coroutine entering this runtime; reject stopped managers."""
+        ...
+    def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exception: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> Awaitable[Literal[False]]:
+        """Return a coroutine observing bounded shutdown without suppressing body errors.
+
+        Cancellation does not reset the shared deadline or cancel cleanup observation.
+        Original exceptions remain primary with diagnostics. Without a body error,
+        incomplete exit raises CleanupError; cancellation during exit is preserved.
+        """
+        ...
 
     @staticmethod
     def builder(
@@ -878,6 +964,24 @@ class Genja:
     def settings(self) -> Settings:
         """Return a copy of the runtime settings."""
         ...
+    def shutdown(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """Stop shared admission and observe cleanup using a positive seconds override.
+
+        None uses core.shutdown_timeout. Returns shutdown_id, entries, pending_tasks,
+        pending_openings, and elapsed_seconds, including incomplete cleanup without raising.
+        Repeated calls observe the first deadline and frozen report. Filtered views
+        share shutdown. Use shutdown_async from a running asyncio loop.
+        """
+        ...
+    def shutdown_async(
+        self, *, timeout: float | None = None
+    ) -> Awaitable[dict[str, Any]]:
+        """Return a coroutine observing the same shutdown report as shutdown().
+
+        None uses core.shutdown_timeout; cancelling a waiter does not cancel an
+        already-started manager shutdown. Later overrides never extend its deadline.
+        """
+        ...
 
     def host_count(self) -> int:
         """Return the number of hosts in the current selection."""
@@ -1042,7 +1146,7 @@ class Genja:
         self,
         task_class: type[GenjaTaskProtocol],
         run_options: TaskRunOptions | None = None,
-    ) -> TaskResults:
+    ) -> RunResults:
         """Execute one decorated task class against selected hosts.
 
         The task runs through the configured runner plugin and results are
@@ -1054,11 +1158,11 @@ class Genja:
                 dry-run mode.
 
         Returns:
-            Aggregated task results containing passed, failed, and skipped hosts.
+            One invocation with a single item in task_results and a cleanup report.
 
         Raises:
-            ValueError: If the task class is invalid, task execution fails, the
-                runner fails, or the task exceeds the allowed sub-task depth.
+            ValueError: If task configuration or invocation validation fails.
+            RunError: If execution or cleanup fails; inspect run_results and execution_error.
         """
         ...
 
@@ -1066,11 +1170,11 @@ class Genja:
         self,
         task_class: type[GenjaTaskProtocol],
         run_options: TaskRunOptions | None = None,
-    ) -> Awaitable[TaskResults]:
+    ) -> Awaitable[RunResults]:
         """Asynchronously execute one decorated task class against selected hosts.
 
         This is the async counterpart to `run_task()` and returns an awaitable that
-        resolves to aggregated task results.
+        resolves to one RunResults after bounded finalization.
         """
         ...
 
@@ -1078,12 +1182,11 @@ class Genja:
         self,
         tasks: Tasks,
         run_options: TaskRunOptions | TaskListRunOptions | None = None,
-    ) -> list[TaskResults]:
+    ) -> RunResults:
         """Execute an ordered task collection against selected hosts.
 
         Each entry in `tasks` is a root task and may declare nested sub-tasks. The
-        returned list preserves input order, so `results[n]` corresponds to
-        `tasks[n]`.
+        task_results list preserves input order; cleanup belongs to the whole invocation.
         """
         ...
 
@@ -1091,7 +1194,7 @@ class Genja:
         self,
         tasks: Tasks,
         run_options: TaskRunOptions | TaskListRunOptions | None = None,
-    ) -> Awaitable[list[TaskResults]]:
+    ) -> Awaitable[RunResults]:
         """Asynchronously execute an ordered task collection against selected hosts.
 
         This is the async counterpart to `run_tasks()` and preserves task result
@@ -1161,6 +1264,7 @@ class GenjaBuilder:
         ...
 
 __all__ = [
+    "CleanupError",
     "ConnectionFailureKind",
     "ConnectionOpenError",
     "HostTaskResult",
@@ -1174,6 +1278,8 @@ __all__ = [
     "TaskListTimeoutControl",
     "Tasks",
     "TaskResults",
+    "RunResults",
+    "RunError",
     "Genja",
     "GenjaBuilder",
     "task",

@@ -83,7 +83,7 @@ fn main() -> Result<(), genja::GenjaError> {
         collect_logs: Arc::new(CollectLogs),
     };
 
-    let results = genja.run_task(task, 1)?;
+    let results = genja.run_task(task, 1)?.into_task_results().remove(0);
 
     let output = results.to_pretty_json_string().map_err(|err| {
         genja::GenjaError::Message(format!("failed to serialize task results: {err}"))

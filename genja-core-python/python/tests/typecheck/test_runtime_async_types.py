@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from typing import Any
 
 from genja import (
     Genja,
     TaskListFailureControl,
     TaskListRunOptions,
     TaskListTimeoutControl,
-    TaskResults,
+    RunResults,
     TaskRunOptions,
     Tasks,
     SubtaskContinuation,
@@ -30,8 +31,8 @@ def check_runtime_async_types() -> None:
     tasks.add_recovery_task(RuntimeAsyncTypecheckTask)
     recovery_root: bool = tasks[1].is_recovery_root
 
-    one: Awaitable[TaskResults] = runtime.run_task_async(RuntimeAsyncTypecheckTask)
-    many: Awaitable[list[TaskResults]] = runtime.run_tasks_async(tasks)
+    one: Awaitable[RunResults] = runtime.run_task_async(RuntimeAsyncTypecheckTask)
+    many: Awaitable[RunResults] = runtime.run_tasks_async(tasks)
     list_options = TaskListRunOptions(
         TaskRunOptions(
             task_timeout=0.5,
@@ -41,7 +42,7 @@ def check_runtime_async_types() -> None:
         TaskListFailureControl.SKIP_REMAINING_FOR_HOST,
     )
     list_options = list_options.with_failure_control(TaskListFailureControl.CONTINUE)
-    controlled: Awaitable[list[TaskResults]] = runtime.run_tasks_async(
+    controlled: Awaitable[RunResults] = runtime.run_tasks_async(
         tasks, run_options=list_options
     )
 
@@ -49,3 +50,15 @@ def check_runtime_async_types() -> None:
     _ = many
     _ = controlled
     _ = recovery_root
+    shutdown: Awaitable[dict[str, Any]] = runtime.shutdown_async(timeout=180)
+    _ = shutdown
+
+
+def check_run_cleanup_types(run: RunResults) -> None:
+    summary: dict[str, Any] = run.cleanup_summary()
+    details: list[dict[str, Any]] = run.cleanup_details()
+    _ = summary, details
+
+
+def check_sync_shutdown_types(runtime: Genja) -> dict[str, Any]:
+    return runtime.shutdown(timeout=180)

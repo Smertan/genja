@@ -107,7 +107,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_plugin_manager(plugins)
         .build()?;
 
-    let results = genja.run_task_async(CollectFacts, 1).await?;
+    let results = genja
+        .run_task_async(CollectFacts, 1)
+        .await?
+        .into_task_results()
+        .remove(0);
 
     let output = results.to_pretty_json_string()?;
     println!("{output}");

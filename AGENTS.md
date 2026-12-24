@@ -143,6 +143,7 @@ Repository-specific instructions for AI coding agents working in this workspace.
 ### Guide Tone And Scope
 
 - Write user-facing guides as explanations of current behavior, using plain language, present tense, and practical examples.
+- Keep behavior shared by Rust and Python above the language tabs. Put language-specific explanations, API names, limitations, and examples inside the corresponding Rust or Python tab, using the existing tab labels. Avoid mixing both APIs in the same paragraph or creating a separate tab for shared behavior.
 - Avoid changelog wording such as "in this change", "now supports", "previously", or "remains unchanged". Describe what the API does rather than comparing implementations or versions.
 - Keep release history, legacy API comparisons, and breaking-change migration instructions in `CHANGELOG.md`. Keep implementation contracts in rustdoc and architectural rationale in design records.
 - Exception: an intentional major-release comparison or migration explanation may compare versions in a clearly labeled guide section. Make the compared versions explicit and distinguish historical behavior from the current API.

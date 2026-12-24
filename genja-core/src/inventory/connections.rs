@@ -1,3 +1,12 @@
+//! Backend connection APIs, managed usage, and independently owned cleanup.
+//!
+//! Managed pools track task leases separately from invocation ownership. High-level
+//! finalization releases one run's ownership and returns a snapshot in
+//! [`RunCleanupReport`]; idle maintenance and finalization share close observations.
+//! Manager-wide [`ConnectionShutdown`] observes actual task/setup work and closure
+//! within one total interval, returning a separate [`ConnectionShutdownReport`].
+//! Raw manager helpers retain their separate unmanaged ownership contract.
+
 use super::ResolvedConnectionParams;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -8,9 +17,23 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 mod attempts;
+mod cleanup;
+mod close;
 pub use attempts::{ConnectionCleanupBudget, ConnectionOpenOptions};
+pub use cleanup::{RunCleanupDisposition, RunCleanupEntry, RunCleanupReport, RunCleanupSummary};
+pub use close::{
+    ConnectionCloseHandle, ConnectionCloseMetadata, ConnectionCloseOperation,
+    ConnectionCloseReason, ConnectionCloseState,
+};
 mod metadata;
 pub use metadata::*;
+mod leases;
+pub use leases::{
+    ConnectionAccessError, ConnectionGuard, ConnectionHandle, ConnectionLease, ConnectionRun,
+    ConnectionRunFinalization, ConnectionShutdown, ConnectionShutdownReport, ConnectionTaskGuard,
+    ConnectionTaskHandle, ConnectionUsage, ConnectionUsageGuard, ManagedConnectionPool,
+    ShutdownTask,
+};
 
 /// Backend-established eligibility for retrying an initial connection failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -37,6 +60,8 @@ pub struct ConnectionOpenError {
     pub(crate) local_termination_confirmed: bool,
     pub(crate) attempts: usize,
     pub(crate) cleanup_elapsed: std::time::Duration,
+    pub(crate) cleanup_error: Option<ConnectionCloseError>,
+    pub(crate) cleanup_close: Option<Box<ConnectionCloseMetadata>>,
 }
 
 impl ConnectionOpenError {
@@ -50,6 +75,8 @@ impl ConnectionOpenError {
             local_termination_confirmed: true,
             attempts: 0,
             cleanup_elapsed: std::time::Duration::ZERO,
+            cleanup_error: None,
+            cleanup_close: None,
         }
     }
 
@@ -63,7 +90,7 @@ impl ConnectionOpenError {
         &self.message
     }
 
-    /// Whether all local opening and cleanup work was observed to finish.
+    /// Whether local opening finished and required cleanup succeeded.
     pub fn local_termination_confirmed(&self) -> bool {
         self.local_termination_confirmed
     }
@@ -81,6 +108,19 @@ impl ConnectionOpenError {
     /// Number of opening attempts started before this policy failure.
     pub fn attempts(&self) -> usize {
         self.attempts
+    }
+
+    /// Close failure observed during opening cleanup or managed retirement.
+    ///
+    /// The setup failure remains the primary error. A close failure prevents
+    /// cleanup confirmation and does not authorize another opening attempt.
+    pub fn cleanup_error(&self) -> Option<&ConnectionCloseError> {
+        self.cleanup_error.as_ref()
+    }
+
+    /// Shared local close observation captured when setup or retirement failed.
+    pub fn cleanup_close(&self) -> Option<&ConnectionCloseMetadata> {
+        self.cleanup_close.as_deref()
     }
 }
 
@@ -104,6 +144,49 @@ impl From<&str> for ConnectionOpenError {
     }
 }
 
+/// Failure of a connection's local close operation.
+///
+/// A close failure does not establish that the session closed or remote work
+/// stopped. Backends must omit credentials and other secrets from diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ConnectionCloseError {
+    message: String,
+}
+
+impl ConnectionCloseError {
+    /// Create a close failure with a diagnostic safe to expose to the caller.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    /// Return the backend diagnostic, including adapter context when available.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for ConnectionCloseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ConnectionCloseError {}
+
+impl From<String> for ConnectionCloseError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<&str> for ConnectionCloseError {
+    fn from(message: &str) -> Self {
+        Self::new(message)
+    }
+}
+
 #[async_trait]
 pub trait Connection
 where
@@ -124,7 +207,12 @@ where
         Err("connection does not implement execute_command".to_string())
     }
 
-    fn close(&mut self) -> ConnectionKey;
+    /// Close this instance, reporting backend failure instead of claiming closure.
+    ///
+    /// Success confirms local cleanup under the backend contract, not remote
+    /// termination. The returned key identifies the instance and never authorizes
+    /// removal of a different cache entry.
+    fn close(&mut self) -> Result<ConnectionKey, ConnectionCloseError>;
 }
 
 /// A unique identifier for a connection in the connection manager.
@@ -228,7 +316,7 @@ where
 ///     println!("Found existing connection");
 /// }
 /// ```
-#[derive(Debug, Clone, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash, serde::Serialize)]
 pub struct ConnectionKey {
     pub hostname: String,
     pub plugin_name: String,
@@ -307,9 +395,9 @@ pub type ConnectionFactory =
 ///   `open_connection()` is called and the connection's `is_alive()` returns `false`.
 ///   Calling `open_connection()` on an already-alive connection does not increment this counter.
 ///
-/// * `close_calls` - Incremented when a connection is closed via `close_connection()` or
-///   `close_all_connections()`. Each connection is counted only once when it's removed from
-///   the pool.
+/// * `close_calls` - Counts backend `close()` invocations, including failed calls.
+///   A missing entry or stale identity does not increment this counter. The count
+///   does not establish that local cleanup succeeded or remote work stopped.
 ///
 /// # Thread Safety
 ///
@@ -366,9 +454,9 @@ pub type ConnectionFactory =
 /// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
-/// #     fn close(&mut self) -> ConnectionKey {
+/// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 /// #         self.alive = false;
-/// #         ConnectionKey::new("router1", "ssh")
+/// #         Ok(ConnectionKey::new("router1", "ssh"))
 /// #     }
 /// # }
 /// # let factory = Arc::new(|_key: &ConnectionKey| {
@@ -392,7 +480,7 @@ pub type ConnectionFactory =
 ///     manager.open_connection(&key, &params).await?; // Reuses existing connection
 ///     Ok::<(), genja_core::inventory::ConnectionOpenError>(())
 /// })?;
-/// manager.close_connection(&key);
+/// manager.close_connection(&key).expect("close succeeds");
 ///
 /// // Check counters
 /// let counters = manager.connection_counters_for("ssh").unwrap();
@@ -421,9 +509,9 @@ pub type ConnectionFactory =
 /// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
-/// #     fn close(&mut self) -> ConnectionKey {
+/// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 /// #         self.alive = false;
-/// #         ConnectionKey::new("router1", "ssh")
+/// #         Ok(ConnectionKey::new("router1", "ssh"))
 /// #     }
 /// # }
 /// # let factory = Arc::new(|_key: &ConnectionKey| {
@@ -452,7 +540,7 @@ pub type ConnectionFactory =
 /// assert_eq!(counters.open_calls, 5);
 ///
 /// // Clean up and verify no leaks
-/// manager.close_all_connections();
+/// manager.close_all_connections().expect("all closes succeed");
 /// let counters = manager.connection_counters_for("ssh").unwrap();
 /// assert_eq!(counters.close_calls, 5); // All connections closed
 /// # Ok::<(), genja_core::inventory::ConnectionOpenError>(())
@@ -477,9 +565,9 @@ pub type ConnectionFactory =
 /// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
-/// #     fn close(&mut self) -> ConnectionKey {
+/// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 /// #         self.alive = false;
-/// #         ConnectionKey::new("host", &self.conn_type)
+/// #         Ok(ConnectionKey::new("host", &self.conn_type))
 /// #     }
 /// # }
 /// # let factory = Arc::new(|key: &ConnectionKey| {
@@ -642,9 +730,9 @@ pub struct ConnectionCounters {
 ///         Ok(())
 ///     }
 ///
-///     fn close(&mut self) -> ConnectionKey {
+///     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 ///         self.alive = false;
-///         ConnectionKey::new("router1", "ssh")
+///         Ok(ConnectionKey::new("router1", "ssh"))
 ///     }
 /// }
 ///
@@ -677,9 +765,9 @@ pub struct ConnectionCounters {
 /// #     fn is_alive(&self) -> bool { self.alive }
 /// #     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
 /// #         -> Result<(), genja_core::inventory::ConnectionOpenError> { self.alive = true; Ok(()) }
-/// #     fn close(&mut self) -> ConnectionKey {
+/// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 /// #         self.alive = false;
-/// #         ConnectionKey::new("router1", "ssh")
+/// #         Ok(ConnectionKey::new("router1", "ssh"))
 /// #     }
 /// # }
 /// # let factory = Arc::new(|_key: &ConnectionKey| {
@@ -717,9 +805,9 @@ pub struct ConnectionCounters {
 /// #     async fn open(&mut self, _params: &ResolvedConnectionParams) -> Result<(), genja_core::inventory::ConnectionOpenError> {
 /// #         self.alive = true; Ok(())
 /// #     }
-/// #     fn close(&mut self) -> ConnectionKey {
+/// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 /// #         self.alive = false;
-/// #         ConnectionKey::new("router1", "ssh")
+/// #         Ok(ConnectionKey::new("router1", "ssh"))
 /// #     }
 /// # }
 /// # let factory = Arc::new(|_key: &ConnectionKey| {
@@ -763,9 +851,9 @@ pub struct ConnectionCounters {
 /// #     fn is_alive(&self) -> bool { self.alive }
 /// #     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
 /// #         -> Result<(), genja_core::inventory::ConnectionOpenError> { self.alive = true; Ok(()) }
-/// #     fn close(&mut self) -> ConnectionKey {
+/// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
 /// #         self.alive = false;
-/// #         ConnectionKey::new("router1", "ssh")
+/// #         Ok(ConnectionKey::new("router1", "ssh"))
 /// #     }
 /// # }
 /// # let factory = Arc::new(|_key: &ConnectionKey| {
@@ -779,10 +867,10 @@ pub struct ConnectionCounters {
 /// manager.get_or_create(key2.clone())?;
 ///
 /// // Close specific connection
-/// manager.close_connection(&key1);
+/// manager.close_connection(&key1).expect("close succeeds");
 ///
 /// // Close all remaining connections
-/// manager.close_all_connections();
+/// manager.close_all_connections().expect("all closes succeed");
 ///
 /// let counters = manager.connection_counters_for("ssh").unwrap();
 /// assert_eq!(counters.close_calls, 2);
@@ -791,7 +879,7 @@ pub struct ConnectionCounters {
 pub struct ConnectionManager {
     connections_map: DashMap<ConnectionKey, Arc<Mutex<dyn Connection>>>,
     connection_locks: DashMap<ConnectionKey, Arc<Mutex<()>>>,
-    connection_factory: RwLock<Option<Arc<ConnectionFactory>>>,
+    connection_factory: Arc<RwLock<Option<Arc<ConnectionFactory>>>>,
     counters: Arc<DashMap<String, ConnectionCounters>>,
 }
 
@@ -813,11 +901,23 @@ impl fmt::Debug for ConnectionManager {
 }
 
 impl ConnectionManager {
+    /// Create an isolated managed task cache sharing this manager's factory and counters.
+    ///
+    /// Legacy raw helpers remain in this manager's separate unmanaged cache.
+    pub fn managed_pool(&self) -> ManagedConnectionPool {
+        ManagedConnectionPool::new(Self {
+            connections_map: DashMap::new(),
+            connection_locks: DashMap::new(),
+            connection_factory: Arc::clone(&self.connection_factory),
+            counters: Arc::clone(&self.counters),
+        })
+    }
+
     pub fn with_connection_factory(factory: Arc<ConnectionFactory>) -> Self {
         Self {
             connections_map: DashMap::new(),
             connection_locks: DashMap::new(),
-            connection_factory: RwLock::new(Some(factory)),
+            connection_factory: Arc::new(RwLock::new(Some(factory))),
             counters: Arc::new(DashMap::new()),
         }
     }
@@ -958,8 +1058,8 @@ impl ConnectionManager {
     ///     fn is_alive(&self) -> bool { true }
     ///     async fn open(&mut self, _params: &genja_core::inventory::ResolvedConnectionParams)
     ///         -> Result<(), genja_core::inventory::ConnectionOpenError> { Ok(()) }
-    ///     fn close(&mut self) -> ConnectionKey {
-    ///         ConnectionKey::new("router1", "ssh")
+    ///     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+    ///         Ok(ConnectionKey::new("router1", "ssh"))
     ///     }
     /// }
     ///
@@ -1012,26 +1112,30 @@ impl ConnectionManager {
         }
     }
 
-    /// Close the connection associated with the given key and remove
-    /// it from `connections_map`.
-    pub fn close_connection(&self, key: &ConnectionKey) {
+    /// Remove a raw cached entry and attempt local closure, preserving close errors.
+    ///
+    /// A missing entry is a successful no-op. Removal is not proof of closure;
+    /// callers of this unmanaged helper remain responsible after an error.
+    pub fn close_connection(&self, key: &ConnectionKey) -> Result<(), ConnectionCloseError> {
         if let Some((_, connection)) = self.connections_map.remove(key) {
             let mut connection = connection.blocking_lock();
-            connection.close();
             self.increment_close(&key.plugin_name);
+            connection.close()?;
         }
+        Ok(())
     }
 
     /// Close a cached connection only if it is the expected instance.
     ///
     /// The per-key lifecycle lock remains held from cache removal through
     /// `close()`, so a later open for this key waits for local cleanup. Returns
-    /// `false` if a newer connection replaced it or no cached entry exists.
+    /// `Ok(false)` if a newer connection replaced it or no cached entry exists.
+    /// A backend close failure returns `Err` and must not be treated as closure.
     pub fn close_connection_if_current(
         &self,
         key: &ConnectionKey,
         expected: &Arc<Mutex<dyn Connection>>,
-    ) -> bool {
+    ) -> Result<bool, ConnectionCloseError> {
         let lifecycle_lock = self.connection_lifecycle_lock(key);
         let _lifecycle_guard = lifecycle_lock.blocking_lock();
         let connection = match self.connections_map.entry(key.clone()) {
@@ -1040,22 +1144,36 @@ impl ConnectionManager {
             {
                 entry.remove()
             }
-            _ => return false,
+            _ => return Ok(false),
         };
         let mut connection = connection.blocking_lock();
-        connection.close();
         self.increment_close(&key.plugin_name);
-        true
+        connection.close()?;
+        Ok(true)
     }
 
-    /// Close all connections in `connections_map` and then clear the map.
-    pub fn close_all_connections(&self) {
-        self.connections_map.iter().for_each(|entry| {
-            let mut connection = entry.value().blocking_lock();
-            connection.close();
-            self.increment_close(&entry.key().plugin_name);
-        });
-        self.connections_map.clear();
+    /// Attempt closure for every raw entry, returning an aggregate diagnostic on failure.
+    ///
+    /// All entries are removed, including those whose close fails. Every selected
+    /// entry is attempted even after an earlier failure; removal does not confirm
+    /// backend closure. Managed execution sessions are in their separate pool.
+    pub fn close_all_connections(&self) -> Result<(), ConnectionCloseError> {
+        let keys: Vec<_> = self
+            .connections_map
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut failures = Vec::new();
+        for key in keys {
+            if let Err(error) = self.close_connection(&key) {
+                failures.push(format!("{}/{}: {}", key.hostname, key.plugin_name, error));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(ConnectionCloseError::new(failures.join("; ")))
+        }
     }
 
     /// Opens a connection for the specified key, creating it if necessary.
@@ -1170,9 +1288,9 @@ impl ConnectionManager {
     ///         Ok(())
     ///     }
     ///
-    ///     fn close(&mut self) -> ConnectionKey {
+    ///     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
     ///         self.alive = false;
-    ///         ConnectionKey::new("router1", "ssh")
+    ///         Ok(ConnectionKey::new("router1", "ssh"))
     ///     }
     /// }
     ///
@@ -1260,9 +1378,9 @@ impl ConnectionManager {
     /// #         self.alive = true;
     /// #         Ok(())
     /// #     }
-    /// #     fn close(&mut self) -> ConnectionKey {
+    /// #     fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
     /// #         self.alive = false;
-    /// #         ConnectionKey::new("router1", "ssh")
+    /// #         Ok(ConnectionKey::new("router1", "ssh"))
     /// #     }
     /// # }
     /// let factory = Arc::new(|_key: &ConnectionKey| {
@@ -1335,9 +1453,10 @@ impl ConnectionManager {
     /// on a specific connection instance.
     ///
     /// The old connection is evicted before the replacement is created. Closing the old
-    /// connection is best-effort and uses the old connection object only after it has been
-    /// removed from the cache. If the factory returns `None`, this method leaves the old
-    /// connection evicted and returns `Ok(None)`. If opening the replacement fails, the
+    /// connection uses the old object only after removal from the cache. A close
+    /// failure stops replacement and is returned as a diagnostic. If the factory
+    /// returns `None`, this method leaves the old connection evicted and returns
+    /// `Ok(None)`. If opening the replacement fails, the
     /// replacement is not inserted and the open error is returned.
     pub async fn replace_connection(
         &self,
@@ -1348,8 +1467,8 @@ impl ConnectionManager {
 
         if let Some((_, old_connection)) = self.connections_map.remove(key) {
             let mut old_connection = old_connection.lock().await;
-            old_connection.close();
             self.increment_close(&key.plugin_name);
+            old_connection.close().map_err(|error| error.to_string())?;
         }
 
         let factory = self.connection_factory()?;
@@ -1378,7 +1497,7 @@ impl Default for ConnectionManager {
         Self {
             connections_map: DashMap::new(),
             connection_locks: DashMap::new(),
-            connection_factory: RwLock::new(None),
+            connection_factory: Arc::new(RwLock::new(None)),
             counters: Arc::new(DashMap::new()),
         }
     }

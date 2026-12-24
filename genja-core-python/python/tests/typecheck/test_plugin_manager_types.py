@@ -1,9 +1,14 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Awaitable
 
 from genja.plugin_manager import PluginManager
-from genja.connection import ConnectionFailureKind, ConnectionOpenError
+from genja.connection import (
+    ConnectionBase,
+    ConnectionFailureKind,
+    ConnectionKey,
+    ConnectionOpenError,
+)
 from genja.settings import RunnerConfig
 
 
@@ -40,3 +45,9 @@ def check_connection_opening_types() -> None:
     )
     kind: ConnectionFailureKind = error.kind
     _ = timeout, kind
+
+
+def check_connection_closing_types(
+    connection: ConnectionBase,
+) -> ConnectionKey | Awaitable[ConnectionKey]:
+    return connection.close()

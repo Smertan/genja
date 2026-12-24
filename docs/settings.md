@@ -250,6 +250,12 @@ core:
   # Parsed and exposed, but task failures are currently recorded in results
   # regardless of this value.
   raise_on_error: false
+  # Total observation interval for explicit manager-wide shutdown, in seconds.
+  shutdown_timeout: 30
+  # Managed idle expiry after final usage release; disabled by default.
+  connection_idle_timeout: null
+  max_idle_connections: null
+  reuse_connections_across_runs: false
 
 inventory:
   plugin: FileInventoryPlugin
@@ -320,11 +326,19 @@ are rejected.
 ```yaml
 core:
   raise_on_error: false
+  shutdown_timeout: 30
+  connection_idle_timeout: null
+  max_idle_connections: null
+  reuse_connections_across_runs: false
 ```
 
 | Field | Type | Default | Env fallback |
 | --- | --- | --- | --- |
 | `raise_on_error` | bool | `false` | `GENJA_CORE_RAISE_ON_ERROR` |
+| `shutdown_timeout` | positive seconds | `30` | — |
+| `connection_idle_timeout` | positive seconds or null | `null` | — |
+| `max_idle_connections` | nonnegative integer or null | `null` | — |
+| `reuse_connections_across_runs` | bool | `false` | — |
 
 `raise_on_error` is currently parsed and exposed through settings, including its
 environment fallback, but task execution does not branch on this value. Task
@@ -332,6 +346,186 @@ entrypoint errors are recorded as failed host results, so inspect host results
 even when a task-running call succeeds. Outer runtime errors such as invalid
 plugins, processor hook errors, runner errors, and config loading errors still
 surface regardless of this field.
+
+### Shutdown Configuration
+
+`core.shutdown_timeout` bounds explicit manager-wide shutdown: draining admitted
+task work, connection setup, and observing connection closure share one total
+interval. It defaults to 30 seconds and accepts positive finite seconds, including
+fractions. Zero, negative values, and `null` in a settings file are invalid.
+This setting is separate from `runner.cleanup_timeout`, which controls ordinary
+run finalization and task-host cleanup observation.
+
+A per-call override takes precedence over the configured value. The first shutdown
+request fixes the manager's deadline; subsequent requests cannot extend it or
+refresh the frozen report. See [Bounded Manager Shutdown](connection.md#bounded-manager-shutdown)
+for pending-work definitions and report examples.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    use genja::genja_core::settings::CoreConfig;
+    use std::time::Duration;
+
+    let core = CoreConfig::builder()
+        .shutdown_timeout(Duration::from_secs(180))
+        .build();
+    ```
+
+    `Genja::shutdown()` and `shutdown_async()` use these core settings.
+    `shutdown_with_timeout(duration)` and `shutdown_with_timeout_async(duration)`
+    provide explicit overrides. Synchronous methods return an error inside an
+    active Tokio runtime; use the asynchronous methods there.
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    from genja import CoreConfig, Genja, Settings
+
+    runtime = Genja.from_hosts({}, settings=Settings(core=CoreConfig(shutdown_timeout=180)))
+    report = runtime.shutdown(timeout=60)
+    ```
+
+    `runtime.shutdown()` and `await runtime.shutdown_async()` use the configured
+    timeout. `timeout=60` overrides it for the first request. `timeout=None` uses
+    the configured value; it does not request an unlimited wait.
+    `CoreConfig(shutdown_timeout=None)` uses the 30-second built-in default.
+
+    Synchronous and asynchronous runtime contexts also use this setting on exit.
+    See [Runtime Context Managers](connection.md#runtime-context-managers) for
+    cleanup errors, exception diagnostics, and cancellation behavior.
+
+### Connection Retention Configuration
+
+`core.connection_idle_timeout` sets how long a managed connection can remain idle
+before expiry. The interval starts when the final task lease and admitted
+operation end, including work that outlives its task and operations waiting for
+connection access. Tasks can share a connection,
+but only one operation can access it at a time; others wait their turn. Both waiting
+and running operations keep the connection active and prevent idle expiry.
+Long tasks retain their connection even while they send no commands. Acquisition
+clears the idle timestamp. Expiry runs during unrelated host work and uses the
+shared retirement path; failed or unconfirmed
+closure prevents reuse. Null disables time-based expiry. Maintenance starts when
+either an idle timeout or an idle count limit is configured; with both null,
+no maintenance service starts.
+
+At the end of each high-level invocation, Genja releases that run's ownership and
+closes eligible connections by default. A task-list invocation shares connections
+across all its roots before this cleanup. Null disables idle expiry between tasks;
+it does not disable end-of-run cleanup. Connections owned by another active run
+stay available to that run.
+
+See [Managed Connection Lifecycle](connection.md#managed-connection-lifecycle)
+for the sequence from acquisition and lease protection through idle expiry and closure.
+
+`connection_idle_timeout` accepts positive finite seconds, including fractions,
+or null to request disabled idle expiry. Zero is invalid and differs from null.
+Values that round to zero at nanosecond precision or exceed the runtime clock's
+range are rejected. Booleans and numeric strings are rejected.
+
+`max_idle_connections` accepts a nonnegative integer or null. Null requests no
+count limit; zero requests no idle retention. Fractional values, including `1.0`,
+booleans, numeric strings, and counts exceeding the platform's unsigned pointer
+size are rejected. This limit applies per shared connection manager, independently
+of runner worker count and `connection_idle_timeout`. It also works when time-based
+expiry is disabled. Active leases, operations, and opening connections do not
+count toward it.
+
+When the idle count exceeds `core.max_idle_connections`, maintenance selects the
+oldest idle connections and rechecks their generation, idle period, and usage
+before requesting closure. Retiring connections stop counting immediately;
+backend closure can finish later. With zero, final usage release makes a connection
+eligible for closure without an idle waiting interval. This is asynchronous and
+does not interrupt active work or limit total simultaneous connections.
+
+For example, a limit of 100 with 120 idle connections selects the 20 oldest idle
+instances for retirement. Reacquisition removes a connection from idle capacity,
+and its next idle period starts at the end of that new usage. Expired instances
+are selected before capacity eviction. A busy oldest connection defers capacity
+selection until its lifecycle work releases access; younger idle connections
+are retained while that selection waits.
+
+`reuse_connections_across_runs` accepts a boolean and defaults to false. Enabling
+it requires a positive `connection_idle_timeout`. When enabled, finalization retains
+eligible unused sessions for later invocations on the same supported runtime;
+idle expiry and capacity limits still apply. Omitted fields use the defaults
+shown above. Switching runners and filtering hosts preserve these settings.
+
+Configured constructors bind one retention policy to the shared manager; other
+construction paths bind it before execution. Different settings on a shared
+inventory, or changing retention settings after binding, fail rather than
+altering another runtime's policy. Omitted settings also participate in this check.
+This policy covers the three retention fields independently of runner selection.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    Managed connection access uses a Tokio mutex. Calling `handle.lock().await`
+    waits for exclusive access and returns a guard. Dropping the guard releases
+    access for the next operation. A task lease protects execution lifetime
+    separately from that exclusive access.
+
+    ```rust
+    use genja::genja_core::settings::CoreConfig;
+    use std::time::Duration;
+
+    let defaults = CoreConfig::default();
+    assert_eq!(defaults.connection_idle_timeout(), None);
+    assert_eq!(defaults.max_idle_connections(), None);
+
+    let core = CoreConfig::builder()
+        .connection_idle_timeout(Duration::from_secs(120))
+        .max_idle_connections(None)
+        .reuse_connections_across_runs(true)
+        .build();
+    ```
+
+    The timeout getter returns `Option<Duration>` and the count getter returns
+    `Option<usize>`. Builder setters accept a value, `Some(value)`, or `None`.
+    Invalid timeout values panic at the setter; requesting cross-run reuse
+    without a positive timeout panics at `build()`.
+
+    With idle expiry or an idle count limit enabled, reuse requires the same Tokio runtime that opened
+    the connection. Keep one persistent runtime for repeated async invocations.
+    Synchronous invocations create temporary runtimes; a later invocation cannot
+    reuse their still-cached idle-managed sessions and returns an error until they
+    have been successfully retired. The maintenance service survives the temporary
+    runtime, but completion of runtime-dependent backend work is not guaranteed
+    after that runtime shuts down.
+
+=== ":fontawesome-brands-python: Python"
+
+    Genja manages exclusive access automatically when a task calls
+    `execute_command()` or awaits `execute_command_async()`. Operations take
+    turns, similar to using an `asyncio.Lock`; task and plugin authors do not
+    acquire Genja's connection lock themselves. Waiting for access keeps the
+    connection active, so the idle interval starts only after all usage ends.
+
+    ```python
+    from genja.settings import CoreConfig
+
+    defaults = CoreConfig()
+    assert defaults.connection_idle_timeout is None
+    assert defaults.max_idle_connections is None
+
+    core = CoreConfig(
+        connection_idle_timeout=120.0,
+        max_idle_connections=None,
+        reuse_connections_across_runs=True,
+    )
+    print(core.connection_idle_timeout)  # 120.0 seconds
+    ```
+
+    The read-only properties return `float | None`, `int | None`, and `bool`.
+    Use `None` for disabled expiry or an unlimited count. Invalid timeout/count
+    values and cross-field combinations raise `ValueError`; an invalid boolean
+    argument raises `TypeError`.
+
+    Keep any event loop required by the connection plugin running until cleanup
+    completes. Idle maintenance does not keep a Python event loop alive or transfer
+    loop-bound objects to another loop. An async close that cannot complete reports
+    failed or unconfirmed cleanup. Cross-run reuse requires a persistent supported
+    runtime and does not transfer connections between unrelated event loops.
 
 ## Inventory
 
@@ -673,7 +867,11 @@ The equivalent programmatic runner defaults are:
 
     `RunnerTaskRetryConfig` sets runner defaults in Python.
 
+<!-- genja-version-check: allow-next 0.5.x reason="Historical source version for the retry API migration." -->
+
 ### Migrating task retry names from v0.5.x
+
+<!-- genja-version-check: allow-next 0.6.0 reason="Intentional comparison with the planned retry API release." -->
 
 The task retry names change in v0.6.0. Replace the old names directly; there
 are no compatibility aliases.
@@ -682,7 +880,9 @@ In YAML and JSON settings, rename `runner.retry` to `runner.task_retry`.
 
 === ":fontawesome-brands-rust: Rust"
 
-    | v0.5.x | v0.6.0 |
+    <!-- genja-version-check: allow-next 0.5.x reason="Historical names compared with the v0.6.0 API described above." -->
+
+    | v0.5.x | Replacement |
     | --- | --- |
     | `RetryConfig` | `TaskRetryConfig` |
     | `RetryConfigBuilder` | `TaskRetryConfigBuilder` |
@@ -694,7 +894,9 @@ In YAML and JSON settings, rename `runner.retry` to `runner.task_retry`.
 
 === ":fontawesome-brands-python: Python"
 
-    | v0.5.x | v0.6.0 |
+    <!-- genja-version-check: allow-next 0.5.x reason="Historical names compared with the v0.6.0 API described above." -->
+
+    | v0.5.x | Replacement |
     | --- | --- |
     | Task `RetryConfig` | `TaskRetryConfig` |
     | `RunnerRetryConfig` | `RunnerTaskRetryConfig` |

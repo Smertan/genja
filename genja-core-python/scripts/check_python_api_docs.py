@@ -63,6 +63,8 @@ DUPLICATED_TOP_LEVEL_CLASSES = [
     "SubtaskContinuation",
     "Tasks",
     "TaskResults",
+    "RunResults",
+    "RunError",
     "Genja",
     "GenjaBuilder",
 ]
@@ -72,8 +74,13 @@ PLUGIN_MANAGER_RUST = ROOT / "src" / "plugin_manager.rs"
 TASK_RUST = ROOT / "src" / "task.rs"
 
 RUST_PYO3_DOC_CHECKS = [
+    (ROOT / "src" / "runtime.rs", "impl PyGenja {"),
+    (TASK_RUST, "impl PyRunResults {"),
+    (TASK_RUST, "impl PyTaskConnection {"),
     (SETTINGS_RUST, None),
     (PLUGIN_MANAGER_RUST, "impl PyPluginManager"),
+    (PLUGIN_MANAGER_RUST, "impl PluginConnection for PyConnectionPlugin"),
+    (PLUGIN_MANAGER_RUST, "impl PluginConnection for PyConnectionInstance"),
     (TASK_RUST, "impl PyTaskListRunOptions"),
 ]
 
@@ -86,16 +93,23 @@ def public_stub_members(tree: ast.Module) -> dict[str, ast.ClassDef]:
     }
 
 
+DOCUMENTED_SPECIAL_METHODS = {
+    "__init__",
+    "__getitem__",
+    "__len__",
+    "__enter__",
+    "__exit__",
+    "__aenter__",
+    "__aexit__",
+}
+
+
 def class_api_shape(node: ast.ClassDef) -> set[tuple[str, str]]:
     shape: set[tuple[str, str]] = set()
     for child in node.body:
         if not isinstance(child, ast.FunctionDef):
             continue
-        if child.name.startswith("_") and child.name not in {
-            "__init__",
-            "__getitem__",
-            "__len__",
-        }:
+        if child.name.startswith("_") and child.name not in DOCUMENTED_SPECIAL_METHODS:
             continue
         kind = "method"
         for decorator in child.decorator_list:
@@ -122,11 +136,10 @@ def check_stub_docstrings(path: Path) -> list[str]:
         for child in class_node.body:
             if not isinstance(child, ast.FunctionDef):
                 continue
-            if child.name.startswith("_") and child.name not in {
-                "__init__",
-                "__getitem__",
-                "__len__",
-            }:
+            if (
+                child.name.startswith("_")
+                and child.name not in DOCUMENTED_SPECIAL_METHODS
+            ):
                 continue
             if ast.get_docstring(child) is None:
                 errors.append(
@@ -202,7 +215,9 @@ def check_rust_pyo3_docs(path: Path, impl_scope: str | None) -> list[str]:
                 scope_depth = None
                 continue
 
-        if stripped.startswith("#[pyclass(") and (impl_scope is None or path != TASK_RUST):
+        if stripped.startswith("#[pyclass(") and (
+            impl_scope is None or path != TASK_RUST
+        ):
             previous = previous_non_attribute_line(lines, index)
             if previous is None or not previous.startswith("///"):
                 errors.append(f"{path}:{index + 1}: pyclass missing Rust doc comment")

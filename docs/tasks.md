@@ -95,7 +95,7 @@ ordered results, host-specific blocking, and recovery.
             connection = context.connection()
             show_version = None
             if connection is not None:
-                show_version = await connection.execute_command("show version")
+                show_version = await connection.execute_command_async("show version")
 
             return TaskSuccessResult(
                 summary=f"collected facts from {host.hostname}",
@@ -144,7 +144,7 @@ then run the task against the selected hosts.
 
     fn main() -> Result<(), genja::GenjaError> {
         let genja = Genja::from_settings_file("settings.yaml")?;
-        let results = genja.run_task(CollectFacts, 1)?;
+        let results = genja.run_task(CollectFacts, 1)?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -165,7 +165,7 @@ then run the task against the selected hosts.
         let genja = Genja::from_settings_file("settings.yaml")?;
         let results = genja
             .run_task_async(CollectFacts, 1)
-            .await?;
+            .await?.into_task_results().remove(0);
 
         let output = results.to_pretty_json_string().map_err(|err| {
             genja::GenjaError::Message(format!("failed to serialize task results: {err}"))
@@ -182,10 +182,10 @@ then run the task against the selected hosts.
     import genja as genja_lib
 
     genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
+    results = (genja.run_task(
         CollectFacts,
         run_options=genja_lib.TaskRunOptions(max_depth=1),
-    )
+    )).task_results[0]
 
     print(results.to_json(pretty=True))
     ```
@@ -198,10 +198,20 @@ limit high enough for the deepest subtask you intend to run.
 
 ## Inspect Results
 
-`run_task(...)` returns a task result tree. Check the host summary before
-assuming the task succeeded for every host.
+High-level task calls return `RunResults`: an ordered `task_results` collection
+and one invocation `cleanup` report. A single-task call has one root; subtasks
+stay inside that root. A task-list call may have several roots or none. Check
+both host outcomes and cleanup evidence before treating the run as successful.
 
 === ":fontawesome-brands-rust: Rust"
+
+    Keep the wrapper when inspecting cleanup, and select a root for task summaries:
+
+    ```rust
+    let run = genja.run_task(CollectFacts, 1)?;
+    let results = &run.task_results()[0];
+    println!("cleanup successful: {}", run.cleanup().is_successful());
+    ```
 
     ```rust
     let summary = results.task_summary();
@@ -221,6 +231,14 @@ assuming the task succeeded for every host.
 
 === ":fontawesome-brands-python: Python"
 
+    Keep the wrapper when inspecting cleanup, and select a root for host summaries:
+
+    ```python
+    run = genja.run_task(CollectFacts, run_options=genja_lib.TaskRunOptions(max_depth=1))
+    results = run.task_results[0]
+    print(run.cleanup)
+    ```
+
     ```python
     print(results.host_summary())
 
@@ -230,6 +248,44 @@ assuming the task succeeded for every host.
 
 Use `task_summary()` when you need recursive counts for a task tree with
 sub-tasks. See [Result Formats](#result-formats) for normalized and raw output.
+
+Execution errors and unsuccessful required cleanup preserve collected results.
+Preflight errors, such as invalid configuration or a missing runner, occur before
+task execution. Failed host outcomes alone are recorded in the task trees.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    match genja.run_task(CollectFacts, 1) {
+        Ok(run) => println!("{} root(s)", run.task_results().len()),
+        Err(genja::GenjaError::Run(error)) => {
+            println!("cleanup: {:?}", error.results().cleanup());
+            println!("collected roots: {}", error.results().task_results().len());
+            if let Some(original) = error.execution_error() {
+                eprintln!("execution: {original}");
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    import genja
+
+    try:
+        run = runtime.run_task(CollectFacts)
+    except genja.RunError as error:
+        print(error.run_results.cleanup)
+        print(error.run_results.task_results)
+        if error.execution_error is not None:
+            print(error.execution_error)  # also available as error.__cause__
+    ```
+
+`RunResults` JSON has `task_results` and `cleanup` fields. Each task tree uses
+the [result format](#result-formats) selected by the exporter. Cleanup is separate
+from host outcomes and appears once for the whole invocation, including an empty list.
 
 ## Ordered Task Lists And Recovery
 
@@ -332,7 +388,7 @@ sub-tasks for execution trees such as deploy, validate, and collect logs.
 
     let options = TaskRunOptions::new(2)
         .with_subtask_continuation(SubtaskContinuation::Always);
-    let results = genja.run_task_with_options(my_task, options)?;
+    let results = genja.run_task_with_options(my_task, options)?.into_task_results().remove(0);
     ```
 
 === ":fontawesome-brands-python: Python"
@@ -355,13 +411,13 @@ sub-tasks for execution trees such as deploy, validate, and collect logs.
         max_depth=2,
         subtask_continuation=genja.SubtaskContinuation.ALWAYS,
     )
-    results = runtime.run_task(MyTask, run_options=options)
+    results = (runtime.run_task(MyTask, run_options=options)).task_results[0]
     ```
 
 ## Task Metadata
 
-The Rust macro and Python decorator declare a task's identity and optional
-capabilities. Their settings are grouped below; follow the links for behavior
+Task metadata declares a task's identity and optional capabilities. The settings
+are grouped below; follow the links for behavior
 and full examples.
 
 === ":fontawesome-brands-rust: Rust"
@@ -616,6 +672,11 @@ controls such as dry-run, deadlines, or subtask continuation.
     Use the async entrypoints when composing Genja with `asyncio.gather(...)`,
     `asyncio.wait_for(...)`, or other coroutine-based application code.
 
+    Async task bodies and async idempotency checks submitted through these
+    entrypoints run on the caller's Python event loop with both built-in runners,
+    including when no task timeout is configured. They can await managed connection
+    commands without occupying the Rust worker that executes those commands.
+
 ## Runtime Context
 
 `TaskRuntimeContext` is passed into every task entrypoint call by the runtime.
@@ -628,7 +689,11 @@ The first execution has attempt `1`, the first retry has attempt `2`, and so on.
     Use the context to inspect the current attempt or resolved connection:
 
     - `current_attempt()`: the 1-based attempt currently running
-    - `connection()`: returns the resolved connection, if any
+    - `connection()`: returns a revocable managed connection handle, if any
+    - `retain_task_usage()`: returns an optional lifetime guard for actual work
+      scheduled outside the task future; move the guard into that worker so
+      shutdown can observe it after caller cancellation. Keeping a context clone
+      alone does not extend task-work lifetime.
     - `has_connection()`: reports whether a connection was resolved
 
     ```rust
@@ -652,10 +717,16 @@ The first execution has attempt `1`, the first retry has attempt `2`, and so on.
     connection:
 
     - `current_attempt`: the 1-based attempt currently running
-    - `connection()`: returns the resolved connection object or `None`
+    - `connection()`: returns a managed `TaskConnection` or `None`
     - `has_connection()`: returns `True` when a connection was resolved
 
     Depth bookkeeping stays internal to the runtime.
+
+    Use `execute_command(...)` in blocking tasks and await
+    `execute_command_async(...)` in async tasks. Operations use exclusive tracked
+    access to the shared connection. The handle exposes `key` and `is_alive()`;
+    plugin instances and custom plugin attributes are not exposed. Retaining a
+    handle after its task-host execution ends does not extend its authorization.
 
     ```python
     from genja.task import Host, TaskInfo, TaskRuntimeContext, TaskSuccessResult
@@ -933,6 +1004,9 @@ The authored fields are `allow` (whether retries are permitted),
 (built-in algorithm). Exponential retry also accepts `factor` (multiplier)
 and `max_delay_ms` (per-wait cap).
 
+`delay_ms` is the base delay; the selected algorithm determines later waits.
+`TaskSpec.overrides.retry` replaces authored retry metadata for that root only.
+
 === ":fontawesome-brands-rust: Rust"
 
     Use `retry(...)` in the task macro:
@@ -1005,81 +1079,83 @@ and `max_delay_ms` (per-wait cap).
     ```
 
     Python supports the built-in retry policies. Custom `TaskRetryPolicy`
-    implementations are available to Rust callers only.
+    implementations are not exposed by the Python API.
 
-`delay_ms` is the base delay; the selected algorithm determines later waits.
-`TaskSpec.overrides.retry` replaces authored retry metadata for that root only.
+### Custom Retry Policies { #custom-retry-policies-rust-only }
 
-### Custom Retry Policies (Rust only)
-
-**Rust only:** Python tasks can select the built-in retry policies, but cannot
-provide a custom `TaskRetryPolicy` implementation.
-
-The selected runner must support custom policies. The built-in `serial` and
-`threaded` runners do; a custom Rust runner must declare support or Genja
-returns an error before running the task. See
-[Custom Retry Policy Support](plugins/runners.md#custom-retry-policy-support) for runner
-authors.
-
-Implement `TaskRetryPolicy` to choose a wait after an eligible failure. The
-runtime checks retry authorization, the task's attempt limit, and the
-failure's `retryable` flag before calling the policy:
-
-```rust
-use genja_core::task::{TaskRetryContext, TaskRetryDecision, TaskRetryPolicy};
-use std::time::Duration;
-
-struct ImmediateRetry;
-
-impl TaskRetryPolicy for ImmediateRetry {
-    fn decide(&self, _context: &TaskRetryContext<'_>) -> TaskRetryDecision {
-        TaskRetryDecision::RetryAfter(Duration::ZERO)
-    }
-}
-
-// One task tree, with synchronous or asynchronous invocation:
-let results = genja.run_task_with_retry_policy(my_task, 1, ImmediateRetry)?;
-// genja.run_task_with_retry_policy_async(my_task, 1, ImmediateRetry).await?;
-```
-
-For a task that supports dry-run, pass runtime options alongside the policy:
-
-```rust
-use genja::TaskRunOptions;
-
-let options = TaskRunOptions::new(1).with_dry_run(true);
-let results = genja.run_task_with_retry_policy_and_options(
-    my_dry_run_task,
-    options,
-    ImmediateRetry,
-)?;
-```
-
-The async form is `run_task_with_retry_policy_and_options_async(...)`.
-
-For a list, add each task with its own policy directly:
-
-```rust
-use genja_core::task::{ExponentialRetry, Tasks};
-
-let mut tasks = Tasks::new();
-tasks.add_task_with_retry_policy(RetryableBackup, ImmediateRetry);
-tasks.add_task_with_retry_policy(
-    RetryableBackup,
-    ExponentialRetry::new(3, 60_000)?,
-);
-let results = genja.run_tasks(tasks, 1)?;
-```
-
-`add_task(task)` still adds a task without an invocation policy. For a policy
-shared as a fallback across the list, use `run_tasks_with_retry_policy(...)`
-or its async form. To combine a list-wide fallback with dry-run, use
-`run_tasks_with_retry_policy_and_options(...)` or its async form.
-`TaskDefinition::with_retry_policy(...)` remains available
-when a caller already has a task definition to customize.
 Subtasks inherit their parent's algorithm unless they select a built-in
 policy themselves. Each task retains its own `allow`, `max_attempts`, and
 `delay_ms` values and tracks attempts separately for each host.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    The selected runner must support custom policies. The built-in `serial` and
+    `threaded` runners do; a custom Rust runner must declare support or Genja
+    returns an error before running the task. See
+    [Custom Retry Policy Support](plugins/runners.md#custom-retry-policy-support) for runner
+    authors.
+
+    Implement `TaskRetryPolicy` to choose a wait after an eligible failure. The
+    runtime checks retry authorization, the task's attempt limit, and the
+    failure's `retryable` flag before calling the policy:
+
+    ```rust
+    use genja_core::task::{TaskRetryContext, TaskRetryDecision, TaskRetryPolicy};
+    use std::time::Duration;
+
+    struct ImmediateRetry;
+
+    impl TaskRetryPolicy for ImmediateRetry {
+        fn decide(&self, _context: &TaskRetryContext<'_>) -> TaskRetryDecision {
+            TaskRetryDecision::RetryAfter(Duration::ZERO)
+        }
+    }
+
+    // One task tree, with synchronous or asynchronous invocation:
+    let results = genja.run_task_with_retry_policy(my_task, 1, ImmediateRetry)?.into_task_results().remove(0);
+    // genja.run_task_with_retry_policy_async(my_task, 1, ImmediateRetry).await?.into_task_results().remove(0);
+    ```
+
+    For a task that supports dry-run, pass runtime options alongside the policy:
+
+    ```rust
+    use genja::TaskRunOptions;
+
+    let options = TaskRunOptions::new(1).with_dry_run(true);
+    let results = genja.run_task_with_retry_policy_and_options(
+        my_dry_run_task,
+        options,
+        ImmediateRetry,
+    )?.into_task_results().remove(0);
+    ```
+
+    The async form is `run_task_with_retry_policy_and_options_async(...)`.
+
+    For a list, add each task with its own policy directly:
+
+    ```rust
+    use genja_core::task::{ExponentialRetry, Tasks};
+
+    let mut tasks = Tasks::new();
+    tasks.add_task_with_retry_policy(RetryableBackup, ImmediateRetry);
+    tasks.add_task_with_retry_policy(
+        RetryableBackup,
+        ExponentialRetry::new(3, 60_000)?,
+    );
+    let results = genja.run_tasks(tasks, 1)?.into_task_results();
+    ```
+
+    `add_task(task)` still adds a task without an invocation policy. For a policy
+    shared as a fallback across the list, use `run_tasks_with_retry_policy(...)`
+    or its async form. To combine a list-wide fallback with dry-run, use
+    `run_tasks_with_retry_policy_and_options(...)` or its async form.
+    `TaskDefinition::with_retry_policy(...)` remains available
+    when a caller already has a task definition to customize.
+
+=== ":fontawesome-brands-python: Python"
+
+    Select built-in retry policies through task or runner settings. The Python
+    API does not expose custom `TaskRetryPolicy` implementations.
 
 ### Idempotency Checks
 
@@ -1125,7 +1201,7 @@ The check hook must match the task execution mode:
             context: &TaskRuntimeContext,
         ) -> Result<IdempotencyCheck, TaskError> {
             let connection = context.connection().expect("ssh connection is configured");
-            let mut connection = connection.lock().await;
+            let mut connection = connection.lock().await.map_err(TaskError::new)?;
             let running = connection
                 .execute_command("show running-config | include ^ntp server")
                 .await?;
@@ -1151,7 +1227,7 @@ The check hook must match the task execution mode:
         ) -> Result<HostTaskResult, TaskError> {
             let desired = "ntp server 192.0.2.10";
             let connection = context.connection().expect("ssh connection is configured");
-            let mut connection = connection.lock().await;
+            let mut connection = connection.lock().await.map_err(TaskError::new)?;
             connection
                 .execute_command(format!("configure terminal\n{desired}\nend"))
                 .await?;
@@ -1166,7 +1242,7 @@ The check hook must match the task execution mode:
     }
 
     let genja = Genja::from_settings_file("settings.yaml")?;
-    let results = genja.run_task(EnsureNtp, 1)?;
+    let results = genja.run_task(EnsureNtp, 1)?.into_task_results().remove(0);
     # Ok::<(), genja::GenjaError>(())
     ```
 
@@ -1201,7 +1277,7 @@ The check hook must match the task execution mode:
             context: TaskRuntimeContext,
         ) -> IdempotencyCheckResult:
             connection = context.connection()
-            running = await connection.execute_command(
+            running = await connection.execute_command_async(
                 "show running-config | include ^ntp server"
             )
 
@@ -1227,7 +1303,7 @@ The check hook must match the task execution mode:
         ) -> TaskSuccessResult:
             connection = context.connection()
             desired = f"ntp server {task.options['server']}"
-            await connection.execute_command(f"configure terminal\n{desired}\nend")
+            await connection.execute_command_async(f"configure terminal\n{desired}\nend")
 
             return TaskSuccessResult(
                 changed=True,
@@ -1238,10 +1314,10 @@ The check hook must match the task execution mode:
 
     async def main() -> None:
         genja = genja_lib.Genja.from_settings_file("settings.yaml")
-        results = await genja.run_task_async(
+        results = (await genja.run_task_async(
             EnsureNtp,
             run_options=genja_lib.TaskRunOptions(max_depth=1),
-        )
+        )).task_results[0]
 
         print(results.to_json(pretty=True))
 
@@ -1351,8 +1427,13 @@ for the Rust and Python mode names.
 
 Dry-run is an execution mode requested by the runtime. Task authors opt in by
 declaring support and implementing the matching dry-run entrypoint.
+If dry-run is requested for a task that does not declare support, Genja records
+a host failure before calling the task body.
 
 === ":fontawesome-brands-rust: Rust"
+
+    Declaring dry-run support without the matching dry-run method fails during
+    macro expansion.
 
     ```rust
     use genja::Genja;
@@ -1398,11 +1479,14 @@ declaring support and implementing the matching dry-run entrypoint.
     let results = genja.run_task_with_options(
         ConfigureInterface,
         TaskRunOptions::new(1).with_dry_run(true),
-    )?;
+    )?.into_task_results().remove(0);
     # Ok::<(), genja::GenjaError>(())
     ```
 
 === ":fontawesome-brands-python: Python"
+
+    Declaring dry-run support without the matching dry-run method fails during
+    task decoration.
 
     ```python
     import genja as genja_lib
@@ -1439,10 +1523,10 @@ declaring support and implementing the matching dry-run entrypoint.
 
 
     genja = genja_lib.Genja.from_settings_file("settings.yaml")
-    results = genja.run_task(
+    results = (genja.run_task(
         ConfigureInterface,
         run_options=genja_lib.TaskRunOptions(max_depth=1, dry_run=True),
-    )
+    )).task_results[0]
     ```
 
 During dry-run, Genja resolves the task normally and opens any declared task
@@ -1468,11 +1552,6 @@ account for parent dry-run behavior explicitly.
 Dry-run also does not run session verification. Session verification proves
 post-change access after an applied change, and dry-run reports planned behavior
 without applying that change.
-
-If dry-run is requested for a task that does not declare support, Genja records a
-clear host failure before calling `start(...)` or `start_async(...)`. Declaring
-dry-run support without the matching dry-run method fails during macro expansion
-or Python task decoration.
 
 ### Processors
 
@@ -1518,10 +1597,206 @@ centralized result decoration. Tasks opt into them by plugin name:
 
 ## Result Formats
 
-Full results have two useful output shapes:
+### Run Results
 
-- normalized output: default, stable field names for reports and scripts
-- raw output: internal enum-shaped data for debugging and bridge/plugin code
+High-level invocations return `RunResults`. Its exports contain two top-level
+fields: `task_results`, an ordered list of root task trees, and `cleanup`, one
+report for the entire invocation. Single-task calls contain one root; an empty
+task list contains no roots. Subtasks stay inside their parent's result tree.
+
+This normalized run excerpt omits task timing and detailed close evidence:
+
+```json
+{
+  "task_results": [
+    {
+      "task_name": "collect_facts",
+      "hosts": {
+        "router1": {
+          "outcome": {
+            "passed": {
+              "summary": "collected facts"
+            }
+          }
+        }
+      },
+      "sub_tasks": {}
+    }
+  ],
+  "cleanup": {
+    "run_id": 42,
+    "entries": [
+      {
+        "hostname": "router1",
+        "plugin_name": "ssh",
+        "generation": 7,
+        "disposition": "closed"
+      }
+    ],
+    "elapsed_seconds": 0.002
+  }
+}
+```
+
+### Cleanup Summary And Details
+
+Each cleanup entry describes a tracked connection instance, so cleanup counts
+can differ from host counts. `generation` is absent for initial-opening cleanup.
+The optional `close` object contains the close evidence described below; shared
+and intentionally retained instances have no close object. An invocation with
+no tracked connections has an empty `entries` list.
+
+| Cleanup disposition | Meaning at the observation boundary |
+| --- | --- |
+| `closed` | Local closure is confirmed. |
+| `failed` | Closure returned an error. |
+| `unconfirmed` | Local cleanup could not be confirmed. |
+| `deferred` | Closure waits for active usage to finish. |
+| `shared` | Another active invocation owns the connection. |
+| `retained` | Explicit cross-run policy retains the connection. |
+
+Cleanup snapshots do not change after return and do not rewrite host outcomes.
+On execution or required cleanup failure, access the same wrapper through the
+[run error](#inspect-results).
+
+`cleanup_summary()` reports the run ID, total instance count, all six disposition
+counts, and elapsed observation seconds. Its counts add up to `total`; an empty
+report has zero counts. `cleanup_details()` exposes the same instance entries as
+the full cleanup report. Both read the final snapshot, including when accessed
+through a run error, and do not consult live backend state. These helpers do not
+add fields to the exported run JSON.
+
+Here, `run` is a local variable holding the `RunResults` returned by a high-level
+task invocation. The examples assume a configured runtime and a `CollectFacts`
+task:
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    let run = genja.run_task(CollectFacts, 1)?;
+    ```
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    run = runtime.run_task(CollectFacts)
+    ```
+
+For a successful run with one connection, `run.cleanup_summary()` produces this summary:
+
+```json
+{
+  "run_id": 42,
+  "total": 1,
+  "closed": 1,
+  "failed": 0,
+  "unconfirmed": 0,
+  "deferred": 0,
+  "shared": 0,
+  "retained": 0,
+  "elapsed_seconds": 0.002
+}
+```
+
+For that same run, `run.cleanup_details()` provides the connection's close evidence:
+
+```json
+[
+  {
+    "hostname": "router1",
+    "plugin_name": "ssh",
+    "generation": 7,
+    "disposition": "closed",
+    "close": {
+      "hostname": "router1",
+      "plugin_name": "ssh",
+      "generation": 7,
+      "reason": "run_finalization",
+      "state": "closed",
+      "close_requested": true,
+      "close_returned": true,
+      "close_success": true,
+      "deferred_active_use": false,
+      "lifecycle_pending": false,
+      "elapsed_seconds": 0.001
+    }
+  }
+]
+```
+
+`disposition` describes the invocation's final observation; `close` records the
+instance's closure. A failed close includes `close.error` with a `message` and
+sets `close_success` to false. Successful closure omits `error`. Shared and
+intentionally retained entries omit `close`, and no tracked connections produces
+an empty detail list. The close elapsed time describes that instance's operation;
+the summary elapsed time describes the whole run's cleanup observation.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    ```rust
+    let run = genja.run_task(CollectFacts, 1)?;
+    println!("{}", run.to_pretty_json_string()?);
+    println!("{}", run.to_raw_pretty_json_string()?);
+
+    let results = &run.task_results()[0];
+    println!("{}", results.to_pretty_json_string()?); // one task tree
+    println!("cleanup: {:?}", run.cleanup());
+    println!("summary: {:?}", run.cleanup_summary());
+    println!("{}", serde_json::to_string_pretty(run.cleanup_details())?);
+    for entry in run.cleanup_details() {
+        println!("{} {} {:?}", entry.hostname, entry.plugin_name, entry.disposition);
+    }
+    ```
+
+    The summary is a typed `RunCleanupSummary`; details borrow a slice of
+    `RunCleanupEntry` values. On a run error, use
+    `error.results().cleanup_summary()` and `error.results().cleanup_details()`.
+
+=== ":fontawesome-brands-python: Python"
+
+    ```python
+    run = runtime.run_task(CollectFacts)
+    print(run.to_json(pretty=True))
+    data = run.to_dict()
+    raw = run.to_dict(raw=True)
+
+    results = run.task_results[0]
+    print(results.to_json(pretty=True))  # one task tree
+    print(run.cleanup)
+    print(run.cleanup_summary())
+    import json
+    print(json.dumps(run.cleanup_details(), indent=2))
+    for entry in run.cleanup_details():
+        print(entry["hostname"], entry["plugin_name"], entry["disposition"])
+    ```
+
+    The summary is a dictionary and details are a list of dictionaries. Each call
+    returns an independent copy. On a run error, use
+    `error.run_results.cleanup_summary()` and `error.run_results.cleanup_details()`.
+
+The runtime logs one summary for the observed invocation, using the same run ID
+and counts. See [Run Cleanup Logs](logging-troubleshooting.md#run-cleanup-logs).
+
+### Host Results
+
+Each root in `task_results` contains per-host outcomes and execution metadata.
+The examples below use `results` for one root selected from `run`, as shown above.
+
+Both run and task-result exporters expose normalized and raw output:
+
+- normalized output: default, with lowercase outcome keys and display timestamps and durations
+- raw output: the underlying serialized timestamps and duration fields
+
+Both modes retain each host's `outcome` object. Normalized keys use snake_case;
+raw keys retain the Rust enum variant names. Connection cleanup fields have the
+same schema in both modes.
+
+| Normalized outcome key | Raw outcome key |
+| --- | --- |
+| `passed` | `Passed` |
+| `passed_with_warnings` | `PassedWithWarnings` |
+| `failed` | `Failed` |
+| `skipped` | `Skipped` |
 
 Per-host `execution_metadata` contains task timing, `attempts`, `retried`,
 `retry_exhausted`, and `dry_run` at the top level. Additional execution domains
@@ -1567,8 +1842,8 @@ reusing a live cached connection has zero connection `attempts`,
 connection outcome. Successful connection recovery does not itself produce a
 task warning or increment task attempt counters.
 
-The connection section uses the same schema in raw/human Rust JSON and Python
-`to_dict()`/`to_json()` output:
+The connection section uses the same schema across normalized and raw serialized
+results:
 
 | Field | Meaning |
 | --- | --- |
@@ -1580,17 +1855,80 @@ The connection section uses the same schema in raw/human Rust JSON and Python
 | `stop_reason` | On failure: `attempts_exhausted`, `permanent_failure`, `unclassified_failure`, `task_deadline`, or `cleanup_unconfirmed`. |
 | `last_failure` | Last backend classification (`transient`, `permanent`, `unclassified`) and diagnostic, retained after recovery. |
 | `timeout` | When observed: `attempt_timeouts` and `task_deadline_expired`. A per-attempt timeout can exhaust retries; the overall task deadline prevents another attempt. |
-| `cleanup` | When needed: observation budget and elapsed seconds, local completion and last instance close observations. This covers initial setup only; the budget is shared with later task cleanup. |
+| `cleanup` | When needed: observation budget and elapsed seconds, whether local opening finished and cleanup succeeded, and whether the last instance's close returned (including errors). This covers initial setup only; the budget is shared with later task cleanup. |
 
 Optional fields are omitted when inapplicable. Connection `recovered` and
-`retry_exhausted` are serialized only when true; Rust callers always receive
-booleans. Top-level task `retried` and `retry_exhausted` fields are serialized as
+`retry_exhausted` are serialized only when true. Top-level task `retried` and
+`retry_exhausted` fields are serialized as
 booleans, including false values. The connection summary records the last failure
 without a per-attempt history. Consumers can select `execution_metadata.connection` or individual
 nested fields when processing results, without parsing diagnostic text.
-Timeout and connection failure diagnostics are in `outcome.Failed.details`.
+Timeout and connection failure diagnostics are in `outcome.failed.details` in
+normalized output, or `outcome.Failed.details` in raw output.
 `connection.cleanup` describes initial setup observations; task execution cleanup
 is reported in the failure details.
+
+When closure is needed, `connection.cleanup.close` contains a snapshot of that
+instance's close operation. Connection setup, timeout, and failed fresh-session
+verification also expose an available snapshot in
+`outcome.failed.details.connection_close` in normalized output
+(`outcome.Failed.details.connection_close` in raw output). These diagnostics preserve the original
+execution failure and describe local connection cleanup:
+
+| Close field | Meaning |
+| --- | --- |
+| `hostname`, `plugin_name` | Inventory identity; resolved credentials are excluded. |
+| `generation` | Managed instance identity, omitted for unmanaged and initial-opening instances. |
+| `reason` | The event that initiated cleanup of this connection instance. Later cleanup requests share the same close operation and do not replace its recorded reason. Values: `opening_cleanup`, `task_timeout`, `parameter_change`, `unhealthy`, `replacement`, `abandoned_replacement`, `idle_expiry`, `idle_capacity` (the configured idle connection count was exceeded), `run_finalization` (end-of-run cleanup), or `shutdown` (manager-wide shutdown). |
+| `state` | `pending`, `closed`, `failed`, `unconfirmed`, or `not_required`. A failed close returned an error; unconfirmed completion includes worker failure without a returned close. |
+| `close_requested`, `close_returned`, `close_success` | Separate facts: requesting closure, observing its return, and observing success. |
+| `deferred_active_use` | Closure currently waits for another lease or admitted operation. |
+| `lifecycle_pending` | The key's lifecycle gate is held by another acquisition, replacement, or cleanup observer. A closed old instance alone does not confirm that owned replacement work ended. |
+| `elapsed_seconds` | Time since the close request, frozen when the local operation finishes. Observation budgets have their own elapsed counters. |
+| `error` | Optional diagnostic object with a `message`; Python backend exceptions include traceback and chained causes. |
+
+Snapshots describe the observation at result creation. Backend work can continue
+after the cleanup budget expires. A closed connection does not prove that remote
+work stopped. Failed fresh-session setup also includes `connection_setup_error`
+with its classification and primary diagnostic.
+
+Task-timeout failure details also contain `connection_close_observed` and
+`connection_close_success`. The first records whether the backend close returned,
+including an error return; the second records successful local closure. For a
+returned close error they are `true` and `false`, respectively, and the optional
+`connection_close` snapshot has `state: "failed"` with an error diagnostic.
+These two top-level booleans describe task-timeout cleanup; inspect the nested
+snapshot's `close_returned` and `close_success` for other close observations.
+
+For successful local closure after a task timeout, the relevant fields in
+`outcome.failed.details` look like this (other fields omitted):
+
+```json
+{
+  "connection_close_requested": true,
+  "connection_close_observed": true,
+  "connection_close_success": true,
+  "connection_close": {
+    "reason": "task_timeout",
+    "state": "closed",
+    "close_requested": true,
+    "close_returned": true,
+    "close_success": true,
+    "deferred_active_use": false,
+    "lifecycle_pending": false
+  }
+}
+```
+
+The optional `error` field is absent on success. Successful cleanup preserves the
+task's timeout failure; it does not turn the host outcome into a passed result.
+Both APIs expose this output through the access examples below.
+
+A passed host result can also retain initial-setup cleanup observations when an
+opening attempt fails, its instance closes successfully, and a later attempt
+opens a working session. In that case,
+`execution_metadata.connection.cleanup.close.state` is `closed` and
+`close_success` is `true`; those observations describe the discarded instance.
 
 === ":fontawesome-brands-rust: Rust"
 
@@ -1606,6 +1944,9 @@ is reported in the failure details.
     println!("{raw_json}");
     ```
 
+    Connection `recovered` and `retry_exhausted` are booleans in the Rust metadata
+    API even when false values are omitted from serialized output.
+
     Per-host timing and retry data are on
     `HostTaskResult.execution_metadata`, outside success and failure payloads.
     For example:
@@ -1617,6 +1958,44 @@ is reported in the failure details.
 
     if let Some(duration) = host_result.execution_metadata().duration_display() {
         println!("duration: {duration}");
+    }
+    ```
+
+    Read cleanup facts from a host's failure details when present:
+
+    ```rust
+    if let Some(details) = results
+        .host_result("router1")
+        .and_then(|host| host.failure())
+        .and_then(|failure| failure.details())
+    {
+        for field in [
+            "connection_close_observed",
+            "connection_close_success",
+            "connection_close",
+        ] {
+            if let Some(value) = details.get(field) {
+                println!("{field}: {value}");
+            }
+        }
+    }
+    ```
+
+    Initial-setup close observations also have a typed metadata accessor, including
+    cleanup from an opening attempt followed by successful recovery:
+
+    ```rust
+    if let Some(close) = results
+        .host_result("router1")
+        .and_then(|host| host.execution_metadata().connection())
+        .and_then(|connection| connection.cleanup.as_ref())
+        .and_then(|cleanup| cleanup.close.as_ref())
+    {
+        println!("setup close state: {:?}", close.state);
+        println!("setup close succeeded: {}", close.close_success);
+        if let Some(error) = &close.error {
+            println!("setup close error: {error}");
+        }
     }
     ```
 
@@ -1633,37 +2012,56 @@ is reported in the failure details.
     Python result helpers expose `to_dict()` for the JSON-compatible form
     consumed by the runtime.
 
-Normalized output stores each host result with fields such as `status`,
-`summary`, `metadata`, and `messages`:
+    Access normalized failure details under `outcome.failed.details`:
+
+    ```python
+    host = results.to_dict()["hosts"]["router1"]
+    failure = host.get("outcome", {}).get("failed", {})
+    details = failure.get("details") or {}
+
+    for field in (
+        "connection_close_observed",
+        "connection_close_success",
+        "connection_close",
+    ):
+        if field in details:
+            print(f"{field}: {details[field]}")
+    ```
+
+    With `results.to_dict(raw=True)`, the corresponding outcome key is `Failed`.
+    `to_json()` uses the same normalized keys; `to_json(raw=True)` uses raw keys.
+    This switch is available on `RunResults` and `TaskResults`. An individual native
+    `HostTaskResult.to_dict()` uses Rust variant names, as do instance-level
+    processor callback payloads.
+
+    Initial-setup close observations are also available in execution metadata,
+    including cleanup from an opening attempt followed by successful recovery:
+
+    ```python
+    connection = host.get("execution_metadata", {}).get("connection", {})
+    close = connection.get("cleanup", {}).get("close")
+    if close is not None:
+        print("setup close state:", close["state"])
+        print("setup close succeeded:", close["close_success"])
+        if "error" in close:
+            print("setup close error:", close["error"]["message"])
+    ```
+
+Within each normalized task tree, success fields such as `summary`, `metadata`, and
+`messages` belong to the `outcome.passed` payload. Failure details belong to
+`outcome.failed.details`. This single-task-tree excerpt omits timing and execution metadata:
 
 ```json
 {
   "task_name": "collect_facts",
   "hosts": {
     "router1": {
-      "status": "passed",
-      "summary": "collected facts from 10.0.0.1",
-      "metadata": {
-        "platform": "ios"
-      }
-    }
-  },
-  "sub_tasks": {}
-}
-```
-
-Raw output preserves the underlying variant names, such as `Passed`,
-`PassedWithWarnings`, `Failed`, and `Skipped`:
-
-```json
-{
-  "task_name": "collect_facts",
-  "hosts": {
-    "router1": {
-      "Passed": {
-        "summary": "collected facts from 10.0.0.1",
-        "metadata": {
-          "platform": "ios"
+      "outcome": {
+        "passed": {
+          "summary": "collected facts from 10.0.0.1",
+          "metadata": {
+            "platform": "ios"
+          }
         }
       }
     }

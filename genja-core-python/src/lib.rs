@@ -51,10 +51,10 @@
 //! genja = Genja.builder(inventory).with_settings(settings).build()
 //!
 //! # Execute task
-//! results = genja.run_task(
+//! results = (genja.run_task(
 //!     TaskClass,
 //!     run_options=genja.TaskRunOptions(max_depth=10),
-//! )
+//! )).task_results[0]
 //! ```
 //!
 //! ## Plugin Management
@@ -169,6 +169,23 @@ mod runtime;
 mod settings;
 mod task;
 
+/// Prevent late Rust log records from entering a finalizing Python interpreter.
+struct ShutdownAwareLogger(pyo3_log::Logger);
+
+impl log::Log for ShutdownAwareLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        plugin_manager::with_python_cleanup(|_| self.0.enabled(metadata)).unwrap_or(false)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        plugin_manager::with_python_cleanup(|_| self.0.log(record));
+    }
+
+    fn flush(&self) {
+        plugin_manager::with_python_cleanup(|_| self.0.flush());
+    }
+}
+
 /// Initializes the `genja` Python module by registering all submodules.
 ///
 /// This function serves as the entry point for the PyO3-based Python extension module.
@@ -189,7 +206,13 @@ mod task;
 /// * `Err(PyErr)` if any submodule registration fails
 #[pymodule]
 fn genja(_py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
-    let _ = pyo3_log::try_init();
+    // Applications configure logging after import and may change levels later.
+    // Cache logger objects, but consult their current effective levels per record.
+    if let Ok(logger) = pyo3_log::Logger::new(module.py(), pyo3_log::Caching::Loggers) {
+        if log::set_boxed_logger(Box::new(ShutdownAwareLogger(logger))).is_ok() {
+            log::set_max_level(log::LevelFilter::Trace);
+        }
+    }
 
     plugin_manager::register(module)?;
     runtime::register(module)?;

@@ -56,6 +56,9 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
             ) from cause
 
     class SyncConnection:
+        def __init__(self, key):
+            self.key = key
+
         def open(self, params):
             opening()
 
@@ -64,8 +67,12 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
 
         def close(self):
             closes.append("close")
+            return self.key
 
     class AsyncConnection:
+        def __init__(self, key):
+            self.key = key
+
         async def open(self, params):
             await asyncio.sleep(0)
             opening()
@@ -75,13 +82,14 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
 
         def close(self):
             closes.append("close")
+            return self.key
 
     class Plugin:
         name = "classified"
         group = "ConnectionPlugin"
 
         def create(self, key):
-            return AsyncConnection() if async_open else SyncConnection()
+            return AsyncConnection(key) if async_open else SyncConnection(key)
 
     plugins = genja.PluginManager()
     plugins.register_plugin(Plugin())
@@ -89,9 +97,9 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
         {"host": Host(hostname="127.0.0.1")}, plugin_manager=plugins
     ).with_runner("serial")
     results = (
-        await runtime.run_task_async(ClassifiedOpeningTask)
+        (await runtime.run_task_async(ClassifiedOpeningTask)).task_results[0]
         if invoke_async
-        else runtime.run_task(ClassifiedOpeningTask)
+        else (runtime.run_task(ClassifiedOpeningTask)).task_results[0]
     )
     host = results.to_dict(raw=True)["hosts"]["host"]
     metadata = host["execution_metadata"]
@@ -100,31 +108,64 @@ async def test_python_opening_failure_classification(async_open, invoke_async, f
     assert connection["last_failure"]["kind"] == expected_kind
     assert "backend cause" in connection["last_failure"]["message"]
     assert "failed in open" in connection["last_failure"]["message"]
-    assert len(closes) == 1
+    assert len(closes) == (2 if failure == "transient" else 1)
+    close = connection["cleanup"]["close"]
+    assert close["state"] == "closed"
+    assert close["close_returned"] is True
+    assert close["close_success"] is True
+    assert "error" not in close
+    normalized = results.to_dict()["hosts"]["host"]
+    assert normalized["execution_metadata"]["connection"]["cleanup"]["close"] == close
     if failure == "transient":
         assert "Passed" in host["outcome"]
+        assert "passed" in normalized["outcome"]
         assert connection["attempts"] == 2
         assert connection["recovered"] is True
         assert metadata["attempts"] == 1
     else:
         assert "Failed" in host["outcome"]
+        assert "failed" in normalized["outcome"]
+        assert (
+            normalized["outcome"]["failed"]["message"]
+            == host["outcome"]["Failed"]["message"]
+        )
         assert connection["attempts"] == 1
         assert connection["stop_reason"] == f"{expected_kind}_failure"
         assert metadata["attempts"] == 0
 
 
-def test_python_connection_timeout_reports_unconfirmed_opening():
-    import threading
-
-    release = threading.Event()
-    closed = threading.Event()
+@pytest.mark.parametrize("async_close", [False, True])
+@pytest.mark.parametrize("close_result", ["error", "dict", "none"])
+def test_failed_close_preserves_opening_failure_and_structured_diagnostics(
+    async_close, close_result
+):
+    opens = []
 
     class Connection:
+        def __init__(self, key):
+            self.key = key
+
         def open(self, params):
-            release.wait()
+            opens.append("open")
+            raise ConnectionOpenError(
+                "opening failed", kind=ConnectionFailureKind.TRANSIENT
+            )
 
         def close(self):
-            closed.set()
+            return self.close_async() if async_close else self.close_result()
+
+        async def close_async(self):
+            return self.close_result()
+
+        def close_result(self):
+            if close_result == "dict":
+                return self.key.to_dict()
+            if close_result == "none":
+                return None
+            try:
+                raise OSError("close root cause")
+            except OSError as exc:
+                raise ConnectionError("close hook failed") from exc
 
         def is_alive(self):
             return False
@@ -134,7 +175,147 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
         group = "ConnectionPlugin"
 
         def create(self, key):
-            return Connection()
+            return Connection(key)
+
+    plugins = genja.PluginManager()
+    plugins.register_plugin(Plugin())
+    runtime = genja.Genja.from_hosts(
+        {"host": Host(hostname="127.0.0.1")}, plugin_manager=plugins
+    ).with_runner("serial")
+    with pytest.raises(genja.RunError) as raised:
+        runtime.run_task(ClassifiedOpeningTask)
+    host = raised.value.run_results.task_results[0].to_dict(raw=True)["hosts"]["host"]
+    assert raised.value.run_results.cleanup["entries"][0]["disposition"] == "failed"
+    connection = host["execution_metadata"]["connection"]
+    assert "opening failed" in connection["last_failure"]["message"]
+    assert connection["attempts"] == 1
+    assert connection["stop_reason"] == "cleanup_unconfirmed"
+    close = connection["cleanup"]["close"]
+    assert close["state"] == "failed"
+    assert close["close_returned"] is True
+    assert close["close_success"] is False
+    assert host["outcome"]["Failed"]["details"]["connection_close"] == close
+    diagnostic = close["error"]["message"]
+    if close_result == "error":
+        assert "close hook failed" in diagnostic
+        assert "close root cause" in diagnostic
+        assert "Traceback" in diagnostic
+    else:
+        assert "close() must return a ConnectionKey instance" in diagnostic
+    assert len(opens) == 1
+
+
+@pytest.mark.parametrize("async_close", [False, True])
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_blocked_close_returns_pending_cleanup_and_late_completion_keeps_host_guard(
+    async_close, close_fails
+):
+    import threading
+
+    release = threading.Event()
+    finished = threading.Event()
+    opens = []
+    closes = []
+
+    class Connection:
+        def __init__(self, key):
+            self.key = key
+
+        def open(self, params):
+            opens.append("open")
+            raise ConnectionOpenError(
+                "opening failed", kind=ConnectionFailureKind.TRANSIENT
+            )
+
+        def close(self):
+            return self.close_async() if async_close else self.close_result()
+
+        async def close_async(self):
+            return self.close_result()
+
+        def close_result(self):
+            closes.append("close")
+            try:
+                assert release.wait(timeout=5), "test must release backend close"
+                if close_fails:
+                    raise ConnectionError("late close failure")
+                return self.key
+            finally:
+                finished.set()
+
+        def is_alive(self):
+            return False
+
+    class Plugin:
+        name = "classified"
+        group = "ConnectionPlugin"
+
+        def create(self, key):
+            return Connection(key)
+
+    plugins = genja.PluginManager()
+    plugins.register_plugin(Plugin())
+    runtime = genja.Genja.from_hosts(
+        {"host": Host(hostname="127.0.0.1")},
+        settings=genja.Settings(runner=genja.RunnerConfig(cleanup_timeout=0.02)),
+        plugin_manager=plugins,
+    ).with_runner("serial")
+    try:
+        with pytest.raises(genja.RunError) as raised:
+            runtime.run_task(ClassifiedOpeningTask)
+        results = raised.value.run_results.task_results[0]
+        host = results.to_dict(raw=True)["hosts"]["host"]
+        connection = host["execution_metadata"]["connection"]
+        assert connection["stop_reason"] == "cleanup_unconfirmed"
+        close = connection["cleanup"]["close"]
+        assert close["state"] == "pending"
+        assert close["close_requested"] is True
+        assert close["close_returned"] is False
+        assert close["close_success"] is False
+        assert host["outcome"]["Failed"]["details"]["connection_close"] == close
+        assert "opening failed" in connection["last_failure"]["message"]
+        release.set()
+        assert finished.wait(timeout=5)
+        later = (
+            (runtime.run_task(ClassifiedOpeningTask))
+            .task_results[0]
+            .to_dict(raw=True)["hosts"]["host"]
+        )
+        assert "Skipped" in later["outcome"]
+        assert opens == ["open"]
+        assert closes == ["close"]
+        assert results.to_dict(raw=True)["hosts"]["host"] == host
+    finally:
+        release.set()
+        assert finished.wait(timeout=5)
+
+
+def test_python_connection_timeout_reports_unconfirmed_opening():
+    import threading
+
+    release = threading.Event()
+    closed = threading.Event()
+
+    class Connection:
+        def __init__(self, key):
+            self.key = key
+
+        def open(self, params):
+            release.wait()
+
+        def close(self):
+            closed.set()
+            return self.key
+
+        def is_alive(self):
+            return False
+
+    class Plugin:
+        name = "classified"
+        group = "ConnectionPlugin"
+
+        def create(self, key):
+            return Connection(key)
 
     plugins = genja.PluginManager()
     plugins.register_plugin(Plugin())
@@ -145,7 +326,9 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
         {"host": Host(hostname="127.0.0.1")}, settings=settings, plugin_manager=plugins
     ).with_runner("serial")
     try:
-        host = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
+        with pytest.raises(genja.RunError) as raised:
+            runtime.run_task(ClassifiedOpeningTask)
+        host = raised.value.run_results.task_results[0].to_dict(raw=True)["hosts"][
             "host"
         ]
         connection = host["execution_metadata"]["connection"]
@@ -154,9 +337,11 @@ def test_python_connection_timeout_reports_unconfirmed_opening():
         assert connection["stop_reason"] == "cleanup_unconfirmed"
         assert connection["cleanup"]["local_termination_confirmed"] is False
         assert host["execution_metadata"]["attempts"] == 0
-        later = runtime.run_task(ClassifiedOpeningTask).to_dict(raw=True)["hosts"][
-            "host"
-        ]
+        later = (
+            (runtime.run_task(ClassifiedOpeningTask))
+            .task_results[0]
+            .to_dict(raw=True)["hosts"]["host"]
+        )
         assert "Skipped" in later["outcome"]
     finally:
         release.set()

@@ -64,8 +64,8 @@ impl Connection for ClassifiedConnection {
     async fn open(&mut self, _: &ResolvedConnectionParams) -> Result<(), ConnectionOpenError> {
         Err(ConnectionOpenError::new(self.0, "backend diagnostic"))
     }
-    fn close(&mut self) -> ConnectionKey {
-        ConnectionKey::new("host", "test")
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+        Ok(ConnectionKey::new("host", "test"))
     }
 }
 
@@ -86,8 +86,8 @@ impl Connection for LegacyConnection {
     ) -> Result<(), genja_core::inventory::ConnectionOpenError> {
         Err("temporary timeout".into())
     }
-    fn close(&mut self) -> ConnectionKey {
-        ConnectionKey::new("host", "test")
+    fn close(&mut self) -> Result<ConnectionKey, genja_core::inventory::ConnectionCloseError> {
+        Ok(ConnectionKey::new("host", "test"))
     }
 }
 

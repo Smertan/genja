@@ -47,6 +47,9 @@ pub struct Inventory {
     connections: Arc<ConnectionManager>,
     #[serde(skip)]
     #[schemars(skip)]
+    managed_connections: Arc<std::sync::OnceLock<super::ManagedConnectionPool>>,
+    #[serde(skip)]
+    #[schemars(skip)]
     host_cache: DashMap<NatString, Host>,
     #[serde(skip)]
     #[schemars(skip)]
@@ -332,8 +335,19 @@ impl Inventory {
         self.transform_function_options.as_ref()
     }
 
+    /// Legacy unmanaged cache, sharing factory configuration and aggregate counters
+    /// with the managed execution pool but never its connection instances.
     pub fn connections(&self) -> &ConnectionManager {
         &self.connections
+    }
+
+    /// Shared managed execution cache, isolated from raw connection helpers.
+    ///
+    /// Inventory clones and runtime views share this pool. Its factory and counters
+    /// are shared with the legacy manager, but raw references cannot access its sessions.
+    pub fn managed_connections(&self) -> &super::ManagedConnectionPool {
+        self.managed_connections
+            .get_or_init(|| self.connections.managed_pool())
     }
 
     #[cfg(test)]
@@ -1054,6 +1068,7 @@ impl Default for Inventory {
             transform_function: None,
             transform_function_options: None,
             connections: Arc::new(ConnectionManager::default()),
+            managed_connections: Arc::default(),
             host_cache: DashMap::new(),
             group_cache: DashMap::new(),
             resolved_host_cache: DashMap::new(),
@@ -1151,6 +1166,7 @@ impl InventoryBuilder {
         }
 
         Inventory {
+            managed_connections: Arc::default(),
             hosts,
             groups: self.groups,
             defaults: self.defaults,

@@ -87,20 +87,38 @@ impl<'a> TaskExecutor<'a> {
     ) -> Result<TaskResults, GenjaError> {
         let started_at = SystemTime::now();
         let mut results = TaskResults::new(task_definition.name()).with_started_at(started_at);
-        task_definition.process_task_start(&mut results)?;
+        let admitted = !self
+            .connection_resolver
+            .as_ref()
+            .is_some_and(|resolver| resolver.shutdown_requested());
+        if let Err(error) = if admitted {
+            task_definition.process_task_start(&mut results)
+        } else {
+            Ok(())
+        } {
+            return Err(GenjaError::with_partial_task_results(vec![results], error));
+        }
 
         for (host_id, host) in self.hosts.iter() {
-            results.merge(
-                Self::run_host(
-                    task_definition,
-                    host_id,
-                    host,
-                    self.connection_resolver.clone(),
-                    self.runner_config,
-                    self.run_options,
-                )
-                .await?,
-            );
+            match Self::run_host(
+                task_definition,
+                host_id,
+                host,
+                self.connection_resolver.clone(),
+                self.runner_config,
+                self.run_options,
+            )
+            .await
+            {
+                Ok(partial) => results.merge(partial),
+                Err(error) => {
+                    let (partial, error) = error.into_partial_task_results();
+                    for partial in partial {
+                        results.merge(partial);
+                    }
+                    return Err(GenjaError::with_partial_task_results(vec![results], error));
+                }
+            }
         }
 
         let finished_at = SystemTime::now();
@@ -112,7 +130,13 @@ impl<'a> TaskExecutor<'a> {
         results = results
             .with_finished_at(finished_at)
             .with_duration_ns(duration_ns);
-        task_definition.process_task_finish(&mut results)?;
+        if let Err(error) = if admitted {
+            task_definition.process_task_finish(&mut results)
+        } else {
+            Ok(())
+        } {
+            return Err(GenjaError::with_partial_task_results(vec![results], error));
+        }
         Ok(results)
     }
 
@@ -153,7 +177,7 @@ impl<'a> TaskExecutor<'a> {
         run_options: TaskRunOptions,
     ) -> Result<TaskResults, GenjaError> {
         let mut results = TaskResults::new(task_definition.name());
-        task_definition
+        let execution = task_definition
             .start_with_connection_resolver_runner_config_and_options(
                 host_id.as_str(),
                 host,
@@ -162,7 +186,10 @@ impl<'a> TaskExecutor<'a> {
                 runner_config,
                 run_options,
             )
-            .await?;
+            .await;
+        if let Err(error) = execution {
+            return Err(GenjaError::with_partial_task_results(vec![results], error));
+        }
         Ok(results)
     }
 }

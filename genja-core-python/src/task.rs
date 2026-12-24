@@ -1,15 +1,15 @@
 use ::genja::Genja as RuntimeGenja;
-use ::genja_core::inventory::{ConnectionKey, Host, Hosts};
+use ::genja_core::inventory::{ConnectionHandle, ConnectionKey, ConnectionUsageGuard, Host, Hosts};
 use ::genja_core::task::{
-    HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, SessionVerificationConfig,
-    SubtaskContinuation, Task, TaskConnectionResolver, TaskDefinition, TaskError,
-    TaskExecutionMode, TaskFailure, TaskFailureKind, TaskInfo, TaskListFailureControl,
+    HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, RunResults,
+    SessionVerificationConfig, SubtaskContinuation, Task, TaskConnectionResolver, TaskDefinition,
+    TaskError, TaskExecutionMode, TaskFailure, TaskFailureKind, TaskInfo, TaskListFailureControl,
     TaskListRunOptions, TaskListTimeoutControl, TaskMessage, TaskResults, TaskResultsSummary,
     TaskRetryConfig, TaskRunOptions, TaskRuntimeContext, TaskSkip, TaskSuccess, Tasks,
     validate_explicit_task_id, validate_task_version,
 };
 use async_trait::async_trait;
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyModule};
 use pyo3_async_runtimes::tokio::future_into_py;
@@ -18,8 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::plugin_manager::{
-    python_connection_from_runtime_connection, resolve_python_cancellable_awaitable_async,
-    resolve_python_maybe_awaitable_async,
+    resolve_python_cancellable_awaitable_async, resolve_python_maybe_awaitable_async,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -605,6 +604,8 @@ impl PyHostTaskResult {
         self.inner.status()
     }
 
+    /// Return native host serialization with Rust outcome names, such as `Failed`.
+    /// Full `TaskResults` exporters provide the normalized/raw output switch.
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let value = host_task_result_to_json(&self.inner);
         json_value_to_py(py, &value)
@@ -637,13 +638,154 @@ struct PythonBackedTask {
     async_loop: Option<Arc<Py<PyAny>>>,
 }
 
+/// Managed connection access exposed to Python tasks instead of a raw plugin instance.
+#[pyclass(name = "TaskConnection", module = "genja.genja")]
+struct PyTaskConnection {
+    handle: ConnectionHandle,
+    runtime: tokio::runtime::Handle,
+}
+
+#[pymethods]
+impl PyTaskConnection {
+    /// Identity of the inventory host and connection plugin.
+    #[getter]
+    fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("hostname", &self.handle.key().hostname)?;
+        kwargs.set_item("plugin_name", &self.handle.key().plugin_name)?;
+        PyModule::import(py, "genja.connection")?
+            .getattr("ConnectionKey")?
+            .call((), Some(&kwargs))
+            .map(Bound::unbind)
+    }
+
+    /// Whether the backend is alive; expired task access raises RuntimeError.
+    fn is_alive(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| {
+            self.runtime.block_on(async {
+                let guard = self
+                    .handle
+                    .lock()
+                    .await
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                Ok(guard.is_alive())
+            })
+        })
+    }
+
+    /// Execute a command with exclusive tracked access, blocking this Python caller.
+    fn execute_command(&self, py: Python<'_>, command: String) -> PyResult<String> {
+        py.detach(|| {
+            self.runtime
+                .block_on(execute_managed_python_command(self.handle.clone(), command))
+        })
+    }
+
+    /// Await a command with exclusive tracked access.
+    ///
+    /// Cancelling the waiter does not release usage while backend work is running.
+    fn execute_command_async<'py>(
+        &self,
+        py: Python<'py>,
+        command: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let handle = self.handle.clone();
+        let runtime = self.runtime.clone();
+        future_into_py(py, async move {
+            runtime
+                .spawn(execute_managed_python_command(handle, command))
+                .await
+                .map_err(|error| {
+                    PyRuntimeError::new_err(format!("connection operation failed: {error}"))
+                })?
+        })
+    }
+}
+
+async fn execute_managed_python_command(
+    handle: ConnectionHandle,
+    command: String,
+) -> PyResult<String> {
+    let mut guard = handle
+        .lock()
+        .await
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    guard
+        .execute_command(&command)
+        .await
+        .map_err(PyRuntimeError::new_err)
+}
+
+fn python_task_connection(handle: ConnectionHandle) -> Result<Py<PyAny>, TaskError> {
+    Python::attach(|py| {
+        Py::new(
+            py,
+            PyTaskConnection {
+                handle,
+                runtime: tokio::runtime::Handle::current(),
+            },
+        )
+        .map(Py::into_any)
+        .map_err(python_task_error)
+    })
+}
+
+/// Private completion token held by the actual Python coroutine, not its waiter.
+#[pyclass]
+struct PythonTaskUsage {
+    usage: std::sync::Mutex<Option<ConnectionUsageGuard>>,
+    task_usage: std::sync::Mutex<Option<::genja_core::inventory::ConnectionTaskGuard>>,
+}
+
+#[pymethods]
+impl PythonTaskUsage {
+    /// Release lifetime protection when the Python coroutine exits.
+    fn finish(&self) {
+        self.usage
+            .lock()
+            .expect("Python task usage poisoned")
+            .take();
+        self.task_usage
+            .lock()
+            .expect("Python task admission poisoned")
+            .take();
+    }
+}
+
+fn wrap_python_task_usage(
+    py: Python<'_>,
+    value: Py<PyAny>,
+    handle: Option<&ConnectionHandle>,
+    task_usage: Option<::genja_core::inventory::ConnectionTaskGuard>,
+) -> PyResult<Py<PyAny>> {
+    if handle.is_none() && task_usage.is_none() {
+        return Ok(value);
+    }
+    let usage = handle
+        .map(|handle| handle.retain_usage())
+        .transpose()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let token = Py::new(
+        py,
+        PythonTaskUsage {
+            usage: std::sync::Mutex::new(usage),
+            task_usage: std::sync::Mutex::new(task_usage),
+        },
+    )?;
+    PyModule::import(py, "genja._cancellable")?
+        .call_method1("run_with_usage", (value, token))
+        .map(Bound::unbind)
+}
+
 struct PythonTaskRunContext {
     current_depth: usize,
     max_depth: Option<usize>,
     current_attempt: usize,
     dry_run: bool,
     connection: Option<Py<PyAny>>,
+    connection_handle: Option<ConnectionHandle>,
     async_work_state: Option<Arc<::genja_core::task::AsyncWorkState>>,
+    task_usage: Option<::genja_core::inventory::ConnectionTaskGuard>,
 }
 
 impl PythonTaskRunContext {
@@ -657,7 +799,9 @@ impl PythonTaskRunContext {
             current_attempt: context.current_attempt(),
             dry_run: context.dry_run(),
             connection,
+            connection_handle: context.connection().map(|connection| connection.handle()),
             async_work_state: None,
+            task_usage: None,
         }
     }
 
@@ -668,7 +812,9 @@ impl PythonTaskRunContext {
             current_attempt: context.current_attempt(),
             dry_run: context.dry_run(),
             connection,
+            connection_handle: context.connection().cloned(),
             async_work_state: context.async_work_state().cloned(),
+            task_usage: context.retain_task_usage(),
         }
     }
 }
@@ -727,13 +873,10 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &::genja_core::task::BlockingTaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = match context.connection() {
-            Some(connection) => Some(connection.with_connection(|connection| {
-                Ok(python_connection_from_runtime_connection(connection))
-            })?),
-            None => None,
-        }
-        .flatten();
+        let python_connection = context
+            .connection()
+            .map(|connection| python_task_connection(connection.handle()))
+            .transpose()?;
         self.run_python_blocking(
             host,
             PythonTaskRunContext::from_blocking(context, python_connection),
@@ -746,13 +889,10 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &::genja_core::task::BlockingTaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = match context.connection() {
-            Some(connection) => Some(connection.with_connection(|connection| {
-                Ok(python_connection_from_runtime_connection(connection))
-            })?),
-            None => None,
-        }
-        .flatten();
+        let python_connection = context
+            .connection()
+            .map(|connection| python_task_connection(connection.handle()))
+            .transpose()?;
         self.run_python_blocking(
             host,
             PythonTaskRunContext::from_blocking(context, python_connection),
@@ -765,13 +905,10 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &::genja_core::task::BlockingTaskRuntimeContext,
     ) -> Result<IdempotencyCheck, TaskError> {
-        let python_connection = match context.connection() {
-            Some(connection) => Some(connection.with_connection(|connection| {
-                Ok(python_connection_from_runtime_connection(connection))
-            })?),
-            None => None,
-        }
-        .flatten();
+        let python_connection = context
+            .connection()
+            .map(|connection| python_task_connection(connection.handle()))
+            .transpose()?;
         self.run_python_check_blocking(
             host,
             PythonTaskRunContext::from_blocking(context, python_connection),
@@ -784,12 +921,11 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &TaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = if let Some(connection) = context.connection() {
-            let guard = connection.lock().await;
-            python_connection_from_runtime_connection(&*guard)
-        } else {
-            None
-        };
+        let python_connection = context
+            .connection()
+            .cloned()
+            .map(python_task_connection)
+            .transpose()?;
         self.run_python(
             host,
             PythonTaskRunContext::from_async(context, python_connection),
@@ -803,12 +939,11 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &TaskRuntimeContext,
     ) -> Result<HostTaskResult, TaskError> {
-        let python_connection = if let Some(connection) = context.connection() {
-            let guard = connection.lock().await;
-            python_connection_from_runtime_connection(&*guard)
-        } else {
-            None
-        };
+        let python_connection = context
+            .connection()
+            .cloned()
+            .map(python_task_connection)
+            .transpose()?;
         self.run_python(
             host,
             PythonTaskRunContext::from_async(context, python_connection),
@@ -822,12 +957,11 @@ impl Task for PythonBackedTask {
         host: &Host,
         context: &TaskRuntimeContext,
     ) -> Result<IdempotencyCheck, TaskError> {
-        let python_connection = if let Some(connection) = context.connection() {
-            let guard = connection.lock().await;
-            python_connection_from_runtime_connection(&*guard)
-        } else {
-            None
-        };
+        let python_connection = context
+            .connection()
+            .cloned()
+            .map(python_task_connection)
+            .transpose()?;
         self.run_python_check(
             host,
             PythonTaskRunContext::from_async(context, python_connection),
@@ -939,16 +1073,27 @@ impl PythonBackedTask {
             )
             .map_err(python_task_error)?;
 
-            instance
+            let value = instance
                 .call_method1(method_name, (task_payload, host_payload, context_payload))
                 .map(Bound::unbind)
-                .map_err(python_task_error)
+                .map_err(python_task_error)?;
+            wrap_python_task_usage(
+                py,
+                value,
+                context.connection_handle.as_ref(),
+                context.task_usage.clone(),
+            )
+            .map_err(python_task_error)
         })?;
-        let result = match (self.async_loop.as_deref(), async_work_state) {
-            (Some(event_loop), Some(state)) => {
+        // Threaded runner workers do not inherit PyO3 task-local loop state.
+        // Always use the captured caller loop, even without a task deadline;
+        // asyncio.run() here can block the same executor needed by commands.
+        let result = match self.async_loop.as_deref() {
+            Some(event_loop) => {
+                let state = async_work_state.unwrap_or_default();
                 resolve_python_cancellable_awaitable_async(result, event_loop, state).await
             }
-            _ => resolve_python_maybe_awaitable_async(result).await,
+            None => resolve_python_maybe_awaitable_async(result).await,
         }
         .map_err(python_task_error)?;
         Python::attach(|py| {
@@ -1038,16 +1183,26 @@ impl PythonBackedTask {
             )
             .map_err(python_task_error)?;
 
-            instance
+            let value = instance
                 .call_method1(method_name, (task_payload, host_payload, context_payload))
                 .map(Bound::unbind)
-                .map_err(python_task_error)
+                .map_err(python_task_error)?;
+            wrap_python_task_usage(
+                py,
+                value,
+                context.connection_handle.as_ref(),
+                context.task_usage.clone(),
+            )
+            .map_err(python_task_error)
         })?;
-        let result = match (self.async_loop.as_deref(), async_work_state) {
-            (Some(event_loop), Some(state)) => {
+        // Async checks use the caller's loop independently of deadline tracking,
+        // just like task execution, so their command awaits do not block workers.
+        let result = match self.async_loop.as_deref() {
+            Some(event_loop) => {
+                let state = async_work_state.unwrap_or_default();
                 resolve_python_cancellable_awaitable_async(result, event_loop, state).await
             }
-            _ => resolve_python_maybe_awaitable_async(result).await,
+            None => resolve_python_maybe_awaitable_async(result).await,
         }
         .map_err(python_task_error)?;
         Python::attach(|py| {
@@ -1597,6 +1752,8 @@ impl PyTaskResults {
     /// remain in the failed host's `details` object in both output modes.
     /// Initial connection summaries appear under `execution_metadata.connection`
     /// for successful and failed setup; inapplicable optional diagnostics are omitted.
+    /// Default output uses snake_case outcome keys such as `failed`; `raw=True`
+    /// retains Rust variant names such as `Failed`.
     #[pyo3(signature = (*, raw=false))]
     fn to_dict(&self, py: Python<'_>, raw: bool) -> PyResult<Py<PyAny>> {
         let dumped = if raw {
@@ -1617,6 +1774,7 @@ impl PyTaskResults {
         json_value_to_py(py, &value)
     }
 
+    /// Return JSON with snake_case outcomes by default or Rust variants with `raw=True`.
     #[pyo3(signature = (*, raw=false, pretty=false))]
     fn to_json(&self, raw: bool, pretty: bool) -> PyResult<String> {
         let dumped = match (raw, pretty) {
@@ -1657,12 +1815,127 @@ impl PyTaskResults {
     }
 }
 
+// Invocation failure with immutable run_results and an optional execution cause.
+pyo3::create_exception!(
+    genja,
+    RunError,
+    PyRuntimeError,
+    "Invocation failure preserving run_results and execution_error; host outcomes are unchanged."
+);
+
+/// One high-level invocation's ordered task results and cleanup report.
+#[pyclass(name = "RunResults", skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyRunResults {
+    pub(crate) inner: RunResults,
+}
+
+#[pymethods]
+impl PyRunResults {
+    /// Ordered root task results; one for a single task and possibly empty for a list.
+    #[getter]
+    fn task_results(&self) -> Vec<PyTaskResults> {
+        self.inner
+            .task_results()
+            .iter()
+            .cloned()
+            .map(|inner| PyTaskResults { inner })
+            .collect()
+    }
+
+    /// Immutable invocation cleanup snapshot returned as an independent dictionary.
+    #[getter]
+    fn cleanup(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let value = serde_json::to_value(self.inner.cleanup())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Return run_id, total, disposition counts, and elapsed_seconds from the final snapshot.
+    /// Counts describe connection instances, not hosts; shared and retained are normal outcomes.
+    fn cleanup_summary(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let value = serde_json::to_value(self.inner.cleanup_summary())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Return independent dictionaries for the final instance observations and close evidence.
+    /// These are the entries in cleanup; modifying the returned list does not change the report.
+    fn cleanup_details(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let value = serde_json::to_value(self.inner.cleanup_details())
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Export task_results and cleanup; `raw=True` retains native Rust task variants.
+    #[pyo3(signature = (*, raw=false))]
+    fn to_dict(&self, py: Python<'_>, raw: bool) -> PyResult<Py<PyAny>> {
+        let encoded = if raw {
+            self.inner.to_raw_json_string()
+        } else {
+            self.inner.to_json_string()
+        }
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let value = serde_json::from_str(&encoded)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        json_value_to_py(py, &value)
+    }
+
+    /// Export one invocation object as JSON, with optional raw task formatting.
+    #[pyo3(signature = (*, raw=false, pretty=false))]
+    fn to_json(&self, raw: bool, pretty: bool) -> PyResult<String> {
+        match (raw, pretty) {
+            (false, false) => self.inner.to_json_string(),
+            (false, true) => self.inner.to_pretty_json_string(),
+            (true, false) => self.inner.to_raw_json_string(),
+            (true, true) => self.inner.to_raw_pretty_json_string(),
+        }
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RunResults(task_results={}, cleanup_success={})",
+            self.inner.task_results().len(),
+            self.inner.cleanup().is_successful()
+        )
+    }
+}
+
+fn run_error_to_python(error: ::genja_core::GenjaError) -> PyErr {
+    match error {
+        ::genja_core::GenjaError::Run(run) => Python::attach(|py| {
+            let exception = RunError::new_err(run.to_string());
+            let value = exception.value(py);
+            let results = Py::new(
+                py,
+                PyRunResults {
+                    inner: run.results().clone(),
+                },
+            )?;
+            value.setattr("run_results", results)?;
+            if let Some(original) = run.execution_error() {
+                let cause = PyValueError::new_err(original.to_string());
+                value.setattr("execution_error", cause.value(py))?;
+                exception.set_cause(py, Some(cause));
+            } else {
+                value.setattr("execution_error", py.None())?;
+            }
+            Ok::<_, PyErr>(exception)
+        })
+        .unwrap_or_else(|error| error),
+        error => {
+            PyValueError::new_err(format!("failed to run task through Genja runtime: {error}"))
+        }
+    }
+}
+
 pub fn run_task(
     py: Python<'_>,
     runtime: &RuntimeGenja,
     task_class: Bound<'_, PyAny>,
     run_options: Option<Bound<'_, PyAny>>,
-) -> PyResult<PyTaskResults> {
+) -> PyResult<PyRunResults> {
     let spec = extract_python_task_spec(task_class)?;
     let task = task_from_spec(&spec);
     let run_options = resolve_task_run_options(
@@ -1671,10 +1944,8 @@ pub fn run_task(
     )?;
     let inner = py
         .detach(|| runtime.run_task_with_options(task, run_options))
-        .map_err(|err| {
-            PyValueError::new_err(format!("failed to run task through Genja runtime: {err}"))
-        })?;
-    Ok(PyTaskResults { inner })
+        .map_err(run_error_to_python)?;
+    Ok(PyRunResults { inner })
 }
 
 pub fn run_task_async(
@@ -1702,10 +1973,8 @@ pub fn run_task_async(
         let inner = runtime
             .run_task_with_options_async(task, run_options)
             .await
-            .map_err(|err| {
-                PyValueError::new_err(format!("failed to run task through Genja runtime: {err}"))
-            })?;
-        Ok(PyTaskResults { inner })
+            .map_err(run_error_to_python)?;
+        Ok(PyRunResults { inner })
     })
     .map(Bound::unbind)
 }
@@ -1715,7 +1984,7 @@ pub fn run_tasks(
     runtime: &RuntimeGenja,
     task_input: Bound<'_, PyAny>,
     run_options: Option<Bound<'_, PyAny>>,
-) -> PyResult<Vec<PyTaskResults>> {
+) -> PyResult<PyRunResults> {
     let tasks = task_input
         .extract::<PyRef<'_, PyTasks>>()
         .map_err(|_| PyValueError::new_err("tasks must be a genja.Tasks instance"))?
@@ -1727,13 +1996,8 @@ pub fn run_tasks(
     )?;
     let results = py
         .detach(|| runtime.run_tasks_with_options(tasks, run_options))
-        .map_err(|err| {
-            PyValueError::new_err(format!("failed to run tasks through Genja runtime: {err}"))
-        })?;
-    Ok(results
-        .into_iter()
-        .map(|inner| PyTaskResults { inner })
-        .collect())
+        .map_err(run_error_to_python)?;
+    Ok(PyRunResults { inner: results })
 }
 
 pub fn run_tasks_async(
@@ -1764,13 +2028,8 @@ pub fn run_tasks_async(
         let results = runtime
             .run_tasks_with_options_async(tasks, run_options)
             .await
-            .map_err(|err| {
-                PyValueError::new_err(format!("failed to run tasks through Genja runtime: {err}"))
-            })?;
-        Ok(results
-            .into_iter()
-            .map(|inner| PyTaskResults { inner })
-            .collect::<Vec<_>>())
+            .map_err(run_error_to_python)?;
+        Ok(PyRunResults { inner: results })
     })
     .map(Bound::unbind)
 }
@@ -1875,6 +2134,7 @@ fn resolve_task_list_run_options(
 }
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<PyTaskConnection>()?;
     module.add_class::<PyHostTaskResult>()?;
     module.add_class::<PyIdempotencyMode>()?;
     module.add_class::<PyTaskMessageLevel>()?;
@@ -1891,6 +2151,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyTaskListTimeoutControl>()?;
     module.add_class::<PyTaskListRunOptions>()?;
     module.add_class::<PyTaskResults>()?;
+    module.add_class::<PyRunResults>()?;
+    module.add("RunError", module.py().get_type::<RunError>())?;
     module.add_function(wrap_pyfunction!(validate_registered_task_id, module)?)?;
     module.add_function(wrap_pyfunction!(validate_registered_task_version, module)?)?;
     Ok(())
@@ -1928,19 +2190,22 @@ fn host_task_result_from_payload(value: &Value) -> PyResult<HostTaskResult> {
         return host_task_result_from_payload(outcome);
     }
 
-    let result_value = if let Some(passed) = value.get("Passed") {
+    let result_value = if let Some(passed) = value.get("passed").or_else(|| value.get("Passed")) {
         let mut tagged = passed.clone();
         tagged["status"] = Value::String("passed".to_string());
         tagged
-    } else if let Some(passed_with_warnings) = value.get("PassedWithWarnings") {
+    } else if let Some(passed_with_warnings) = value
+        .get("passed_with_warnings")
+        .or_else(|| value.get("PassedWithWarnings"))
+    {
         let mut tagged = passed_with_warnings.clone();
         tagged["status"] = Value::String("passed_with_warnings".to_string());
         tagged
-    } else if let Some(failed) = value.get("Failed") {
+    } else if let Some(failed) = value.get("failed").or_else(|| value.get("Failed")) {
         let mut tagged = failed.clone();
         tagged["status"] = Value::String("failed".to_string());
         tagged
-    } else if let Some(skipped) = value.get("Skipped") {
+    } else if let Some(skipped) = value.get("skipped").or_else(|| value.get("Skipped")) {
         let mut tagged = skipped.clone();
         tagged["status"] = Value::String("skipped".to_string());
         tagged
@@ -2119,6 +2384,12 @@ fn normalize_task_results_json(value: &Value) -> Value {
             .map(|(hostname, result)| {
                 let normalized_result = host_task_result_from_payload(result).map(|host_result| {
                     let mut normalized_result = host_task_result_to_json(&host_result);
+                    let payload = normalized_result["outcome"]
+                        .as_object()
+                        .and_then(|outcome| outcome.values().next())
+                        .cloned()
+                        .expect("serialized host outcome has one variant");
+                    normalized_result["outcome"] = json!({host_result.status(): payload});
                     if let Some(execution_metadata) = result
                         .get("execution_metadata")
                         .or_else(|| result.get("execution_metadata_raw"))
@@ -3086,6 +3357,55 @@ mod tests {
         }
 
         type_fn.call1((name, bases, attrs))
+    }
+
+    #[test]
+    fn normalized_results_use_snake_case_and_accept_both_input_shapes() {
+        for (lower, rust, payload) in [
+            ("passed", "Passed", json!({"summary": "ok"})),
+            (
+                "passed_with_warnings",
+                "PassedWithWarnings",
+                json!({"warnings": ["check state"]}),
+            ),
+            (
+                "failed",
+                "Failed",
+                json!({"message": "original failure", "details": {"connection_close": {"state": "failed", "error": {"message": "close failed"}}}}),
+            ),
+            ("skipped", "Skipped", json!({"reason": "unavailable"})),
+        ] {
+            for key in [lower, rust] {
+                let host = json!({"outcome": {key: payload.clone()}, "execution_metadata": {"connection": {"attempts": 1}}});
+                let input = json!({"task_name": "formats", "hosts": {"router1": host.clone()}, "sub_tasks": {"child": {"task_name": "child", "hosts": {"router1": host}}}});
+                let parsed = json_to_task_results(&input).unwrap();
+                assert_eq!(parsed.host_result("router1").unwrap().status(), lower);
+                assert_eq!(
+                    parsed
+                        .sub_task("child")
+                        .unwrap()
+                        .host_result("router1")
+                        .unwrap()
+                        .status(),
+                    lower
+                );
+                let normalized = normalize_task_results_json(&input);
+                for node in [&normalized, &normalized["sub_tasks"]["child"]] {
+                    assert!(node["hosts"]["router1"]["outcome"].get(lower).is_some());
+                    assert!(node["hosts"]["router1"]["outcome"].get(rust).is_none());
+                    assert_eq!(
+                        node["hosts"]["router1"]["execution_metadata"],
+                        input["hosts"]["router1"]["execution_metadata"]
+                    );
+                    if lower == "failed" {
+                        assert_eq!(
+                            node["hosts"]["router1"]["outcome"][lower]["details"],
+                            payload["details"]
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // Compare only metadata keys so the synthetic Rust-built task classes stay

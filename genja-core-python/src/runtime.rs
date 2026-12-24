@@ -158,21 +158,21 @@
 //!         return TaskSuccessResult(summary=f"backed up {host.hostname}")
 //!
 //! # Run task with default depth limit
-//! results = runtime.run_task(BackupTask)
+//! results = (runtime.run_task(BackupTask)).task_results[0]
 //!
 //! # Run with custom depth limit for sub-tasks
-//! results = runtime.run_task(
+//! results = (runtime.run_task(
 //!     BackupTask,
 //!     run_options=genja.TaskRunOptions(max_depth=5),
-//! )
+//! )).task_results[0]
 //!
 //! # Run an ordered Tasks collection
 //! tasks = genja.Tasks()
 //! tasks.add_task(BackupTask)
-//! all_results = runtime.run_tasks(
+//! all_results = (runtime.run_tasks(
 //!     tasks,
 //!     run_options=genja.TaskRunOptions(max_depth=5),
-//! )
+//! )).task_results
 //! ```
 //!
 //! # Plugin Integration
@@ -322,7 +322,7 @@
 //!         return TaskSuccessResult(summary=f"checked {host.hostname}")
 //!
 //! def worker(runtime):
-//!     results = runtime.run_task(ShowVersionTask)
+//!     results = (runtime.run_task(ShowVersionTask)).task_results[0]
 //!     print(results)
 //!
 //! runtime = Genja.from_hosts(hosts)
@@ -370,7 +370,7 @@
 //!
 //! # Filter and execute
 //! ios_runtime = runtime.filter_by_key_value("platform", "ios")
-//! results = ios_runtime.run_task(ShowVersionTask)
+//! results = (ios_runtime.run_task(ShowVersionTask)).task_results[0]
 //!
 //! # Process results
 //! for host_id, result in results.to_dict()["hosts"].items():
@@ -390,7 +390,7 @@
 //! #   worker_count: 10
 //!
 //! runtime = Genja.from_settings_file("config.yaml")
-//! results = runtime.run_task(ShowVersionTask)
+//! results = (runtime.run_task(ShowVersionTask)).task_results[0]
 //! ```
 
 use genja::Genja as RuntimeGenja;
@@ -407,13 +407,16 @@ use std::sync::Mutex;
 
 use crate::plugin_manager::{PyPluginManager, register_python_plugin_on_manager};
 use crate::settings::PySettings;
-use crate::task::{self, PyTaskResults};
+use crate::task::{self, PyRunResults};
 
 /// Python wrapper for the Genja runtime.
 ///
 /// This class provides the main interface for executing tasks and managing inventory
 /// in Python applications. It wraps the core Rust `RuntimeGenja` implementation and
 /// exposes its functionality through Python-friendly methods.
+/// Synchronous and asynchronous contexts observe manager-wide shutdown on exit,
+/// using `core.shutdown_timeout`. Body exceptions remain primary with cleanup
+/// diagnostics; normal incomplete exit raises Python `CleanupError`.
 ///
 /// # Creation Methods
 ///
@@ -453,7 +456,7 @@ use crate::task::{self, PyTaskResults};
 /// runtime = Genja.from_hosts(hosts)
 ///
 /// ios_runtime = runtime.filter_by_key_value("platform", "ios")
-/// results = ios_runtime.run_task(ShowVersionTask)
+/// results = (ios_runtime.run_task(ShowVersionTask)).task_results[0]
 /// ```
 #[pyclass(name = "Genja", skip_from_py_object)]
 #[derive(Clone)]
@@ -463,6 +466,133 @@ pub struct PyGenja {
 
 #[pymethods]
 impl PyGenja {
+    /// Validate context entry without reserving task work or a connection lease.
+    fn _context_enter_native(&self, py: Python<'_>, asynchronous: bool) -> PyResult<()> {
+        if !asynchronous
+            && PyModule::import(py, "asyncio")?
+                .call_method0("get_running_loop")
+                .is_ok()
+        {
+            return Err(PyValueError::new_err(
+                "use async with Genja inside a running asyncio loop",
+            ));
+        }
+        let inventory = self
+            .inner
+            .inventory()
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if inventory.managed_connections().is_shutting_down() {
+            return Err(PyValueError::new_err(
+                "cannot enter a Genja context after manager admission has stopped",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Enter a synchronous runtime context, returning this instance.
+    /// Exit shuts down the shared manager using `core.shutdown_timeout`.
+    /// Entry rejects stopped managers and running asyncio loops.
+    fn __enter__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_enter")?;
+        Ok(helper.call1((slf.into_pyobject(py)?,))?.unbind())
+    }
+
+    /// Observe shutdown on synchronous context exit without suppressing body errors.
+    /// Normal exit raises `CleanupError` if cleanup is incomplete. A body exception
+    /// gains `genja_shutdown_report` and `genja_cleanup_error` when permitted.
+    fn __exit__(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        _exc_type: Bound<'_, PyAny>,
+        exception: Option<Bound<'_, PyAny>>,
+        _traceback: Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_exit")?;
+        helper.call1((slf.into_pyobject(py)?, exception))?.extract()
+    }
+
+    /// Return a coroutine entering this runtime's asynchronous context.
+    /// The awaited result is this instance; stopped managers reject entry.
+    fn __aenter__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_enter_async")?;
+        Ok(helper.call1((slf.into_pyobject(py)?,))?.unbind())
+    }
+
+    /// Return a coroutine observing bounded shutdown on async context exit.
+    /// Owner cancellation does not cancel its shutdown observer or reset the deadline.
+    /// Body exceptions stay primary with diagnostics; normal incomplete exit
+    /// raises `CleanupError`. This method never suppresses body exceptions.
+    fn __aexit__(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        _exc_type: Bound<'_, PyAny>,
+        exception: Option<Bound<'_, PyAny>>,
+        _traceback: Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja.lifecycle")?.getattr("_exit_async")?;
+        Ok(helper.call1((slf.into_pyobject(py)?, exception))?.unbind())
+    }
+
+    /// Stop admission and observe manager-wide shutdown, returning a report dictionary.
+    /// `timeout=None` uses `core.shutdown_timeout` (30 seconds by default); an override
+    /// must be positive finite seconds. Pending work is reported without raising.
+    /// Filtered views share shutdown. Repeated calls return the first frozen report.
+    /// Use `shutdown_async` from a running asyncio loop. Waiting releases the GIL.
+    #[pyo3(signature = (*, timeout=None))]
+    fn shutdown(&self, py: Python<'_>, timeout: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        if PyModule::import(py, "asyncio")?
+            .call_method0("get_running_loop")
+            .is_ok()
+        {
+            return Err(PyValueError::new_err(
+                "shutdown() cannot run in an active asyncio loop; use await shutdown_async()",
+            ));
+        }
+        let timeout = timeout
+            .map(|value| crate::settings::extract_connection_duration(value, "timeout"))
+            .transpose()?
+            .unwrap_or_else(|| self.inner.settings().core().shutdown_timeout());
+        let report = py
+            .detach(|| self.inner.shutdown_with_timeout(timeout))
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        shutdown_report_to_python(py, &report)
+    }
+
+    /// Enter the native bridge when the public shutdown coroutine is awaited.
+    #[pyo3(signature = (*, timeout=None))]
+    fn _shutdown_async_native(
+        &self,
+        py: Python<'_>,
+        timeout: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let timeout = timeout
+            .map(|value| crate::settings::extract_connection_duration(value, "timeout"))
+            .transpose()?
+            .unwrap_or_else(|| self.inner.settings().core().shutdown_timeout());
+        let runtime = self.inner.clone();
+        future_into_py(py, async move {
+            let report = runtime
+                .shutdown_with_timeout_async(timeout)
+                .await
+                .map_err(|error| PyValueError::new_err(error.to_string()))?;
+            Python::attach(|py| shutdown_report_to_python(py, &report))
+        })
+        .map(Bound::unbind)
+    }
+
+    /// Return a coroutine observing manager-wide shutdown with an optional seconds override.
+    /// It returns the same report dictionary as `shutdown`, including pending work.
+    /// Cancelling the waiter leaves an already-started manager shutdown running.
+    #[pyo3(signature = (*, timeout=None))]
+    fn shutdown_async(
+        slf: PyRef<'_, Self>,
+        py: Python<'_>,
+        timeout: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let helper = PyModule::import(py, "genja._async")?.getattr("shutdown_async")?;
+        Ok(helper.call1((slf.into_pyobject(py)?, timeout))?.unbind())
+    }
+
     /// Creates a new builder for constructing a Genja runtime instance.
     ///
     /// This method initializes a [`PyGenjaBuilder`] with the provided inventory and optional
@@ -668,6 +798,7 @@ impl PyGenja {
         .map(Bound::unbind)
     }
 
+    /// Return a coroutine constructing a runtime with asynchronous inventory loading.
     #[staticmethod]
     #[pyo3(signature = (settings, plugin_manager=None))]
     fn from_settings_async(
@@ -1261,10 +1392,11 @@ impl PyGenja {
     ///
     /// # Returns
     ///
-    /// Returns a `PyResult<PyTaskResults>` containing the aggregated results from all host
-    /// executions on success, or a `PyValueError` if the task class is invalid, task execution
-    /// fails, or the runner encounters an error. The results include information about passed,
-    /// failed, and skipped hosts, along with any data returned by the task implementations.
+    /// Returns `RunResults` with one root in `task_results` and one invocation
+    /// `cleanup` report. Failed host outcomes stay in the root. Execution or
+    /// unsuccessful required cleanup raises `RunError`, carrying `run_results`
+    /// and the original `execution_error` as its cause. Invalid task classes and
+    /// other preflight errors use their ordinary validation exceptions.
     ///
     /// # Errors
     ///
@@ -1280,10 +1412,11 @@ impl PyGenja {
         py: Python<'_>,
         task_class: Bound<'_, PyAny>,
         run_options: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<PyTaskResults> {
+    ) -> PyResult<PyRunResults> {
         task::run_task(py, &self.inner, task_class, run_options)
     }
 
+    /// Enter the native single-task bridge when the public coroutine is awaited.
     #[pyo3(signature = (task_class, run_options=None))]
     fn _run_task_async_native(
         &self,
@@ -1294,6 +1427,7 @@ impl PyGenja {
         task::run_task_async(py, &self.inner, task_class, run_options)
     }
 
+    /// Return a coroutine executing one root and observing its invocation cleanup.
     #[pyo3(signature = (task_class, run_options=None))]
     fn run_task_async(
         slf: PyRef<'_, Self>,
@@ -1319,10 +1453,11 @@ impl PyGenja {
         py: Python<'_>,
         tasks: Bound<'_, PyAny>,
         run_options: Option<Bound<'_, PyAny>>,
-    ) -> PyResult<Vec<PyTaskResults>> {
+    ) -> PyResult<PyRunResults> {
         task::run_tasks(py, &self.inner, tasks, run_options)
     }
 
+    /// Enter the native task-list bridge when the public coroutine is awaited.
     #[pyo3(signature = (tasks, run_options=None))]
     fn _run_tasks_async_native(
         &self,
@@ -1333,6 +1468,7 @@ impl PyGenja {
         task::run_tasks_async(py, &self.inner, tasks, run_options)
     }
 
+    /// Return a coroutine executing ordered roots with one invocation cleanup report.
     #[pyo3(signature = (tasks, run_options=None))]
     fn run_tasks_async(
         slf: PyRef<'_, Self>,
@@ -1367,6 +1503,15 @@ impl PyGenja {
             self.inner.inventory_loaded()
         )
     }
+}
+
+fn shutdown_report_to_python(
+    py: Python<'_>,
+    report: &genja::ConnectionShutdownReport,
+) -> PyResult<Py<PyAny>> {
+    let value =
+        serde_json::to_value(report).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    task::json_value_to_py(py, &value)
 }
 
 /// Internal state for the Genja runtime builder.
@@ -2617,16 +2762,15 @@ mod tests {
                 .expect("task should execute through python runner");
 
             assert_eq!(
-                results
-                    .inner
+                results.inner.task_results()[0]
                     .passed_hosts()
                     .into_iter()
                     .map(|host| host.to_string())
                     .collect::<Vec<_>>(),
                 vec!["10.0.0.1".to_string()]
             );
-            assert!(results.inner.failed_hosts().is_empty());
-            assert!(results.inner.skipped_hosts().is_empty());
+            assert!(results.inner.task_results()[0].failed_hosts().is_empty());
+            assert!(results.inner.task_results()[0].skipped_hosts().is_empty());
         });
     }
 

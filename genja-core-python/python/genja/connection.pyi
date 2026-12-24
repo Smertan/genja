@@ -111,15 +111,31 @@ class ConnectionBase(ABC):
         ...
 
     @abstractmethod
-    def close(
-        self,
-    ) -> (
-        ConnectionKey
-        | dict[str, Any]
-        | None
-        | Awaitable[ConnectionKey | dict[str, Any] | None]
-    ):
-        """Close the connection and optionally return a reusable connection key."""
+    def close(self) -> ConnectionKey | Awaitable[ConnectionKey]:
+        """Close locally and return a ConnectionKey instance.
+
+        Awaitable results are supported. Raise an exception on failure.
+        Dictionaries, None, and other invalid returns fail cleanup; diagnostics
+        preserve traceback and chained causes.
+        The returned key cannot select another cached instance for removal.
+
+        Raises:
+            Exception: When backend cleanup fails. Let the backend exception
+                propagate, or raise an appropriate exception with ``from exc``
+                to preserve its cause. Any exception type is supported.
+
+        Example implementation using Python's built-in ConnectionError:
+
+            def close(self) -> ConnectionKey:
+                try:
+                    self.session.disconnect()
+                except Exception as exc:
+                    raise ConnectionError("Failed to close connection") from exc
+                return self.key
+
+        Async implementations await backend cleanup before returning the key;
+        failures must also propagate or be raised with their original cause.
+        """
         ...
 
     @abstractmethod
