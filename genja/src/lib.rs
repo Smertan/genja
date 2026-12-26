@@ -1119,13 +1119,14 @@ impl Genja {
 
     /// Returns the currently selected host IDs.
     ///
-    /// This list reflects any filtering applied via `filter_hosts`. To get all
+    /// This list reflects host-property and result-based filters. To get all
     /// hosts in the inventory (with full host data), use `iter_inventory_hosts`.
     ///
     /// # See Also
     ///
     /// * [`host_count`](Self::host_count) - Get the number of selected hosts
     /// * [`filter_hosts`](Self::filter_hosts) - Filter hosts by predicate
+    /// * [`filter_by_result`](Self::filter_by_result) - Filter hosts by recorded outcome
     /// * [`iter_selected_hosts`](Self::iter_selected_hosts) - Get full host objects
     ///
     /// # Examples
@@ -1156,7 +1157,7 @@ impl Genja {
 
     /// Returns the currently selected hosts, based on `host_ids`.
     ///
-    /// This list reflects any prior filtering via `filter_hosts`.
+    /// This list reflects any prior host-property or result-based filtering.
     pub fn iter_selected_hosts(&self) -> Result<Vec<Host>, GenjaError> {
         let inventory = self
             .inventory
@@ -1242,6 +1243,9 @@ impl Genja {
     }
 
     /// Returns a new selection matching one recorded outcome in a result tree.
+    ///
+    /// Choose one root from [`RunResults::task_results`] and pass its tree.
+    /// This method does not aggregate separate root trees in a run.
     ///
     /// [`ResultScope::RootOnly`] examines the supplied root; recursive scope
     /// matches any result at the root or in its descendants. Passed matching

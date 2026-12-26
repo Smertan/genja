@@ -11,7 +11,7 @@ Changed packages:
 
 ### Added
 
-- Rust and Python `Genja.filter_by_result` select hosts by `ResultOutcome` with an explicit root-only or recursive `ResultScope`. Selections preserve inventory order and share inventory and connection state without changing host eligibility or recovery status. Python requires enum values and a keyword-only `scope` argument. Refs: #195
+- Rust `Genja::filter_by_result` and Python `Genja.filter_by_result` select hosts by `ResultOutcome` from one chosen root's results, with an explicit root-only or recursive `ResultScope`. Passed selection includes passes with warnings. Selections preserve inventory order and share inventory and connection state without changing host eligibility, confirming timeout cleanup, or marking recovery. Python requires enum values and a keyword-only `scope` argument. Refs: #195
 
 - Rust and Python application examples provide reusable, application-owned `run_application` helpers for Ctrl-C and Unix SIGTERM, bounded shutdown reporting, original-error preservation, and further-interrupt exit policies. The standalone Python helper supports 3.10+ and restores its handlers; `run_application_async` uses an existing loop and context-manager cleanup, returning results and the shutdown report on success or raising `CleanupError` for incomplete normal exit. Genja construction and import install no signal handlers. Guides explain cancellation, runtime teardown, and forced-exit limits, with isolated subprocess regressions for real signals and unfinished work. Refs: #178
 

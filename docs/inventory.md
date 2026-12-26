@@ -585,6 +585,8 @@ Use Python `filter_hosts` when host selection is easier to express as code:
 Plain keys can match nested objects recursively. Dot paths such as
 `data.site.name` match from the host root or a nested object.
 
+### Selecting Hosts by Result
+
 Use `filter_by_result` to select hosts by a task's recorded outcomes. First,
 choose which task's results to pass to the filter. A run returns one result tree
 for each top-level task (a root task), in execution order. Each tree contains
@@ -608,13 +610,14 @@ does not search the separate verification tree. Combining outcomes from several
 top-level tasks is outside this filter's scope.
 
 In either scope, a host matches if any examined result has the requested outcome.
-Passed matching includes passes with
-warnings, and skipped matching includes any recorded skip reason. Missing results
+Passed matching includes passes with warnings, and skipped matching includes
+any recorded skip reason. Missing results
 do not match. A host with a passed root and failed subtask matches both recursive
 passed and failed selections. Matching does not calculate an overall tree outcome.
 
-Matches are intersected with the current selection in inventory order; unknown
-IDs are excluded and no matches produce an empty selection. The new runtime
+Matches use inventory host IDs, rather than hostnames or addresses. Matches are
+intersected with the current selection in inventory order; unknown IDs are
+excluded and no matches produce an empty selection. The new runtime
 shares inventory and connection state. Chained filters intersect their matches.
 
 A recorded timeout failure matches failed selection; a skip with reason
@@ -633,13 +636,29 @@ and connection admission checks.
     ```rust
     use genja::{ResultOutcome, ResultScope};
 
+    let run = genja.run_task(BackupTask, 1)?;
+    let root = &run.task_results()[0];
     let failed = genja.filter_by_result(
-        &run.task_results()[0], ResultOutcome::Failed, ResultScope::RootOnly,
+        root, ResultOutcome::Failed, ResultScope::RootOnly,
     )?;
+    let diagnostics = failed.run_task(DiagnosticTask, 0)?;
+    ```
+
+    `BackupTask` and `DiagnosticTask` are application-defined tasks, and `genja`
+    is an existing runtime. The backup run allows one level of subtasks. Increase
+    its depth limit if the task has deeper nesting.
+
+    To also select hosts whose subtasks failed, use recursive scope with the
+    original backup results:
+
+    ```rust
     let failed_anywhere = genja.filter_by_result(
-        &run.task_results()[0], ResultOutcome::Failed, ResultScope::Recursive,
+        root, ResultOutcome::Failed, ResultScope::Recursive,
     )?;
     ```
+
+    Use `ResultOutcome::Passed` or `ResultOutcome::Skipped` to select the other
+    outcome categories.
 
 === ":fontawesome-brands-python: Python"
 
@@ -652,20 +671,31 @@ and connection admission checks.
     `run.task_results` list.
 
     ```python
-    from genja import ResultOutcome, ResultScope
+    from genja import ResultOutcome, ResultScope, TaskRunOptions
 
+    run = genja.run_task(BackupTask, run_options=TaskRunOptions(max_depth=1))
     root = run.task_results[0]
     failed = genja.filter_by_result(
         root, ResultOutcome.FAILED, scope=ResultScope.ROOT_ONLY,
     )
+    diagnostics = failed.run_task(DiagnosticTask)
+    ```
+
+    `BackupTask` and `DiagnosticTask` are application-defined tasks, and `genja`
+    is an existing runtime. The backup run allows one level of subtasks. Increase
+    its depth limit if the task has deeper nesting.
+
+    To also select hosts whose subtasks failed, use recursive scope with the
+    original backup results:
+
+    ```python
     failed_anywhere = genja.filter_by_result(
         root, ResultOutcome.FAILED, scope=ResultScope.RECURSIVE,
     )
-    diagnostics = failed_anywhere.run_task(DiagnosticTask)
     ```
 
-    `DiagnosticTask` is an application-defined task. Use `ResultOutcome.PASSED`
-    or `ResultOutcome.SKIPPED` to select the other outcome categories.
+    Use `ResultOutcome.PASSED` or `ResultOutcome.SKIPPED` to select the other
+    outcome categories.
 
 ## Shared Example Data
 

@@ -2,11 +2,11 @@
 
 Work item: [#195](https://github.com/Smertan/genja/issues/195).
 
-Status: phase-two Rust API implemented and validated. Phase-three Python
-bindings, exports, stubs, and parity tests are implemented. Phase-four shared-state
-and timeout regressions are implemented. Rust and static checks pass;
-the maintainer confirmed `pdm run test` and `pdm run test-rust` pass with the
-phase-three and phase-four changes. Both phases are validated.
+Status: all five implementation phases are complete. Rust and Python APIs,
+shared-state and timeout regressions, and the final documentation and acceptance
+review are validated. The maintainer confirmed `pdm run test` and
+`pdm run test-rust` pass with the phase-three and phase-four changes. Phase five
+changes documentation only.
 
 ## Purpose and boundaries
 
@@ -139,7 +139,7 @@ A later diagnostic or recovery run uses the existing execution eligibility and
 cleanup rules; inclusion in a selection does not authorize that run to bypass
 them. Even a passed match elsewhere in the tree does not confirm cleanup.
 
-## Implementation and validation handoff
+## Implementation and validation record
 
 Phase two adds the Rust enums and filter, root and descendant outcome coverage,
 shared-inventory and unavailable-guard identity checks, and a later-run workflow
@@ -185,9 +185,29 @@ checks pass. Python lint, type, and stub checks pass. The maintainer confirmed
 `pdm run test` and `pdm run test-rust` pass with the Python workflow regressions.
 No runtime behavior changes were needed for these regressions.
 
-The remaining phase is the final documentation and acceptance review. Both APIs
-have current-behavior inventory guidance and an `Unreleased` changelog entry.
+Phase five completes the documentation and acceptance review. The inventory
+guide explains zero-based root indexing, matching scope and outcome rules,
+shared state, and timeout limits, with Rust and Python examples of a later
+diagnostic run. The Tasks guide links to that section. The API overview lists
+the selector re-exports, host-list documentation includes result filtering,
+and the `Unreleased` changelog entry references #195. The documentation site
+build, Rust doc tests, formatting, Python lint, and stub checks pass. Runtime
+behavior is unchanged from the maintainer-validated phase-four implementation.
 Keep this draft out of published navigation.
+
+### Acceptance review for #195
+
+All acceptance criteria have implementation, test, and documentation coverage:
+
+| Criterion | Evidence |
+| --- | --- |
+| Select failed root hosts for a later run | `filter_by_result_root_failures_can_run_a_later_task` in [Rust selection tests](../../genja/src/lib.rs), and `test_selection_intersects_existing_filters_and_supports_later_runs` in [Python selection tests](../../genja-core-python/python/tests/test_result_selection.py). |
+| Explicitly include nested failures | Rust `filter_by_result_matches_outcomes_at_explicit_scopes` and Python `test_outcome_and_scope_matching` cover root-only and recursive selection, including grandchildren. |
+| Passed and skipped use the same rules | The outcome/scope matrices include both categories, passes with warnings, duplicate matches, and mixed outcomes across nodes. The inventory guide describes any-node matching. |
+| Exclude unknown IDs and support empty matches | Rust and Python selection tests cover unknown IDs, missing results, already-filtered inventories, and empty selections. |
+| Share inventory and connection cache | Rust pointer identity checks and [retained-generation reuse](../../genja/tests/connection_retention.rs), plus Python session tokens and creation/closure counts, verify shared state. |
+| Preserve eligibility and recovery state | Rust quarantine tests, [shutdown admission regressions](../../genja/tests/shutdown_admission.rs), and Python unconfirmed-coroutine and shared-shutdown workflows verify blocked ordinary and recovery execution. Results and cleanup diagnostics remain unchanged. |
+| Rust and Python APIs and documentation agree | Python delegates matching to Rust. Aligned exported enums, stubs and the typing fixture, outcome/scope tests, and parallel guide examples cover the shared contract and language-specific signatures. |
 
 Required coverage includes all selector values; root-only and deeply nested
 matches; mixed and duplicate matching outcomes; warning-bearing passes; missing

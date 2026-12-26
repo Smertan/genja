@@ -1222,9 +1222,9 @@ class Genja:
     def host_ids(self) -> list[str]:
         """Return host IDs in the current selection.
 
-        The list reflects filters applied with `filter_hosts`, `filter_by_key`, or
-        `filter_by_key_value`. If no filters have been applied, all inventory host
-        IDs are returned.
+        The list reflects filters applied with `filter_hosts`, `filter_by_key`,
+        `filter_by_key_value`, or `filter_by_result`. If no filters have been
+        applied, all inventory host IDs are returned.
         """
         ...
     def iter_selected_hosts(self) -> list[tuple[str, dict[str, Any]]]:
