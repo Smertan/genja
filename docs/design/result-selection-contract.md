@@ -3,8 +3,10 @@
 Work item: [#195](https://github.com/Smertan/genja/issues/195).
 
 Status: phase-two Rust API implemented and validated. Phase-three Python
-bindings, exports, stubs, and parity tests are implemented. Static checks pass;
-maintainer-run Python and Rust-backed Python tests are pending for phase three.
+bindings, exports, stubs, and parity tests are implemented. Phase-four shared-state
+and timeout regressions are implemented. Rust and static checks pass;
+the maintainer confirmed `pdm run test` and `pdm run test-rust` pass with the
+phase-three and phase-four changes. Both phases are validated.
 
 ## Purpose and boundaries
 
@@ -154,11 +156,38 @@ matrix, warning-bearing passes, nested results, filtered inventories, unknown
 and missing IDs, empty matches, later runs, and rejected argument types. A typing
 fixture covers the public call and selector properties. Python lint, type, and
 stub checks pass, as do Rust formatting, clippy, and the base-feature build.
-The two maintainer-run test commands remain pending for this phase.
+The maintainer confirmed both Python test commands pass with phases three and
+four implemented.
 
-Subsequent phases complete shared-state and timeout regressions and the final
-documentation review. Both APIs have current-behavior inventory guidance and an
-`Unreleased` changelog entry. Keep this draft out of published navigation.
+Phase four adds behavioral regressions for both serial and threaded runners:
+
+- Rust checks inventory, raw connection-cache, and managed-pool identity, and
+  verifies that an existing inventory host view retains its contents. Retained
+  sessions keep the same generation across a result-selected later run, without
+  opening or closing connections during selection. Original run results and
+  cleanup diagnostics remain unchanged through reuse and shutdown.
+- Rust verifies that selections made before or after shutdown preserve shared
+  admission, including empty selections. No task body runs after admission stops.
+- Rust establishes a timeout-unavailable guard through the runtime resolver and
+  verifies that failed, skipped, and passed matches preserve it. Both ordinary
+  and designated recovery tasks remain skipped; selecting an actual
+  `timeout_cleanup_unconfirmed` result does not release the guard.
+- Python exercises retained-session identity through connection tokens and
+  creation/closure counts, unchanged inventory snapshots and results, and shared
+  shutdown through result selections created before and after shutdown.
+- Python exercises an actual timed-out coroutine that suppresses cancellation.
+  Failed and skipped results, plus an earlier passed result, remain selectable
+  without allowing ordinary or recovery work while completion is unconfirmed.
+  The test explicitly releases and observes the lingering coroutine in cleanup.
+
+The phase-four workspace Rust suite, base-feature build, formatting, and clippy
+checks pass. Python lint, type, and stub checks pass. The maintainer confirmed
+`pdm run test` and `pdm run test-rust` pass with the Python workflow regressions.
+No runtime behavior changes were needed for these regressions.
+
+The remaining phase is the final documentation and acceptance review. Both APIs
+have current-behavior inventory guidance and an `Unreleased` changelog entry.
+Keep this draft out of published navigation.
 
 Required coverage includes all selector values; root-only and deeply nested
 matches; mixed and duplicate matching outcomes; warning-bearing passes; missing

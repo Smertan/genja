@@ -15,7 +15,8 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   selection, precedence, and safety rules.
 - [Result-based host selection contract](result-selection-contract.md): agreed
   Rust and Python outcome and scope selectors, matching rules, shared-state
-  guarantees, and cleanup boundaries; Rust and Python are implemented.
+  guarantees, and cleanup boundaries; both APIs and phase-four lifecycle
+  regressions are implemented and validated, including maintainer-run Python tests.
 - [Connection lifetime contract](connection-lifetime-contract.md): implemented
   managed leases, fallible close APIs, and shared close outcome diagnostics, plus
   validated retention settings, owned idle maintenance, and implemented run cleanup and
