@@ -83,6 +83,7 @@ The `genja` crate currently re-exports:
 | `genja::genja_plugin_manager` | Plugin manager, plugin traits, dynamic loading, and build support helpers. |
 | `genja::genja_task` | The task authoring macro from `genja-core-derive`. |
 | `genja::GenjaError` | The shared Genja runtime error type. |
+| `genja::ResultOutcome`, `genja::ResultScope` | Outcome and tree scope for result-based host selection through `Genja::filter_by_result`. |
 | `genja::async_trait` | The async trait macro used by Rust plugin examples. |
 | `genja::plugins` | Built-in plugin types such as the file inventory and runner plugins. |
 

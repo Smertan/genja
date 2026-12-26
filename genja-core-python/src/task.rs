@@ -1,12 +1,12 @@
 use ::genja::Genja as RuntimeGenja;
 use ::genja_core::inventory::{ConnectionHandle, ConnectionKey, ConnectionUsageGuard, Host, Hosts};
 use ::genja_core::task::{
-    HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, RunResults,
-    SessionVerificationConfig, SubtaskContinuation, Task, TaskConnectionResolver, TaskDefinition,
-    TaskError, TaskExecutionMode, TaskFailure, TaskFailureKind, TaskInfo, TaskListFailureControl,
-    TaskListRunOptions, TaskListTimeoutControl, TaskMessage, TaskResults, TaskResultsSummary,
-    TaskRetryConfig, TaskRunOptions, TaskRuntimeContext, TaskSkip, TaskSuccess, Tasks,
-    validate_explicit_task_id, validate_task_version,
+    HostTaskResult, IdempotencyCheck, IdempotencyMode, MessageLevel, ResultOutcome, ResultScope,
+    RunResults, SessionVerificationConfig, SubtaskContinuation, Task, TaskConnectionResolver,
+    TaskDefinition, TaskError, TaskExecutionMode, TaskFailure, TaskFailureKind, TaskInfo,
+    TaskListFailureControl, TaskListRunOptions, TaskListTimeoutControl, TaskMessage, TaskResults,
+    TaskResultsSummary, TaskRetryConfig, TaskRunOptions, TaskRuntimeContext, TaskSkip, TaskSuccess,
+    Tasks, validate_explicit_task_id, validate_task_version,
 };
 use async_trait::async_trait;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -56,6 +56,7 @@ enum PythonTaskExecutionMode {
 // repr(IdempotencyMode.CHECK) == "IdempotencyMode.CHECK"
 macro_rules! py_string_enum {
     (
+        $(#[$doc:meta])*
         py: $py_enum:ident,
         rust: $rust_enum:ident,
         python_name: $python_name:literal,
@@ -66,6 +67,7 @@ macro_rules! py_string_enum {
         }
     ) => {
         /// Python-facing task metadata enum backed by a Rust enum.
+        $(#[$doc])*
         #[pyclass(name = $python_name, eq, skip_from_py_object)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $py_enum {
@@ -155,6 +157,29 @@ macro_rules! py_string_enum {
             }
         }
     };
+}
+
+py_string_enum! {
+    /// Recorded outcome category for host selection; passed includes warnings.
+    py: PyResultOutcome,
+    rust: ResultOutcome,
+    python_name: "ResultOutcome",
+    variants: {
+        Failed => FAILED => "failed",
+        Passed => PASSED => "passed",
+        Skipped => SKIPPED => "skipped",
+    }
+}
+
+py_string_enum! {
+    /// Select from the root alone or any matching node in its full result tree.
+    py: PyResultScope,
+    rust: ResultScope,
+    python_name: "ResultScope",
+    variants: {
+        RootOnly => ROOT_ONLY => "root_only",
+        Recursive => RECURSIVE => "recursive",
+    }
 }
 
 py_string_enum! {
@@ -2151,6 +2176,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyTaskListTimeoutControl>()?;
     module.add_class::<PyTaskListRunOptions>()?;
     module.add_class::<PyTaskResults>()?;
+    module.add_class::<PyResultOutcome>()?;
+    module.add_class::<PyResultScope>()?;
     module.add_class::<PyRunResults>()?;
     module.add("RunError", module.py().get_type::<RunError>())?;
     module.add_function(wrap_pyfunction!(validate_registered_task_id, module)?)?;

@@ -2,6 +2,8 @@
 
 Runtime contexts observe shared-manager shutdown on exit. ``CleanupError``
 reports incomplete context cleanup when no body exception is active.
+``ResultOutcome`` and ``ResultScope`` select hosts by recorded task outcomes
+through ``Genja.filter_by_result`` without changing execution eligibility.
 
 Task authoring helpers live in ``genja.task``. They are re-exported here
 for compatibility, but new code should prefer:
@@ -28,6 +30,8 @@ from .genja import (
     OptionsConfig,
     PluginManager as _CorePluginManager,
     RunnerConfig,
+    ResultOutcome,
+    ResultScope,
     RunnerTaskRetryConfig,
     SessionVerificationConfig,
     SSHConfig,
@@ -112,6 +116,8 @@ __all__ = [
     "TaskConnectionResolver",
     "TaskDefinition",
     "TaskListFailureControl",
+    "ResultOutcome",
+    "ResultScope",
     "TaskListRunOptions",
     "TaskListTimeoutControl",
     "TaskRunOptions",
