@@ -585,6 +585,118 @@ Use Python `filter_hosts` when host selection is easier to express as code:
 Plain keys can match nested objects recursively. Dot paths such as
 `data.site.name` match from the host root or a nested object.
 
+### Selecting Hosts by Result
+
+Use `filter_by_result` to select hosts by a task's recorded outcomes. First,
+choose which task's results to pass to the filter. A run returns one result tree
+for each top-level task (a root task), in execution order. Each tree contains
+that task's host results and the results of its subtasks. The filter uses the
+single tree you pass to it; it does not select the first result automatically.
+
+**Choose a result tree by its zero-based index before filtering.** Index `0`
+selects the first root task's tree, index `1` selects the second, and so on.
+The index refers to a root task in execution order, not to a host or subtask.
+Choose an index that exists in the run's results; a single-root run has only
+index `0`. The Rust and Python examples below show how to index the collection
+and pass the selected tree to `filter_by_result`.
+
+For example, a run that executes a backup task followed by a verification task
+returns two result trees. Choose index `0` to select hosts by their backup
+outcomes, or index `1` to select hosts by their verification outcomes.
+Then choose how much of that tree to search. Root-only scope checks the chosen
+task's own host results. Recursive scope also checks all of its nested subtasks.
+For the backup tree, recursive scope can match a failed backup subtask, but it
+does not search the separate verification tree. Combining outcomes from several
+top-level tasks is outside this filter's scope.
+
+In either scope, a host matches if any examined result has the requested outcome.
+Passed matching includes passes with warnings, and skipped matching includes
+any recorded skip reason. Missing results
+do not match. A host with a passed root and failed subtask matches both recursive
+passed and failed selections. Matching does not calculate an overall tree outcome.
+
+Matches use inventory host IDs, rather than hostnames or addresses. Matches are
+intersected with the current selection in inventory order; unknown IDs are
+excluded and no matches produce an empty selection. The new runtime
+shares inventory and connection state. Chained filters intersect their matches.
+
+A recorded timeout failure matches failed selection; a skip with reason
+`timeout_cleanup_unconfirmed` matches skipped selection. Selection does not
+confirm cleanup or mark hosts safe or recovered. Later runs retain eligibility
+and connection admission checks.
+
+=== ":fontawesome-brands-rust: Rust"
+
+    Select a root from `run.task_results()` and supply one outcome and an explicit
+    scope:
+
+    In this example, `[0]` explicitly chooses the first root's result tree.
+    Use `[1]` to choose the second root when the run contains at least two roots.
+
+    ```rust
+    use genja::{ResultOutcome, ResultScope};
+
+    let run = genja.run_task(BackupTask, 1)?;
+    let root = &run.task_results()[0];
+    let failed = genja.filter_by_result(
+        root, ResultOutcome::Failed, ResultScope::RootOnly,
+    )?;
+    let diagnostics = failed.run_task(DiagnosticTask, 0)?;
+    ```
+
+    `BackupTask` and `DiagnosticTask` are application-defined tasks, and `genja`
+    is an existing runtime. The backup run allows one level of subtasks. Increase
+    its depth limit if the task has deeper nesting.
+
+    To also select hosts whose subtasks failed, use recursive scope with the
+    original backup results:
+
+    ```rust
+    let failed_anywhere = genja.filter_by_result(
+        root, ResultOutcome::Failed, ResultScope::Recursive,
+    )?;
+    ```
+
+    Use `ResultOutcome::Passed` or `ResultOutcome::Skipped` to select the other
+    outcome categories.
+
+=== ":fontawesome-brands-python: Python"
+
+    Select a root from `run.task_results` and supply one `ResultOutcome` and an
+    explicit keyword-only `scope`. Both selectors require enum values.
+
+    `root = run.task_results[0]` explicitly chooses the first root's result tree.
+    Use `run.task_results[1]` to choose the second root when the run contains at
+    least two roots. Pass the chosen tree to the filter, rather than the entire
+    `run.task_results` list.
+
+    ```python
+    from genja import ResultOutcome, ResultScope, TaskRunOptions
+
+    run = genja.run_task(BackupTask, run_options=TaskRunOptions(max_depth=1))
+    root = run.task_results[0]
+    failed = genja.filter_by_result(
+        root, ResultOutcome.FAILED, scope=ResultScope.ROOT_ONLY,
+    )
+    diagnostics = failed.run_task(DiagnosticTask)
+    ```
+
+    `BackupTask` and `DiagnosticTask` are application-defined tasks, and `genja`
+    is an existing runtime. The backup run allows one level of subtasks. Increase
+    its depth limit if the task has deeper nesting.
+
+    To also select hosts whose subtasks failed, use recursive scope with the
+    original backup results:
+
+    ```python
+    failed_anywhere = genja.filter_by_result(
+        root, ResultOutcome.FAILED, scope=ResultScope.RECURSIVE,
+    )
+    ```
+
+    Use `ResultOutcome.PASSED` or `ResultOutcome.SKIPPED` to select the other
+    outcome categories.
+
 ## Shared Example Data
 
 The repository includes shared example inventory files:

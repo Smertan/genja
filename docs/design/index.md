@@ -13,6 +13,10 @@ For current runtime behavior, use the [Tasks](../tasks.md),
   diagnostics and Python connection API for #177.
 - [Task retry policy contract](task-retry-policy-contract.md): retry policy
   selection, precedence, and safety rules.
+- [Result-based host selection contract](result-selection-contract.md): agreed
+  Rust and Python outcome and scope selectors, matching rules, shared-state
+  guarantees, and cleanup boundaries; all five phases, including lifecycle
+  validation and the final documentation and acceptance review, are complete.
 - [Connection lifetime contract](connection-lifetime-contract.md): implemented
   managed leases, fallible close APIs, and shared close outcome diagnostics, plus
   validated retention settings, owned idle maintenance, and implemented run cleanup and

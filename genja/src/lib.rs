@@ -116,7 +116,7 @@ use genja_core::task::{
     HostTaskResult, Task, TaskConnectionResolver, TaskDefinition, TaskFailureKind, TaskInfo,
     TaskProcessorResolver, TaskResults, TaskResultsSummary, TaskRetryPolicy, Tasks,
 };
-pub use genja_core::task::{RunError, RunResults};
+pub use genja_core::task::{ResultOutcome, ResultScope, RunError, RunResults};
 pub use genja_core::task::{SubtaskContinuation, TaskRunOptions};
 pub use genja_core::task::{TaskListFailureControl, TaskListRunOptions, TaskListTimeoutControl};
 use genja_core::{ConfigLoadError, NatString, Settings};
@@ -1119,13 +1119,14 @@ impl Genja {
 
     /// Returns the currently selected host IDs.
     ///
-    /// This list reflects any filtering applied via `filter_hosts`. To get all
+    /// This list reflects host-property and result-based filters. To get all
     /// hosts in the inventory (with full host data), use `iter_inventory_hosts`.
     ///
     /// # See Also
     ///
     /// * [`host_count`](Self::host_count) - Get the number of selected hosts
     /// * [`filter_hosts`](Self::filter_hosts) - Filter hosts by predicate
+    /// * [`filter_by_result`](Self::filter_by_result) - Filter hosts by recorded outcome
     /// * [`iter_selected_hosts`](Self::iter_selected_hosts) - Get full host objects
     ///
     /// # Examples
@@ -1156,7 +1157,7 @@ impl Genja {
 
     /// Returns the currently selected hosts, based on `host_ids`.
     ///
-    /// This list reflects any prior filtering via `filter_hosts`.
+    /// This list reflects any prior host-property or result-based filtering.
     pub fn iter_selected_hosts(&self) -> Result<Vec<Host>, GenjaError> {
         let inventory = self
             .inventory
@@ -1238,6 +1239,89 @@ impl Genja {
             settings: Arc::clone(&self.settings),
             plugins: Arc::clone(&self.plugins),
             plugins_loaded: self.plugins_loaded,
+        })
+    }
+
+    /// Returns a new selection matching one recorded outcome in a result tree.
+    ///
+    /// Choose one root from [`RunResults::task_results`] and pass its tree.
+    /// This method does not aggregate separate root trees in a run.
+    ///
+    /// [`ResultScope::RootOnly`] examines the supplied root; recursive scope
+    /// matches any result at the root or in its descendants. Passed matching
+    /// includes passes with warnings. Missing results do not imply skipped.
+    /// A host may match different outcomes at different nodes.
+    ///
+    /// Matching host IDs are intersected with this selection and the inventory,
+    /// preserving inventory order and excluding unknown IDs. No matches produce
+    /// an empty selection. Results from another runtime are matched by ID alone.
+    /// The new selection shares inventory, connection cache, settings, plugins,
+    /// and admission and unavailable-host state. Neither this selection nor the
+    /// results are mutated. Chained filters intersect rather than union matches.
+    ///
+    /// A timeout failure matches `Failed`; a `timeout_cleanup_unconfirmed` skip
+    /// matches `Skipped`. Selection does not confirm cleanup, change eligibility,
+    /// or mark a host recovered. Later runs retain all execution safety checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GenjaError::InventoryNotLoaded`] if inventory is not loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use genja::{Genja, GenjaError, ResultOutcome, ResultScope};
+    /// use genja_core::inventory::{BaseBuilderHost, Host, Hosts, Inventory};
+    /// use genja_core::task::{HostTaskResult, TaskResults};
+    ///
+    /// let mut hosts = Hosts::new();
+    /// hosts.add_host("router1", Host::builder().build());
+    /// let runtime = Genja::from_inventory(Inventory::builder().hosts(hosts).build());
+    /// let mut results = TaskResults::new("diagnose");
+    /// results.insert_host_result("router1", HostTaskResult::skipped_with_reason("maintenance"));
+    /// let selected = runtime.filter_by_result(
+    ///     &results, ResultOutcome::Skipped, ResultScope::RootOnly,
+    /// )?;
+    /// assert_eq!(selected.host_ids().len(), 1);
+    /// # Ok::<(), GenjaError>(())
+    /// ```
+    pub fn filter_by_result(
+        &self,
+        results: &TaskResults,
+        outcome: ResultOutcome,
+        scope: ResultScope,
+    ) -> Result<Self, GenjaError> {
+        let inventory = self
+            .inventory
+            .as_ref()
+            .ok_or(GenjaError::InventoryNotLoaded)?;
+        let matches = |result: &HostTaskResult| match outcome {
+            ResultOutcome::Failed => result.is_failed(),
+            ResultOutcome::Passed => result.is_passed(),
+            ResultOutcome::Skipped => result.is_skipped(),
+        };
+        let mut matched = HashSet::new();
+        match scope {
+            ResultScope::RootOnly => {
+                for (id, result) in results.hosts().iter() {
+                    if matches(result) {
+                        matched.insert(id.to_string());
+                    }
+                }
+            }
+            ResultScope::Recursive => {
+                collect_matching_hosts_in_tree(results, &mut matched, &matches);
+            }
+        }
+        let host_ids = self
+            .host_ids
+            .iter()
+            .filter(|id| matched.contains(id.as_str()) && inventory.hosts().get(id).is_some())
+            .cloned()
+            .collect();
+        Ok(Self {
+            host_ids: Arc::new(host_ids),
+            ..self.clone()
         })
     }
 
@@ -2086,6 +2170,7 @@ mod tests {
         TaskListFailureControl, TaskListRunOptions, TaskListTimeoutControl, TaskRunOptions,
         collect_matching_hosts_in_tree, genja_task,
     };
+    use crate::{ResultOutcome, ResultScope};
     use async_trait::async_trait;
     use genja_core::Settings;
     use genja_core::inventory::{
@@ -3353,6 +3438,268 @@ mod tests {
         assert_eq!(results.passed_hosts().len(), 1);
         assert!(results.host_result("router1").is_some());
         assert!(results.host_result("router2").is_none());
+    }
+
+    #[test]
+    fn filter_by_result_matches_outcomes_at_explicit_scopes() {
+        let runtime = Genja::from_inventory(test_inventory());
+        let mut root = TaskResults::new("root");
+        root.insert_host_result("router1", HostTaskResult::passed(TaskSuccess::new()));
+        root.insert_host_result(
+            "router2",
+            HostTaskResult::skipped_with_reason("maintenance"),
+        );
+        let mut child = TaskResults::new("child");
+        child.insert_host_result(
+            "router2",
+            HostTaskResult::passed_with_warnings(TaskSuccess::new()),
+        );
+        let mut grandchild = TaskResults::new("grandchild");
+        for id in ["router1", "unknown"] {
+            grandchild.insert_host_result(
+                id,
+                HostTaskResult::failed(TaskFailure::new(std::io::Error::other("failed"))),
+            );
+        }
+        grandchild.insert_host_result("router2", HostTaskResult::skipped_with_reason("nested"));
+        child.insert_sub_task("grandchild", grandchild);
+        root.insert_sub_task("child", child);
+        let before = serde_json::to_value(&root).unwrap();
+
+        for (outcome, scope, expected) in [
+            (ResultOutcome::Failed, ResultScope::RootOnly, vec![]),
+            (
+                ResultOutcome::Failed,
+                ResultScope::Recursive,
+                vec!["router1"],
+            ),
+            (
+                ResultOutcome::Passed,
+                ResultScope::RootOnly,
+                vec!["router1"],
+            ),
+            (
+                ResultOutcome::Passed,
+                ResultScope::Recursive,
+                vec!["router1", "router2"],
+            ),
+            (
+                ResultOutcome::Skipped,
+                ResultScope::RootOnly,
+                vec!["router2"],
+            ),
+            (
+                ResultOutcome::Skipped,
+                ResultScope::Recursive,
+                vec!["router2"],
+            ),
+        ] {
+            let selected = runtime.filter_by_result(&root, outcome, scope).unwrap();
+            let ids: Vec<_> = selected.host_ids().iter().map(|id| id.as_str()).collect();
+            assert_eq!(ids, expected, "{outcome:?}, {scope:?}");
+        }
+        assert_eq!(serde_json::to_value(&root).unwrap(), before);
+        assert_eq!(runtime.host_ids().len(), 2);
+
+        let filtered = runtime
+            .filter_hosts(|h| h.hostname() == Some("10.0.0.2"))
+            .unwrap();
+        assert!(
+            filtered
+                .filter_by_result(&root, ResultOutcome::Failed, ResultScope::Recursive)
+                .unwrap()
+                .host_ids()
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .filter_by_result(
+                    &TaskResults::new("empty"),
+                    ResultOutcome::Skipped,
+                    ResultScope::Recursive
+                )
+                .unwrap()
+                .host_ids()
+                .is_empty()
+        );
+        let empty = runtime.filter_hosts(|_| false).unwrap();
+        assert!(
+            empty
+                .filter_by_result(&root, ResultOutcome::Passed, ResultScope::Recursive)
+                .unwrap()
+                .host_ids()
+                .is_empty()
+        );
+        assert!(matches!(
+            Genja::new().filter_by_result(&root, ResultOutcome::Failed, ResultScope::RootOnly),
+            Err(GenjaError::InventoryNotLoaded)
+        ));
+    }
+
+    #[test]
+    fn filter_by_result_root_failures_can_run_a_later_task() {
+        let runtime = Genja::from_inventory(test_inventory());
+        let mut root = TaskResults::new("root");
+        root.insert_host_result(
+            "router2",
+            HostTaskResult::failed(
+                TaskFailure::new(std::io::Error::other("deadline expired"))
+                    .with_kind(TaskFailureKind::Timeout),
+            ),
+        );
+        let selected = runtime
+            .filter_by_result(&root, ResultOutcome::Failed, ResultScope::RootOnly)
+            .unwrap();
+        let run = selected
+            .run_task(
+                TestTask {
+                    name: "diagnose".into(),
+                },
+                0,
+            )
+            .unwrap();
+        assert_eq!(run.task_results()[0].passed_hosts().len(), 1);
+        assert!(
+            run.task_results()[0]
+                .host_result("router2")
+                .unwrap()
+                .is_passed()
+        );
+        assert!(run.task_results()[0].host_result("router1").is_none());
+        assert_eq!(runtime.host_ids().len(), 2);
+    }
+
+    #[test]
+    fn filter_by_result_preserves_shared_inventory_and_unavailable_guards() {
+        let runtime = Genja::from_inventory(test_inventory());
+        let host_view = runtime.inventory().unwrap().hosts();
+        let host_before = serde_json::to_value(host_view.get("router1").unwrap()).unwrap();
+        runtime
+            .unavailable_hosts
+            .lock()
+            .unwrap()
+            .insert("router1".into(), 1);
+        let mut root = TaskResults::new("root");
+        root.insert_host_result(
+            "router1",
+            HostTaskResult::skipped_with_reason("timeout_cleanup_unconfirmed"),
+        );
+        let selected = runtime
+            .filter_by_result(&root, ResultOutcome::Skipped, ResultScope::RootOnly)
+            .unwrap();
+        assert_eq!(selected.host_ids()[0].as_str(), "router1");
+        // The same Inventory owns both the raw cache and managed connection pool.
+        assert!(Arc::ptr_eq(
+            runtime.inventory.as_ref().unwrap(),
+            selected.inventory.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &runtime.unavailable_hosts,
+            &selected.unavailable_hosts
+        ));
+        assert_eq!(
+            selected.unavailable_hosts.lock().unwrap().get("router1"),
+            Some(&1)
+        );
+        assert!(Arc::ptr_eq(&runtime.settings, &selected.settings));
+        assert!(Arc::ptr_eq(&runtime.plugins, &selected.plugins));
+        assert_eq!(runtime.plugins_loaded, selected.plugins_loaded);
+        assert!(!Arc::ptr_eq(&runtime.host_ids, &selected.host_ids));
+        assert!(std::ptr::eq(
+            runtime.inventory().unwrap().connections(),
+            selected.inventory().unwrap().connections(),
+        ));
+        assert!(std::ptr::eq(
+            runtime.inventory().unwrap().managed_connections(),
+            selected.inventory().unwrap().managed_connections(),
+        ));
+        assert_eq!(host_view.len(), 2);
+        assert_eq!(
+            serde_json::to_value(host_view.get("router1").unwrap()).unwrap(),
+            host_before
+        );
+    }
+
+    #[test]
+    fn result_selection_never_clears_timeout_quarantine_or_grants_recovery() {
+        for runner in ["serial", "threaded"] {
+            let runtime = Genja::from_inventory(test_inventory())
+                .with_runner(runner)
+                .unwrap();
+            let resolver = RuntimeTaskConnectionResolver::new(
+                Arc::clone(runtime.inventory.as_ref().unwrap()),
+                Arc::clone(&runtime.unavailable_hosts),
+            )
+            .unwrap();
+            resolver.mark_host_unavailable_after_timeout("router1");
+            let mut results = TaskResults::new("timeout");
+            results.insert_host_result(
+                "router1",
+                HostTaskResult::failed(
+                    TaskFailure::new(std::io::Error::other("deadline expired"))
+                        .with_kind(TaskFailureKind::Timeout)
+                        .with_details(
+                            json!({"deadline_expired": true, "local_termination_confirmed": false}),
+                        ),
+                ),
+            );
+            let mut skipped = TaskResults::new("blocked");
+            skipped.insert_host_result(
+                "router1",
+                HostTaskResult::skipped_with_reason("timeout_cleanup_unconfirmed"),
+            );
+            let mut passed = TaskResults::new("earlier_pass");
+            passed.insert_host_result("router1", HostTaskResult::passed(TaskSuccess::new()));
+            results.insert_sub_task("blocked", skipped);
+            results.insert_sub_task("earlier_pass", passed);
+            let before = serde_json::to_value(&results).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let task = || DeadlineListTask {
+                name: "diagnose",
+                delay: Duration::ZERO,
+                calls: Arc::clone(&calls),
+            };
+            for (outcome, scope) in [
+                (ResultOutcome::Failed, ResultScope::RootOnly),
+                (ResultOutcome::Failed, ResultScope::Recursive),
+                (ResultOutcome::Skipped, ResultScope::Recursive),
+                (ResultOutcome::Passed, ResultScope::Recursive),
+            ] {
+                let selected = runtime.filter_by_result(&results, outcome, scope).unwrap();
+                assert_eq!(selected.host_ids(), &["router1".into()]);
+                let ordinary = selected.run_task(task(), 0).unwrap();
+                assert_eq!(
+                    ordinary.task_results()[0]
+                        .host_result("router1")
+                        .unwrap()
+                        .skipped_detail()
+                        .unwrap()
+                        .reason(),
+                    Some("timeout_cleanup_unconfirmed")
+                );
+                let skipped_selection = selected
+                    .filter_by_result(
+                        &ordinary.task_results()[0],
+                        ResultOutcome::Skipped,
+                        ResultScope::RootOnly,
+                    )
+                    .unwrap();
+                let mut recovery = Tasks::new();
+                recovery.add_recovery_task(task());
+                let recovery = skipped_selection.run_tasks(recovery, 0).unwrap();
+                assert!(
+                    recovery.task_results()[0]
+                        .host_result("router1")
+                        .unwrap()
+                        .is_skipped()
+                );
+                assert!(resolver.host_unavailable_after_timeout("router1"));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(serde_json::to_value(&results).unwrap(), before);
+            assert_eq!(runtime.host_ids().len(), 2);
+            resolver.clear_host_unavailable_after_timeout("router1");
+        }
     }
 
     #[test]

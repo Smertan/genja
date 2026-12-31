@@ -1,7 +1,7 @@
 //! Runtime-wide regressions for managed retention across scheduling and views.
 
 use async_trait::async_trait;
-use genja::Genja;
+use genja::{Genja, ResultOutcome, ResultScope};
 use genja_core::Settings;
 use genja_core::inventory::{
     BaseBuilderHost, ConnectionCloseError, ConnectionCounters, ConnectionHandle, ConnectionKey,
@@ -258,6 +258,57 @@ async fn default_invocations_close_before_return_and_expose_uniform_results() {
     let empty = runtime.run_tasks_async(Tasks::new(), 0).await.unwrap();
     assert!(empty.task_results().is_empty());
     assert!(empty.cleanup().entries.is_empty());
+}
+
+#[test]
+fn result_selection_reuses_retained_generation_without_connection_side_effects() {
+    for runner in ["serial", "threaded"] {
+        // Keep one runtime alive for both invocations, as required by retained sessions.
+        let executor = tokio::runtime::Runtime::new().unwrap();
+        executor.block_on(async {
+            let runtime = runtime(
+                2,
+                runner,
+                2,
+                CoreConfig::builder()
+                    .connection_idle_timeout(Duration::from_secs(60))
+                    .reuse_connections_across_runs(true)
+                    .build(),
+            );
+            let trace = Arc::new(Trace::default());
+            let warm = runtime
+                .run_task_async(record("warm", &trace), 0)
+                .await
+                .unwrap();
+            let frozen = serde_json::to_value(&warm).unwrap();
+            let before = counters(&runtime);
+            let selected = runtime
+                .filter_by_result(
+                    &warm.task_results()[0],
+                    ResultOutcome::Passed,
+                    ResultScope::RootOnly,
+                )
+                .unwrap();
+            assert_eq!(counters(&runtime).open_calls, before.open_calls);
+            assert_eq!(counters(&runtime).close_calls, before.close_calls);
+            assert_eq!(serde_json::to_value(&warm).unwrap(), frozen);
+            selected
+                .run_task_async(record("revisit", &trace), 0)
+                .await
+                .unwrap();
+            assert_one_generation_per_host(&trace, 2);
+            assert_eq!(counters(&runtime).open_calls, 2);
+            assert_eq!(counters(&runtime).close_calls, 0);
+            let shutdown = selected.shutdown_async().await.unwrap();
+            assert_eq!(shutdown.entries.len(), 2);
+            assert_eq!(counters(&runtime).close_calls, 2);
+            assert_eq!(
+                runtime.shutdown_async().await.unwrap().shutdown_id,
+                shutdown.shutdown_id
+            );
+            assert_eq!(serde_json::to_value(&warm).unwrap(), frozen);
+        });
+    }
 }
 
 #[test]

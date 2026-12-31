@@ -203,6 +203,12 @@ and one invocation `cleanup` report. A single-task call has one root; subtasks
 stay inside that root. A task-list call may have several roots or none. Check
 both host outcomes and cleanup evidence before treating the run as successful.
 
+To select hosts for a later diagnostic or recovery task, use
+[result-based host selection](inventory.md#selecting-hosts-by-result). Choose one
+root's result tree, an outcome, and whether to include nested subtask results.
+The resulting selection preserves execution eligibility and cleanup guards;
+matching an outcome does not mark a host recovered or confirm cleanup.
+
 === ":fontawesome-brands-rust: Rust"
 
     Keep the wrapper when inspecting cleanup, and select a root for task summaries:

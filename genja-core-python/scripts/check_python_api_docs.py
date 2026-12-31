@@ -61,6 +61,8 @@ DUPLICATED_TOP_LEVEL_CLASSES = [
     "TaskListTimeoutControl",
     "TaskRunOptions",
     "SubtaskContinuation",
+    "ResultOutcome",
+    "ResultScope",
     "Tasks",
     "TaskResults",
     "RunResults",
